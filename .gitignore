@@ -10,3 +10,6 @@ __pycache__/
 *.sqlite3
 *.sqlite3-wal
 *.sqlite3-shm
+*.facts.json
+profile*.json
+!/tests/fixtures/profile_sample.json

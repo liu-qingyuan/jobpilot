@@ -1,0 +1,11 @@
+{
+  "facts": [
+    {"group": "identity", "label": "姓名", "value": "示例 张三"},
+    {"group": "identity", "label": "香港身份证号码", "value": "示例证件号（合成）"},
+    {"group": "contact", "label": "电话", "value": "000-0000-0000"},
+    {"group": "contact", "label": "邮箱", "value": "sample@example.invalid"},
+    {"group": "residency", "label": "签证", "value": "示例签证（合成）"},
+    {"group": "pay", "label": "期望薪酬", "value": "示例范围，面议"},
+    {"group": "skills", "label": "技能", "value": "示例技能：数据分析"}
+  ]
+}

@@ -4,6 +4,8 @@ from pathlib import Path
 from flask import Flask, abort, g, render_template
 
 from . import storage
+from .approval import jobsdb_status
+from .facts import grouped_facts
 
 
 JOB_ROWS = """
@@ -88,6 +90,7 @@ def create_app(data_dir: Path) -> Flask:
         return render_template(
             "home.html", platforms=platforms, todo_count=len(read_todos(db())),
             job_counts=job_counts, followup_counts=followup_counts,
+            profile_facts=grouped_facts(db()),
         )
 
     @app.get("/platforms/<channel>")
@@ -113,8 +116,10 @@ def create_app(data_dir: Path) -> Flask:
             jobs_by_list[row["list_name"]].append(job_view(row))
         groups = [(entry["name"], jobs_by_list[entry["name"]]) for entry in lists]
         login_todo = next((todo for todo in read_todos(db()) if todo["platform_id"] == channel), None)
+        read_status = {row["id"]: jobsdb_status(db(), row["id"]) for row in rows} if channel == "jobsdb" else {}
         return render_template(
             "platform.html", platform=platform, groups=groups, count=len(rows), login_todo=login_todo,
+            read_status=read_status,
         )
 
     @app.get("/vacancies/<alias_id>")
@@ -130,7 +135,8 @@ def create_app(data_dir: Path) -> Flask:
             ORDER BY position
         """, (alias_id,)).fetchall()
         labels = ("发现", "匹配", "备料", job["contact_label"], "回执")
-        return render_template("vacancy.html", job=job, steps=steps, labels=labels)
+        read_status = jobsdb_status(db(), alias_id) if job["channel"] == "jobsdb" else None
+        return render_template("vacancy.html", job=job, steps=steps, labels=labels, read_status=read_status)
 
     @app.get("/inbox")
     def inbox():

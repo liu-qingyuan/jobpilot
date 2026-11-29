@@ -1,0 +1,11 @@
+{
+  "sample": "JobsDB 列表（合成）",
+  "list_url": "https://hk.jobsdb.com/jobs?where=Hong+Kong",
+  "list_html": "<title>本地岗位样本（合成）</title>",
+  "cards": [
+    {"url": "/job/910001?ref=first", "title": "产品设计师（合成）", "company": "松间设计（合成）"},
+    {"url": "https://hk.jobsdb.com/job/910001?ref=duplicate", "title": "重复卡片（合成）", "company": "松间设计（合成）"},
+    {"url": "/job/910002", "title": "资料整理员（合成）", "company": "虚构工作室（合成）"}
+  ],
+  "detail_files": ["detail_complete.json", "detail_incomplete.json"]
+}

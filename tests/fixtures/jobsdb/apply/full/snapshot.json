@@ -1,0 +1,38 @@
+{
+  "form": {
+    "url": "https://hk.jobsdb.com/job/910001/apply",
+    "ready": true,
+    "appliedBadge": false,
+    "accountRef": "test:synthetic-account",
+    "profileRef": "test:synthetic-profile",
+    "jdText": "This synthetic posting describes a fictional design role. Its complete description is frozen solely to exercise local approval, upload, review, and application evidence.",
+    "documentIds": ["synthetic-previous-document"]
+  },
+  "afterUpload": {
+    "documents": [
+      {"value": "synthetic-previous-document", "name": "synthetic-resume.txt", "checked": false},
+      {"value": "synthetic-new-document", "name": "synthetic-resume.txt", "checked": true}
+    ]
+  },
+  "questionnaire": {
+    "questionnaire.work_authorization": {"multiple": false, "options": ["Yes", "No"]},
+    "questionnaire.languages": {"multiple": true, "options": ["英语", "粤语", "法语"]}
+  },
+  "afterAnswers": {
+    "questions": {
+      "questionnaire.work_authorization": {"multiple": false, "options": ["Yes", "No"]},
+      "questionnaire.languages": {"multiple": true, "options": ["英语", "粤语", "法语"]}
+    },
+    "selectedAnswers": {"questionnaire.work_authorization": "Yes", "questionnaire.languages": ["粤语", "英语"]}
+  },
+  "review": {
+    "url": "https://hk.jobsdb.com/job/910001/apply/review",
+    "resumeFilenames": ["synthetic-resume.txt"],
+    "selectedDocumentIds": ["synthetic-new-document"],
+    "submitEnabled": true
+  },
+  "success": {
+    "url": "https://hk.jobsdb.com/job/910001/apply/success?source=synthetic#confirmation",
+    "bodyText": "回放样本\nYour application has been submitted.\nThank you."
+  }
+}

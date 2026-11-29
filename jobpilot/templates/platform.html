@@ -33,6 +33,13 @@
                     </div>
                     <span class="row-arrow" aria-hidden="true">↗</span>
                   </a>
+                  {% if read_status.get(job.id) %}
+                    <div class="job-empty">
+                      {% with status = read_status[job.id] %}
+                        {% include "jobsdb_read_status.html" %}
+                      {% endwith %}
+                    </div>
+                  {% endif %}
                 </li>
               {% endfor %}
             </ul>

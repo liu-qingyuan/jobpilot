@@ -11,6 +11,7 @@ def connect(path: Path, *, read_only: bool = False) -> sqlite3.Connection:
     db = sqlite3.connect(uri, uri=True, autocommit=True)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys = ON")
+    db.execute("PRAGMA busy_timeout = 3000")
     return db
 
 
@@ -41,6 +42,7 @@ def initialize(data_dir: Path) -> Path:
     evidence_data = Path(__file__).with_name("evidence.sql").read_text(encoding="utf-8")
     platform_data = Path(__file__).with_name("platform_browsing.sql").read_text(encoding="utf-8")
     inbox_data = Path(__file__).with_name("inbox.sql").read_text(encoding="utf-8")
+    ledger_data = Path(__file__).with_name("ledger.sql").read_text(encoding="utf-8")
     with closing(connect(path)) as db:
         try:
             db.execute("SELECT json_valid('[]')").fetchone()
@@ -61,8 +63,14 @@ def initialize(data_dir: Path) -> Path:
             version = 3
         if version == 3:
             db.executescript(inbox_data)
-            db.execute("PRAGMA user_version = 4")
-        elif version != 4:
+            version = 4
+        if version == 4:
+            db.executescript(ledger_data)
+            version = 5
+        if version == 5:
+            db.executescript(Path(__file__).with_name("facts.sql").read_text(encoding="utf-8"))
+            db.execute("PRAGMA user_version = 6")
+        elif version != 6:
             raise RuntimeError(f"Unsupported JobPilot database version: {version}")
         db.execute("COMMIT")
     return path

@@ -87,6 +87,23 @@ h3 { font-size: 1rem; }
 a.platform-card:hover { border-color: var(--forest); }
 .platform-card-disabled { color: var(--muted); background: #e9eeea; }
 .platform-stats { margin-top: auto; font-weight: 650; }
+.profile-facts { margin-top: 1.5rem; }
+.profile-fact-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+  gap: 1rem;
+  margin-top: .65rem;
+}
+.profile-fact-card { padding: 1rem; }
+.profile-fact-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  gap: .65rem;
+  overflow-wrap: anywhere;
+}
+.profile-fact-row + .profile-fact-row { margin-top: .35rem; }
+.profile-fact-row dd { margin: 0; color: inherit; white-space: pre-wrap; }
+.profile-facts-empty { margin-top: .35rem; font-size: .9rem; }
 .crumb { margin-bottom: .9rem; font-size: .9rem; color: var(--muted); }
 .platform-layout {
   display: grid;
@@ -121,6 +138,7 @@ a.platform-card:hover { border-color: var(--forest); }
 .job-action { flex: 1 1 14rem; }
 .job-action p { margin-top: .25rem; }
 .evidence-summary { color: var(--muted); font-size: .9rem; }
+.jobsdb-evidence { overflow-wrap: anywhere; }
 .row-arrow { color: var(--forest); }
 .badge {
   display: inline-block;

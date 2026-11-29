@@ -1,0 +1,26 @@
+<section class="profile-facts" aria-label="公共资料">
+  {% if profile_facts | selectattr("rows") | first %}
+    <h2>公共资料</h2>
+    <div class="profile-fact-grid">
+      {% for group in profile_facts %}
+        <article class="panel profile-fact-card">
+          <h3>{{ group.title }}</h3>
+          {% if group.rows %}
+            <dl>
+              {% for row in group.rows %}
+                <div class="profile-fact-row">
+                  <dt>{{ row.label }}</dt>
+                  <dd>{{ row.value }}</dd>
+                </div>
+              {% endfor %}
+            </dl>
+          {% else %}
+            <p class="meta profile-facts-empty">未填写</p>
+          {% endif %}
+        </article>
+      {% endfor %}
+    </div>
+  {% else %}
+    <p class="meta profile-facts-empty">还没有公共资料。用导入命令添加后这里会分组显示。</p>
+  {% endif %}
+</section>
