@@ -8,7 +8,7 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
-from .jobsdb_live import LIST_URL, Summary, run_browser, validate
+from .jobsdb_live import DEFAULT_WAIT, LIST_URL, Summary, run_browser, validate
 
 
 class Parser(argparse.ArgumentParser):
@@ -21,9 +21,9 @@ def report(summary):
 
 
 def browser_worker():
-    data_dir, url, limit, seconds = sys.argv[1:]
+    data_dir, url, limit, seconds, wait = sys.argv[1:]
     try:
-        result = asyncio.run(run_browser(Path(data_dir), url, int(limit), int(seconds), report))
+        result = asyncio.run(run_browser(Path(data_dir), url, int(limit), int(seconds), report, wait_seconds=int(wait)))
     except Exception as exc:
         result = Summary(status="error", reason=str(exc))
     if not result.keep_window:
@@ -36,13 +36,14 @@ def main(argv=None):
     parser.add_argument("--url", default=LIST_URL)
     parser.add_argument("--limit", type=int, default=40)
     parser.add_argument("--seconds", type=int, default=120)
+    parser.add_argument("--wait", type=int, default=DEFAULT_WAIT, help="整轮人工等待秒数（60–900，默认 600）")
     try:
         args = parser.parse_args(argv)
-        validate(args.url, args.limit, args.seconds)
+        validate(args.url, args.limit, args.seconds, args.wait)
         # 单独的窗口所有者让 CLI 能按时退出，同时保留用户正在操作的同一标签页。
         worker = subprocess.Popen(
             [sys.executable, "-c", "from jobpilot.jobsdb_read_cli import browser_worker; browser_worker()",
-             str(args.data_dir), args.url, str(args.limit), str(args.seconds)],
+             str(args.data_dir), args.url, str(args.limit), str(args.seconds), str(args.wait)],
             start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, text=True,
         )

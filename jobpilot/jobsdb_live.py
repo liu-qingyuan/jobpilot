@@ -14,6 +14,7 @@ from . import storage
 from .jobsdb_url import platform_job_id, valid_list_url
 
 LIST_URL = "https://hk.jobsdb.com/jobs"
+DEFAULT_WAIT = 600
 LOGIN = "需要登录 JobsDB"
 CHALLENGE = "需要完成安全验证或验证码"
 DEADLINE = "已到本轮读取时限"
@@ -190,18 +191,21 @@ class StopRead(Exception):
     pass
 
 
-def validate(url, limit, seconds):
+def validate(url, limit, seconds, wait_seconds=DEFAULT_WAIT):
     if not valid_list_url(url):
         raise ValueError("请提供香港 JobsDB 的 HTTPS 岗位列表地址。")
     if not 1 <= limit <= 40 or not 1 <= seconds <= 120:
         raise ValueError("岗位上限须在 1–40，读取秒数须在 1–120。")
+    if not 60 <= wait_seconds <= 900:
+        raise ValueError("人工等待秒数须在 60–900。")
 
 
-async def read_jobs(load, save, *, url=LIST_URL, limit=40, seconds=120, wait_for_user=None, clock=monotonic):
-    """load(url, 剩余秒数) 仅导航并观察。人工等待期间暂停读取计时，整轮共用 300 秒人工时间。"""
-    validate(url, limit, seconds)
+async def read_jobs(load, save, *, url=LIST_URL, limit=40, seconds=120, wait_seconds=DEFAULT_WAIT,
+                    wait_for_user=None, clock=monotonic):
+    """load(url, 剩余秒数) 仅导航并观察。人工等待期间暂停读取计时，整轮共用一次人工等待预算。"""
+    validate(url, limit, seconds, wait_seconds)
     deadline = clock() + seconds
-    human_seconds = 300
+    human_seconds = wait_seconds
     result = Summary()
 
     def remaining():
@@ -222,10 +226,12 @@ async def read_jobs(load, save, *, url=LIST_URL, limit=40, seconds=120, wait_for
             try:
                 async with asyncio.timeout(human_seconds):
                     page = await wait_for_user(target, reason, human_seconds)
+                elapsed = clock() - started
+                if elapsed >= human_seconds:
+                    raise TimeoutError
             except TimeoutError:
                 result.keep_window = True
-                raise StopRead(f"{reason}，人工等待已满 300 秒，窗口已保留。") from None
-            elapsed = clock() - started
+                raise StopRead(f"{reason}，人工等待已满 {wait_seconds} 秒，窗口已保留。") from None
             deadline += elapsed
             human_seconds -= elapsed
             reason = page.stop_reason()
@@ -299,7 +305,7 @@ class BrowserPages:
     async def wait_for_user(self, target, reason, seconds):
         from playwright.async_api import Error
 
-        print(f"【需要你操作】{reason}。请在当前浏览器窗口完成后返回原岗位或列表，剩余 {seconds:.0f} 秒。", flush=True)
+        print(f"【需要你操作】{reason}。剩余人工时间 {seconds:.0f} 秒，请在当前浏览器窗口操作，完成后回到岗位或列表页即可自动继续。", flush=True)
 
         while True:
             await asyncio.sleep(1)
@@ -317,7 +323,28 @@ class BrowserPages:
                 return page
 
 
-async def run_browser(data_dir, url, limit, seconds, report):
+async def launch_profile(launch, profile, *, clock=monotonic, sleep=asyncio.sleep):
+    from playwright.async_api import Error
+
+    deadline = clock() + 120
+    prompted = False
+    while (left := deadline - clock()) > 0:
+        try:
+            return await launch(profile, headless=False, accept_downloads=False, timeout=left * 1000)
+        except Error as exc:
+            if not re.search(r"SingletonLock[^\n]*file exists|Opening in existing browser session|"
+                             r"(?:profile|user data directory)[^\n]*(?:in use|locked)|"
+                             r"Failed to create a ProcessSingleton", str(exc), re.I):
+                raise
+            if not prompted:
+                print("浏览器资料正被占用，请先关闭之前打开的那个 Chromium 窗口。"
+                      "将每 2 秒重试，最多等待 120 秒。", flush=True)
+                prompted = True
+        await sleep(min(2, max(0, deadline - clock())))
+    raise RuntimeError("浏览器资料仍被占用，启动重试已满 120 秒。")
+
+
+async def run_browser(data_dir, url, limit, seconds, report, *, wait_seconds=DEFAULT_WAIT):
     try:
         from playwright.async_api import async_playwright
     except ImportError:
@@ -327,16 +354,15 @@ async def run_browser(data_dir, url, limit, seconds, report):
         if not Path(pw.chromium.executable_path).is_file():
             raise RuntimeError("缺少 Chromium，请运行 ./.venv/bin/playwright install chromium。")
         path = storage.initialize(data_dir)
-        context = await pw.chromium.launch_persistent_context(
-            path.parent / "profile" / "jobsdb", headless=False, accept_downloads=False,
-        )
+        context = await launch_profile(pw.chromium.launch_persistent_context, path.parent / "profile" / "jobsdb")
         closed = asyncio.Event()
         context.on("close", lambda _: closed.set())
         try:
             source = BrowserPages(context.pages[0] if context.pages else await context.new_page())
             with closing(storage.connect(path)) as db:
                 result = await read_jobs(source.load, lambda job: save_job(db, job), url=url,
-                                         limit=limit, seconds=seconds, wait_for_user=source.wait_for_user)
+                                         limit=limit, seconds=seconds, wait_seconds=wait_seconds,
+                                         wait_for_user=source.wait_for_user)
             if result.keep_window:
                 report(result)
                 # 命令已返回。只维持这个可交互窗口，用户关窗时释放 profile。

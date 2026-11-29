@@ -2,6 +2,8 @@ import asyncio
 import json
 from contextlib import closing
 from dataclasses import replace
+from io import StringIO
+from types import SimpleNamespace
 
 import pytest
 
@@ -124,12 +126,23 @@ def test_limit_counts_incomplete_details_and_deduplicates_links():
 
 @pytest.mark.parametrize(("name", "value"), [
     ("limit", "0"), ("limit", "41"), ("seconds", "0"), ("seconds", "121"),
+    ("wait", "59"), ("wait", "901"), ("wait", "bad"),
     ("url", "https://hk.jobsdb.com/job/123/apply"), ("url", "https://example.org/jobs")
 ])
 def test_cli_rejects_invalid_inputs_before_browser_or_db(tmp_path, capsys, name, value):
     assert main(["--data-dir", str(tmp_path), f"--{name}", value]) == 1
     assert json.loads(capsys.readouterr().out)["status"] == "error"
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("options,expected", [([], "600"), (["--wait", "60"], "60"), (["--wait", "900"], "900")])
+def test_cli_passes_wait_to_worker(tmp_path, monkeypatch, options, expected):
+    def spawn(command, **kwargs):
+        assert command[-5:] == [str(tmp_path), LIST_URL, "40", "120", expected]
+        return SimpleNamespace(stdout=StringIO('{"status":"ok","keep_window":false}\n'), wait=lambda: 0)
+
+    monkeypatch.setattr("jobpilot.jobsdb_read_cli.subprocess.Popen", spawn)
+    assert main(["--data-dir", str(tmp_path), *options]) == 0
 
 
 def test_manual_wait_resumes_with_unused_read_time():
@@ -144,7 +157,7 @@ def test_manual_wait_resumes_with_unused_read_time():
         return Page(url, detail_html())
 
     async def manual(url, reason, seconds):
-        assert (url, reason, seconds) == (LIST_URL, CHALLENGE, 300)
+        assert (url, reason, seconds) == (LIST_URL, CHALLENGE, 600)
         now[0] += 210
         return Page(url, '<a data-automation="jobTitle" href="/job/123">岗</a>')
 
@@ -163,13 +176,13 @@ def test_manual_timeout_retains_committed_job(tmp_path):
         return Page(url, html)
 
     async def timeout(url, reason, seconds):
-        assert (url, reason, seconds) == ("https://hk.jobsdb.com/job/2", LOGIN, 300)
+        assert (url, reason, seconds) == ("https://hk.jobsdb.com/job/2", LOGIN, 60)
         raise TimeoutError
 
     path = storage.initialize(tmp_path)
     with closing(storage.connect(path)) as db:
-        result = asyncio.run(read_jobs(load, lambda job: save_job(db, job), wait_for_user=timeout))
-    assert result.status == "stopped" and result.keep_window and "300 秒" in result.reason
+        result = asyncio.run(read_jobs(load, lambda job: save_job(db, job), wait_for_user=timeout, wait_seconds=60))
+    assert result.status == "stopped" and result.keep_window and "60 秒" in result.reason
     assert result.inserted == 1
     with closing(storage.connect(path, read_only=True)) as db:
         assert db.execute("SELECT count(*) FROM jobsdb_description").fetchone()[0] == 1
@@ -255,3 +268,67 @@ def test_saved_jobs_link_does_not_block_a_public_detail():
     page = Page(url, html)
     assert not page.stop_reason()
     assert page.job("123").title == "合成岗"
+
+
+@pytest.mark.parametrize("message,release_at", [
+    ("Failed to create SingletonLock: File exists (17)", 4),
+    ("user data directory is already in use", None),
+    ("browserType.launchPersistentContext: Executable doesn't exist", None),
+])
+def test_profile_start_retries_only_for_contention(tmp_path, capsys, message, release_at):
+    from playwright.async_api import Error
+    from jobpilot.jobsdb_live import launch_profile
+
+    now = [0]
+    attempts = []
+    profile = tmp_path / "profile" / "jobsdb"
+
+    async def launch(path, **kwargs):
+        assert path == profile and kwargs["headless"] is False
+        attempts.append(now[0])
+        if now[0] != release_at:
+            raise Error(message)
+        return "context"
+
+    async def sleep(seconds):
+        assert seconds == 2
+        now[0] += seconds
+
+    start = launch_profile(launch, profile, clock=lambda: now[0], sleep=sleep)
+    if release_at is not None:
+        assert asyncio.run(start) == "context"
+        assert attempts == [0, 2, 4]
+    elif message.startswith("user data"):
+        with pytest.raises(RuntimeError, match="120 秒"):
+            asyncio.run(start)
+        assert now[0] == 120
+    else:
+        with pytest.raises(Error, match="Executable"):
+            asyncio.run(start)
+        assert attempts == [0]
+        assert not capsys.readouterr().out
+        return
+    assert capsys.readouterr().out.count("请先关闭之前打开的那个 Chromium 窗口") == 1
+
+
+def test_two_challenges_share_one_human_budget():
+    now = [0]
+    calls = []
+
+    async def load(url, seconds):
+        calls.append(("read", seconds))
+        now[0] += 2
+        return Page(url, "<title>Just a moment...</title>", 403)
+
+    async def manual(url, reason, seconds):
+        calls.append(("wait", seconds))
+        if url == LIST_URL:
+            now[0] += 50
+            return Page(url, '<a data-automation="jobTitle" href="/job/1">岗</a>')
+        now[0] += seconds
+        return Page(url, detail_html())
+
+    result = asyncio.run(read_jobs(load, pytest.fail, wait_seconds=60, wait_for_user=manual, clock=lambda: now[0]))
+    assert calls == [("read", 120), ("wait", 60), ("read", 118), ("wait", 10)]
+    assert result.keep_window and result.status == "stopped" and "60 秒" in result.reason
+    assert (result.read, result.inserted, result.skipped) == (0, 0, 0)

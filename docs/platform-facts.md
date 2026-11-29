@@ -79,6 +79,8 @@
 
 ## 2026-11-30 现场观察
 
-在空的临时数据目录中，用 Playwright 1.65.2 和可见的 Google Chrome for Testing 159.0.8154.6 打开香港站列表 `https://hk.jobsdb.com/jobs`。首次导航遇到安全验证，命令提示人工操作并保持原窗口。300 秒内未观察到验证完成。命令以 1 退出并保留原窗口，读取、新增、跳过均为 0。本站详情 URL、岗位编号及需登录时的表现仍待现场核实。
-
-读取器从 `a[data-automation="jobTitle"]` 或 `a[data-automation="job-title"]` 提取编号，按 `/job/<编号>` 核对最终详情地址。详情以 `job-detail-title`、`advertiser-name`、`job-detail-location` 和 `jobAdDetails` 的 `data-automation` 节点读取岗位名、雇主、地区和正文。这些选择器已用最小合成 HTML 验证，本站本轮验证页未提供岗位节点。
+- 上轮用临时 profile 访问香港站，安全验证等待 300 秒到期。本轮首次使用固定数据目录 `/tmp/jobpilot-live` 和 profile `/tmp/jobpilot-live/profile/jobsdb`。Playwright 1.65.2 启动可见 Google Chrome for Testing 159.0.8154.6，一次启动成功，profile 占用重试次数为 0。
+- 入口为 `https://hk.jobsdb.com/jobs`。首次导航即出现安全验证，页面标题原文为 `Just a moment...`，路径为 `/jobs`。观察到的验证页 DOM 没有 `data-automation` 节点，也没有岗位卡片或下一页链接。读取器提示人工操作后轮询原窗口，600 秒内未观察到可读列表。命令退出码为 1，原窗口保留。读取 0，新增 0，跳过 0。
+- 同一目录的 Flask 平台页 `GET /platforms/jobsdb` 返回 200，只有 3 个默认样本。真实岗位详情、摘要和五步时间线的现场验收仍待完成。库中 attempt、claim、已用外发次数均为 0。
+- 岗位页面的 DOM 仍待核对。现有实现从 `a[data-automation="jobTitle"]` 或 `a[data-automation="job-title"]` 取编号，以 `/job/<编号>` 核对同岗详情。标题、雇主、地区、正文分别依赖 `job-detail-title`、`advertiser-name` 或 `job-detail-advertiser`、`job-detail-location`、`jobAdDetails`。翻页依赖 `rel="next"` 或 `data-automation="page-next"`。本轮没有取得岗位 DOM 来修正这些选择器，实际详情规范 URL、登录墙及「查看完整职位」控件的形态仍未知。
+- 合成用例验证了不完整岗位会跳过。现行判据要求同岗、标题与雇主齐全、正文至少 120 个字符，并排除末尾省略号等已识别的截断标记。实站 JD 的完整性尚待核实。
