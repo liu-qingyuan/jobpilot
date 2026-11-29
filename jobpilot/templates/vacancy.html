@@ -44,6 +44,12 @@
       {% if job.ledger_status %}
         <section class="panel settings" aria-label="JobsDB 岗位状态">
           {% include "jobsdb_read_status.html" %}
+          {% if job.ledger_status.needs_verification %}<p>请到 JobsDB 核对，避免重复投递。</p>{% endif %}
+          <form method="post" action="{{ url_for('deliver', alias_id=job.id) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit">投递</button>
+          </form>
+          {% if result %}<p>本次投递结果：{{ result.status }} {{ result.reason }}</p>{% endif %}
         </section>
       {% endif %}
       <details class="panel more" id="advanced">

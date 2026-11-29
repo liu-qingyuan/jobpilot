@@ -1,9 +1,14 @@
+import re
+import secrets
 from collections import Counter, defaultdict
+from contextlib import closing
+from datetime import UTC, date, datetime, time
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from flask import Flask, abort, g, render_template
+from flask import Flask, abort, g, redirect, render_template, request, session, url_for
 
-from . import ledger, storage
+from . import jobsdb_apply, ledger, storage
 from .facts import grouped_facts
 
 
@@ -52,10 +57,62 @@ def read_todos(db):
     """).fetchall()
 
 
+def delivery_materials(directory):
+    try:
+        config = jobsdb_apply.read_json(directory / "delivery.json")
+    except (OSError, ValueError, RecursionError):
+        abort(400, "delivery.json 缺失或 JSON 格式无效")
+    if not isinstance(config, dict) or set(config) != {"resume", "answers"}:
+        abort(400, "delivery.json 需要 resume 和 answers 字段")
+    if not isinstance(config["resume"], str) or not Path(config["resume"]).is_absolute():
+        abort(400, "简历必须使用绝对路径")
+    resume = Path(config["resume"])
+    try:
+        answers = jobsdb_apply.validate_answers(config["answers"])
+    except ValueError as exc:
+        abort(400, str(exc))
+    try:
+        jobsdb_apply.read_resume(resume)
+    except (OSError, ValueError):
+        abort(400, "简历必须是可读取的常规文件，不能使用符号链接")
+    return resume, answers
+
+
+def origin(url):
+    parts = urlsplit(url)
+    if parts.scheme not in {"http", "https"} or parts.username is not None:
+        raise ValueError
+    port = parts.port if parts.port is not None else (443 if parts.scheme == "https" else 80)
+    return parts.scheme, parts.hostname, port
+
+
 def create_app(data_dir: Path) -> Flask:
     app = Flask(__name__)
     app.config["TRUSTED_HOSTS"] = ["127.0.0.1", "localhost"]
+    app.secret_key = secrets.token_bytes(32)
     database = storage.initialize(data_dir)
+
+    @app.template_global()
+    def csrf_token():
+        if "csrf_token" not in session:
+            session["csrf_token"] = secrets.token_urlsafe(32)
+        return session["csrf_token"]
+
+    @app.before_request
+    def protect_write():
+        if request.method != "POST" or request.endpoint not in {"authorization", "deliver"}:
+            return
+        expected = session.get("csrf_token")
+        submitted = request.form.get("csrf_token", "")
+        if not expected or not secrets.compare_digest(expected.encode(), submitted.encode()):
+            abort(403, "表单校验失败，请刷新页面")
+        try:
+            local = origin(request.host_url)  # Flask has already checked TRUSTED_HOSTS.
+            for header in ("Origin", "Referer"):
+                if header in request.headers and origin(request.headers[header]) != local:
+                    abort(403, "请求来源必须为本机同源页面")
+        except ValueError:
+            abort(403, "请求来源无效")
 
     def db():
         if "ledger" not in g:
@@ -65,7 +122,10 @@ def create_app(data_dir: Path) -> Flask:
 
     def job_status(row):
         if row["channel"] == "jobsdb":
-            return ledger.status(db(), platform=row["channel"], platform_job_id=row["platform_job_id"])
+            state = ledger.status(db(), platform=row["channel"], platform_job_id=row["platform_job_id"],
+                                  include_claims=True)
+            state["needs_verification"] = bool(set(state["claims"]) - state["evidence"].keys())
+            return state
         return None
 
     @app.teardown_appcontext
@@ -78,7 +138,7 @@ def create_app(data_dir: Path) -> Flask:
     def restrict_page_resources(response):
         response.headers["Content-Security-Policy"] = (
             "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; "
-            "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+            "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
         )
         return response
 
@@ -129,8 +189,53 @@ def create_app(data_dir: Path) -> Flask:
             authorizations=settings["authorizations"],
         )
 
+    @app.post("/platforms/<channel>/authorization")
+    def authorization(channel):
+        if db().execute("SELECT 1 FROM platform WHERE id=?", (channel,)).fetchone() is None:
+            abort(400, "渠道不存在")
+        action = request.form.get("action")
+        if channel != "jobsdb" or action not in ("upload", "apply"):
+            abort(400, "该渠道不支持此授权动作")
+        raw_limit = request.form.get("max_outbound", "")
+        limit = raw_limit.lstrip("0") or "0"
+        if not re.fullmatch("[0-9]+", raw_limit) or len(limit) > 19 or int(limit) >= 2**63:
+            abort(400, "次数上限必须为有效的非负整数")
+        raw_date = request.form.get("expires_at", "")
+        try:
+            if not re.fullmatch("[0-9]{4}-[0-9]{2}-[0-9]{2}", raw_date):
+                raise ValueError
+            expiry = datetime.combine(date.fromisoformat(raw_date), time(23, 59, 59), UTC)
+        except ValueError:
+            abort(400, "到期日期无效，请使用年-月-日")
+        with closing(ledger.connect_writer(database)) as writer:
+            ledger.set_authorization(writer, platform=channel, action=action,
+                                     max_outbound=int(limit), expires_at=int(expiry.timestamp()))
+        return redirect(url_for("platform", channel=channel), code=303)
+
+    @app.post("/vacancies/<alias_id>/deliver")
+    def deliver(alias_id):
+        directory = database.parent
+        try:
+            with jobsdb_apply.run_lock(directory), closing(ledger.connect_writer(database)) as writer:
+                row = writer.execute("SELECT channel, platform_job_id FROM vacancy_alias WHERE id=?",
+                                     (alias_id,)).fetchone()
+                if row is None:
+                    abort(404, "岗位不存在")
+                if row["channel"] != "jobsdb":
+                    abort(400, "该平台不支持投递")
+                resume, answers = delivery_materials(directory)
+                target = row["platform_job_id"]
+                result = jobsdb_apply.run_delivery(
+                    writer, platform=row["channel"], platform_job_id=target,
+                    resume_bytes=lambda: jobsdb_apply.read_resume(resume),
+                    answers=answers, filename=resume.name, source=jobsdb_apply.JobsDBSource(target),
+                )
+        except jobsdb_apply.RunLocked as exc:
+            abort(409, str(exc))
+        return vacancy(alias_id, result=result)
+
     @app.get("/vacancies/<alias_id>")
-    def vacancy(alias_id):
+    def vacancy(alias_id, result=None):
         row = db().execute(JOB_ROWS + "WHERE a.id = ?", (alias_id,)).fetchone()
         if row is None:
             abort(404)
@@ -143,7 +248,7 @@ def create_app(data_dir: Path) -> Flask:
         """, (alias_id,)).fetchall()
         labels = ("发现", "匹配", "备料", job["contact_label"], "回执")
         job["ledger_status"] = job_status(row)
-        return render_template("vacancy.html", job=job, steps=steps, labels=labels)
+        return render_template("vacancy.html", job=job, steps=steps, labels=labels, result=result)
 
     @app.get("/inbox")
     def inbox():

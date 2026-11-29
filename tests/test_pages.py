@@ -1,3 +1,4 @@
+import json
 import re
 import sqlite3
 from contextlib import closing
@@ -8,7 +9,8 @@ from xml.etree.ElementTree import TreeBuilder
 
 import pytest
 
-from jobpilot import create_app
+from apply_worker import ANSWERS, FILE, JOB, Source
+from jobpilot import create_app, jobsdb_apply, jobsdb_apply_cli, ledger, storage
 
 
 class PageParser(HTMLParser):
@@ -843,7 +845,7 @@ def test_evidence_samples_are_available_after_start_and_restart(data_dir, versio
             assert visible_text(page(client, f"/vacancies/{original_id}").find(".//h1")) == original_title
 
 
-def test_navigation_and_assets_stay_local_and_read_only(client):
+def test_navigation_assets_and_forms_stay_local(client):
     pending = {"/"}
     visited = set()
     assets = set()
@@ -858,8 +860,21 @@ def test_navigation_and_assets_stay_local_and_read_only(client):
         assert [(visible_text(link), link.attrib["href"]) for link in nav_links] == [
             ("工作台", "/"), ("待处理", "/inbox"),
         ]
-        assert not any(element.tag in {"form", "input", "button", "iframe", "base"}
+        assert not any(element.tag in {"iframe", "base"}
                        for element in document.iter())
+        forms = document.findall(".//form")
+        expected = []
+        if path == "/platforms/jobsdb":
+            expected = [path + "/authorization"]
+        elif path.startswith("/vacancies/jobsdb-"):
+            expected = [path + "/deliver"]
+        assert [form.attrib["action"] for form in forms] == expected
+        for form in forms:
+            assert form.attrib["method"].lower() == "post"
+            assert form.find("input[@type='hidden'][@name='csrf_token']").get("value")
+            assert client.get(form.attrib["action"]).status_code == 405
+        for script in document.iter("script"):
+            assert script.get("src") and not visible_text(script)
         assert "CONTACTED" not in visible_text(document)
         assert "UNKNOWN" not in visible_text(document)
         assert "EXCEPTION" not in visible_text(document)
@@ -883,7 +898,7 @@ def test_navigation_and_assets_stay_local_and_read_only(client):
         pending -= visited
         assert client.post(path).status_code == 405
         policy = client.get(path).headers.get("Content-Security-Policy", "")
-        assert "default-src 'none'" in policy and "form-action 'none'" in policy
+        assert "default-src 'none'" in policy and "form-action 'self'" in policy
 
     assert visited == {
         "/", "/inbox", "/platforms/boss", "/platforms/jobsdb", "/platforms/offertoday",
@@ -898,3 +913,162 @@ def test_navigation_and_assets_stay_local_and_read_only(client):
         assert client.get(path).status_code == 200
     css = client.get("/static/app.css").get_data(as_text=True)
     assert "@import" not in css and "url(" not in css
+
+
+PLATFORM = "/platforms/jobsdb"
+VACANCY = "/vacancies/jobsdb-cedar"
+AUTH = {"action": "upload", "max_outbound": "5", "expires_at": "2099-12-31"}
+
+
+def token(client, path):
+    return page(client, path).find(".//input[@name='csrf_token']").attrib["value"]
+
+
+def snapshot(db):
+    return {table: db.execute(f"SELECT * FROM {table}").fetchall()
+            for table in ("authorization", "attempt", "claim")}
+
+
+def test_save_authorization_preserves_usage(client, sample_data):
+    sample_data.execute("INSERT INTO authorization VALUES ('jobsdb', 'upload', 4, 2, 100)")
+    for cap, remaining in [(5, 3), (1, 0)]:
+        response = client.post(PLATFORM + "/authorization", headers={"Origin": "http://localhost"},
+                               data={**AUTH, "csrf_token": token(client, PLATFORM), "max_outbound": cap})
+        assert response.status_code == 303 and response.location == PLATFORM
+        values = definition_values(page(client, response.location).find(".//dl[@class='authorization']"))
+        assert values["上传"] == f"上限 {cap} 次 · 已用 2 次 · 有效余量 {remaining} 次 · 到期 2099-12-31 23:59:59 UTC"
+        sample_data.row_factory = sqlite3.Row
+        state = ledger.status(sample_data, platform="jobsdb", platform_job_id=None)
+        assert state["authorizations"]["upload"]["remaining"] == remaining
+
+
+@pytest.mark.parametrize("path,overrides", [
+    (PLATFORM, {"action": "other"}), (PLATFORM, {"max_outbound": "-1"}),
+    (PLATFORM, {"max_outbound": "0.5"}), (PLATFORM, {"max_outbound": "9" * 40}),
+    (PLATFORM, {"expires_at": "2027-02-29"}), ("/platforms/missing", {}),
+])
+def test_invalid_authorization(client, sample_data, path, overrides):
+    before = snapshot(sample_data)
+    response = client.post(path + "/authorization", data={**AUTH, **overrides, "csrf_token": token(client, PLATFORM)})
+    assert response.status_code == 400
+    assert snapshot(sample_data) == before
+
+
+@pytest.fixture
+def materials(data_dir, sample_data):
+    resume = data_dir / FILE
+    resume.write_bytes(b"sample")
+    (data_dir / "delivery.json").write_text(json.dumps({"resume": str(resume), "answers": ANSWERS}))
+    sample_data.execute("UPDATE vacancy_alias SET platform_job_id=? WHERE id='jobsdb-cedar'", (JOB,))
+    for action in ("upload", "apply"):
+        sample_data.execute("INSERT INTO authorization VALUES ('jobsdb', ?, 3, 0, 4102444800)", (action,))
+    return Source(data_dir)
+
+
+@pytest.mark.parametrize("path,suffix", [(PLATFORM, "/authorization"), (VACANCY, "/deliver")])
+@pytest.mark.parametrize("csrf,headers", [
+    ("missing", {}), ("wrong", {}), ("no-session", {}), ("valid", {"Origin": "https://example.org"}),
+    ("valid", {"Referer": "http://localhost:9999/"}), ("valid", {"Origin": "http://localhost",
+                                                                 "Referer": "http://example.org/"}),
+])
+def test_writes_require_csrf_and_local_origin(client, app, sample_data, materials, monkeypatch,
+                                              path, suffix, csrf, headers):
+    monkeypatch.setattr(jobsdb_apply, "JobsDBSource", lambda _: materials)
+    payload = dict(AUTH)
+    if csrf != "missing":
+        payload["csrf_token"] = "invalid" if csrf == "wrong" else token(client, path)
+    if csrf == "no-session":
+        client = app.test_client()
+    before = snapshot(sample_data)
+    response = client.post(path + suffix, data=payload, headers=headers)
+    assert response.status_code == 403
+    assert snapshot(sample_data) == before and materials.actions() == [] and materials.reads == 0
+
+
+def post_delivery(client):
+    return client.post(VACANCY + "/deliver", data={"csrf_token": token(client, VACANCY)},
+                       headers={"Origin": "http://localhost"})
+
+
+def test_delivery_and_reopen(client, sample_data, materials, monkeypatch):
+    monkeypatch.setattr(jobsdb_apply, "JobsDBSource", lambda _: materials)
+    response = post_delivery(client)
+    assert response.status_code == 200
+    for value in ("SUBMITTED", "已上传（平台编号 doc1）", "已提交（平台凭据", "已送达"):
+        assert value in response.get_data(as_text=True)
+    before = snapshot(sample_data)
+    repeated = post_delivery(client).get_data(as_text=True)
+    assert "SKIPPED" in repeated and "已提交" in repeated
+    assert materials.actions() == ["upload", "apply"] and snapshot(sample_data) == before
+
+
+def test_unknown_claim_and_lock(client, data_dir, sample_data, materials, monkeypatch):
+    monkeypatch.setattr(jobsdb_apply, "JobsDBSource", lambda _: materials)
+    with jobsdb_apply.run_lock(data_dir):
+        before = snapshot(sample_data)
+        response = post_delivery(client)
+        assert response.status_code == 409 and "已有进程在投递" in response.get_data(as_text=True)
+        assert snapshot(sample_data) == before and materials.reads == 0
+    sample_data.row_factory = sqlite3.Row
+    ledger.claim_step(sample_data, platform="jobsdb", platform_job_id=JOB, step="upload", material_sha256="ab" * 32)
+    before = snapshot(sample_data)
+    response = post_delivery(client).get_data(as_text=True)
+    assert "UNKNOWN" in response and "上传结果未明" in response
+    for document in (response, client.get(PLATFORM).get_data(as_text=True)):
+        assert "到 JobsDB 核对" in document
+    assert snapshot(sample_data) == before and materials.actions() == []
+
+
+@pytest.mark.parametrize("invalid", ["missing", "json", "answers", "relative", "link", "directory"])
+def test_invalid_materials(client, data_dir, sample_data, materials, monkeypatch, invalid):
+    monkeypatch.setattr(jobsdb_apply, "JobsDBSource", lambda _: materials)
+    path = data_dir / "delivery.json"
+    resume = data_dir / FILE
+    if invalid == "missing":
+        path.unlink()
+    elif invalid == "json":
+        path.write_text("{")
+    elif invalid == "answers":
+        path.write_text(json.dumps({"resume": str(resume), "answers": {"q": []}}))
+    elif invalid == "relative":
+        path.write_text(json.dumps({"resume": FILE, "answers": {}}))
+    else:
+        resume.unlink()
+        if invalid == "link":
+            resume.symlink_to(path)
+        else:
+            resume.mkdir()
+    before = snapshot(sample_data)
+    assert post_delivery(client).status_code == 400
+    assert snapshot(sample_data) == before and materials.actions() == [] and materials.reads == 0
+
+
+def test_cli_and_button_use_same_entry(client, data_dir, tmp_path, materials, monkeypatch):
+    from unittest.mock import Mock
+
+    entry = Mock(wraps=jobsdb_apply_cli.run_delivery)
+    assert jobsdb_apply.run_delivery is jobsdb_apply_cli.run_delivery
+    monkeypatch.setattr(jobsdb_apply, "run_delivery", entry)
+    monkeypatch.setattr(jobsdb_apply, "JobsDBSource", lambda _: materials)
+    assert "SUBMITTED" in post_delivery(client).get_data(as_text=True)
+    cli_dir = tmp_path / "cli"
+    with closing(ledger.connect_writer(storage.initialize(cli_dir))) as db:
+        for action in ("upload", "apply"):
+            ledger.set_authorization(db, platform="jobsdb", action=action, max_outbound=3, expires_at=4102444800)
+    answers = cli_dir / "answers.json"
+    answers.write_text(json.dumps(ANSWERS))
+    cli_source = Source(cli_dir)
+    monkeypatch.setattr(jobsdb_apply_cli, "JobsDBSource", lambda _: cli_source)
+    monkeypatch.setattr(jobsdb_apply_cli, "run_delivery", entry)
+    assert jobsdb_apply_cli.main(["--data-dir", str(cli_dir), "--job", JOB, "--resume", str(data_dir / FILE),
+                                  "--answers", str(answers)]) == 0
+    assert entry.call_count == 2
+    assert materials.actions() == cli_source.actions() == ["upload", "apply"]
+
+
+def test_placeholder_delivery_page(client, sample_data, materials):
+    before = snapshot(sample_data)
+    response = post_delivery(client)
+    assert response.status_code == 200
+    assert "ERROR 真实来源尚未接入" in response.get_data(as_text=True)
+    assert snapshot(sample_data) == before

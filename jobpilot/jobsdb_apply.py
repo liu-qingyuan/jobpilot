@@ -3,7 +3,9 @@
 import fcntl
 import hashlib
 import json
+import os
 import re
+import stat
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
@@ -13,6 +15,42 @@ from urllib.parse import urlsplit
 
 from . import ledger
 from .jobsdb_url import platform_job_id as parse_job_id
+
+
+def _unique_fields(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("答案含重复字段")
+        obj[key] = value
+    return obj
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields)
+
+
+def validate_answers(obj):
+    if not isinstance(obj, dict):
+        raise ValueError("答案必须是 JSON 对象")
+    for question, value in obj.items():
+        labels = value if isinstance(value, list) else [value]
+        if (not question.strip() or not labels
+                or not all(isinstance(label, str) and label.strip() for label in labels)
+                or len(set(labels)) != len(labels)):
+            raise ValueError("问题名或答案选值无效")
+    return obj
+
+
+def read_resume(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("简历必须是常规文件")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            return stream.read()
+    finally:
+        os.close(fd)
 
 
 class RunLocked(Exception):
