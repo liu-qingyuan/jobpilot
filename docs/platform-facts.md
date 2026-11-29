@@ -76,3 +76,9 @@
 - 可尝试读取范围内的官网岗位
 - 需要人工处理验证或补充资料
 - 申请回执待核实，请勿重复提交
+
+## 2026-11-30 现场观察
+
+在空的临时数据目录中，用 Playwright 1.65.2 和可见的 Google Chrome for Testing 159.0.8154.6 打开香港站列表 `https://hk.jobsdb.com/jobs`。首次导航遇到安全验证，命令提示人工操作并保持原窗口。300 秒内未观察到验证完成。命令以 1 退出并保留原窗口，读取、新增、跳过均为 0。本站详情 URL、岗位编号及需登录时的表现仍待现场核实。
+
+读取器从 `a[data-automation="jobTitle"]` 或 `a[data-automation="job-title"]` 提取编号，按 `/job/<编号>` 核对最终详情地址。详情以 `job-detail-title`、`advertiser-name`、`job-detail-location` 和 `jobAdDetails` 的 `data-automation` 节点读取岗位名、雇主、地区和正文。这些选择器已用最小合成 HTML 验证，本站本轮验证页未提供岗位节点。

@@ -12,7 +12,7 @@ from typing import Protocol
 from urllib.parse import urlsplit
 
 from . import ledger
-from .jobsdb_read import platform_job_id as parse_job_id
+from .jobsdb_url import platform_job_id as parse_job_id
 
 
 class RunLocked(Exception):
