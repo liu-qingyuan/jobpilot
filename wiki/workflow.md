@@ -17,7 +17,7 @@
 ## 实施、门禁与测试
 
 - 2026-11-30：实施流程约定使用 `implement-spec-subagent-lqy`，主线程为唯一整合者；这是流程约定，不表示当日已启动实施。实施须有用户明确授权，规划确认不等于实施授权。参见[用户偏好](user-preferences.md)。
-- 2026-11-30：Feature 记录门禁判定为「暂缓」，原因是当时没有真实能力与通过的测试；不得报告为已安装。门禁规则来源：[Feature 记录约定](../docs/agents/feature-docs.md)。
+- 2026-11-30：Feature 记录门禁在规划时暂缓，当时尚无真实能力与通过的测试。#6 交付时已启用，见下方交付记录。[Feature 记录约定](../docs/agents/feature-docs.md)
 - 2026-11-30：用户确认测试接缝为页面层，使用 Flask 测试客户端；这是测试方案约定，不表示测试已通过。
 
 ## 项目约定
@@ -32,3 +32,4 @@
 - **2026-11-30**　[#3 冷启动后走通两岗与材料待办](https://github.com/liu-qingyuan/jobpilot/issues/3)已交付，提交为 [`3082367dc867a5c7b627141f285cdc07c5703021`](https://github.com/liu-qingyuan/jobpilot/commit/3082367dc867a5c7b627141f285cdc07c5703021)，全量 pytest 13 项通过。同一数据目录重启后，两个岗位链接保持稳定，仍为两岗一待办。常规真实浏览器会话的进程级网络流量待观测。现有样本均为合成数据，实站登录、真实岗位与平台回执待验证。
 - **2026-11-30**　#4 已交付并关闭。Boss 直聘展示首联结果待核对，JobsDB 分开展示申请提交依据和附件接收核对线索。默认样本从两岗一条待办增为四岗一条待办，SQLite 自动升级至 schema v2。全量 pytest 18 项通过，覆盖同一岗位别名的证据切换、v1 数据保留及重启。实站登录、真实岗位、平台回执及真实浏览器会话的进程级网络流量待验证。七岗四待办的整体验收由 #6 跟进。[代码提交 `2c7075c5e10504f363726c22b51e70c55fa19994`](https://github.com/liu-qingyuan/jobpilot/commit/2c7075c5e10504f363726c22b51e70c55fa19994) · [#4 交付证据](https://github.com/liu-qingyuan/jobpilot/issues/4#issuecomment-7261442487)
 - **2026-11-30**　#5 已交付并关闭。首页新增 OfferToday 入口和置灰的官网卡，三平台按能力显示岗位列表与只读设置。默认七岗按 Boss 直聘、JobsDB、OfferToday 顺序为 3/3/1，待跟进为 2/1/1。SQLite 升至 schema v3，增加 5 列、0 张表。全量 pytest 34 项通过，另验证了迁移失败回滚、Chrome 窄屏单列及青屿信息详情就地展开。实站登录、真实岗位、平台回执和应用进程及浏览器会话的回环外流量待验证。七岗四条待办及冷启动、重启的整体验收由 #6 承接。[代码提交 `d2b79a1ef703e3269de859463aa0173ad69f1d22`](https://github.com/liu-qingyuan/jobpilot/commit/d2b79a1ef703e3269de859463aa0173ad69f1d22) · [#5 交付证据](https://github.com/liu-qingyuan/jobpilot/issues/5#issuecomment-7261605387)
+- **2026-11-30**　#6 已交付并关闭，M1 四张票均已关闭，父规格 #1 验收通过并关闭。全量 pytest 45 项通过，SQLite 升至 schema v4，旧库升级保留记录，注入迁移失败后可回滚并重试。真实进程冷启动、同目录重启各走查七岗四待办，原岗位别名链接保持稳定。应用与浏览器会话观测到的回环外请求为 0。Feature 门禁已启用，`core.hooksPath` 为 `.feature-docs/hooks`，`local-workbench` 记录为 `fresh`。现有材料为合成样本，实站读取、登录、发送和真实回执留待后续验收。[代码提交 `e9700acd91c1cba40598bdf8e3054b27f6d29760`](https://github.com/liu-qingyuan/jobpilot/commit/e9700acd91c1cba40598bdf8e3054b27f6d29760) · [#6 交付证据](https://github.com/liu-qingyuan/jobpilot/issues/6#issuecomment-7261777262) · [M1 验收证据](https://github.com/liu-qingyuan/jobpilot/issues/1#issuecomment-7261784200) · [Feature 记录](../docs/features/local-workbench.md)
