@@ -79,8 +79,9 @@
 
 ## 2026-11-30 现场观察
 
-- 上轮用临时 profile 访问香港站，安全验证等待 300 秒到期。本轮首次使用固定数据目录 `/tmp/jobpilot-live` 和 profile `/tmp/jobpilot-live/profile/jobsdb`。Playwright 1.65.2 启动可见 Google Chrome for Testing 159.0.8154.6，一次启动成功，profile 占用重试次数为 0。
-- 入口为 `https://hk.jobsdb.com/jobs`。首次导航即出现安全验证，页面标题原文为 `Just a moment...`，路径为 `/jobs`。观察到的验证页 DOM 没有 `data-automation` 节点，也没有岗位卡片或下一页链接。读取器提示人工操作后轮询原窗口，600 秒内未观察到可读列表。命令退出码为 1，原窗口保留。读取 0，新增 0，跳过 0。
-- 同一目录的 Flask 平台页 `GET /platforms/jobsdb` 返回 200，只有 3 个默认样本。真实岗位详情、摘要和五步时间线的现场验收仍待完成。库中 attempt、claim、已用外发次数均为 0。
-- 岗位页面的 DOM 仍待核对。现有实现从 `a[data-automation="jobTitle"]` 或 `a[data-automation="job-title"]` 取编号，以 `/job/<编号>` 核对同岗详情。标题、雇主、地区、正文分别依赖 `job-detail-title`、`advertiser-name` 或 `job-detail-advertiser`、`job-detail-location`、`jobAdDetails`。翻页依赖 `rel="next"` 或 `data-automation="page-next"`。本轮没有取得岗位 DOM 来修正这些选择器，实际详情规范 URL、登录墙及「查看完整职位」控件的形态仍未知。
-- 合成用例验证了不完整岗位会跳过。现行判据要求同岗、标题与雇主齐全、正文至少 120 个字符，并排除末尾省略号等已识别的截断标记。实站 JD 的完整性尚待核实。
+- 本轮通过 Playwright 1.65.2 启动正式 Google Chrome 158.0.8127.37。已从进程核对可执行文件 `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`。数据目录为 `/tmp/jobpilot-live`，独立 profile 为 `/tmp/jobpilot-live/profile/jobsdb`。本读取器只使用正式 Chrome，安全验证由用户本人在可见窗口完成，不使用任何自动求解器。
+- 入口为 `https://hk.jobsdb.com/jobs`。07:33:22（UTC+8）首次导航显示 `Just a moment...`，主文档返回 HTTP 403，响应头含 `cf-mitigated: challenge`。读取器提示用户完成验证后停留在岗位列表页，随后只轮询原窗口。07:35:43 和 07:37:01 又观察到同一路径的主文档返回 403 和相同验证头。始终没有观察到可读列表，也没有发起详情导航。无法从这些响应判断用户是否完成过验证控件。
+- 人工等待期间页面关闭，命令以 1 退出，`keep_window=false`。验证结果为未观察到通过。读取 0、新增 0、跳过 0。此前使用 Chrome for Testing 时，曾验证过 600 秒到期后保留原窗口；此前正式 Chrome 的一次试读也因等待期间关窗而停止。
+- 本轮退出后，同一目录的 Flask 平台页 `GET /platforms/jobsdb` 返回 200。「已发现」中仅有默认样本；平台页三个岗位均来自 `sample-v1`。真实岗位编号、标题和详情返回码待取证，摘要、五步时间线及「尚未上传／尚未申请／未送达」仍待真实岗位验证。库中 attempt、claim、已用外发次数均为 0。
+- 岗位 DOM 未取得，本轮无法给出实站选择器差异。当前解析列表卡片使用 `a[data-automation="jobTitle"]` 或 `a[data-automation="job-title"]`，从链接提取编号，按香港站 `/job/<编号>` 核对详情。详情的标题、雇主、地区和正文分别读取 `job-detail-title`、`advertiser-name` 或 `job-detail-advertiser`、`job-detail-location`、`jobAdDetails`。下一页使用 `rel="next"` 或 `data-automation="page-next"`。这些选择器及规范详情 URL 仍待实站确认。
+- 假页面覆盖同岗核对、标题与雇主必填、正文至少 120 字符及末尾截断提示。本轮增加「查看完整职位／查看完整職位」的正文末尾文案和链接、按钮判据，命中即跳过；实站控件的位置和文案仍待核对。

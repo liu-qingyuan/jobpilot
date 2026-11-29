@@ -4,11 +4,12 @@ from contextlib import closing
 from dataclasses import replace
 from io import StringIO
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
 from jobpilot import storage
-from jobpilot.jobsdb_live import CHALLENGE, LIST_URL, LOGIN, Job, Page, read_jobs, save_job, validate
+from jobpilot.jobsdb_live import BrowserPages, CHALLENGE, LIST_URL, LOGIN, Job, Page, read_jobs, run_browser, save_job, validate
 from jobpilot.jobsdb_read_cli import main
 
 
@@ -191,8 +192,135 @@ def test_manual_timeout_retains_committed_job(tmp_path):
 
 def test_body_only_challenge_and_login_wall():
     assert Page(LIST_URL, "<main><p>Verify you are human</p></main>").stop_reason() == CHALLENGE
+    assert Page(LIST_URL, "<main><p>Security <strong>check</strong></p></main>").stop_reason() == CHALLENGE
+    assert not Page(LIST_URL, "<p>Run a security check on each release.</p>").stop_reason()
     assert Page(LIST_URL, "<main>Please sign in to view jobs</main>").stop_reason() == LOGIN
     assert not Page(LIST_URL, '<nav><a href="/login">Sign in</a></nav>').stop_reason()
+
+
+def test_missing_chrome_stops_before_starting_browser(tmp_path, monkeypatch):
+    monkeypatch.setattr("jobpilot.jobsdb_live.CHROME_APP", tmp_path / "Google Chrome.app")
+    with pytest.raises(RuntimeError, match="未找到正式 Google Chrome"):
+        asyncio.run(run_browser(tmp_path, LIST_URL, 40, 120, pytest.fail))
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("visible", [True, False])
+def test_challenge_iframe_requires_visibility(visible):
+    frames = SimpleNamespace(count=AsyncMock(return_value=int(visible)))
+    page = SimpleNamespace(url=LIST_URL, on=Mock(), locator=Mock(return_value=frames),
+                           content=AsyncMock(return_value='<iframe src="https://challenges.cloudflare.com/"></iframe>'))
+    snapshot = asyncio.run(BrowserPages(page).snapshot())
+    assert snapshot.stop_reason() == (CHALLENGE if visible else "")
+    assert ":visible" in page.locator.call_args.args[0]
+
+
+def test_main_document_challenge_resumes_only_after_recognized_list(monkeypatch, capsys):
+    page = SimpleNamespace(url=LIST_URL, on=Mock(), main_frame=object())
+    source = BrowserPages(page)
+    on_response = page.on.call_args.args[1]
+
+    def respond(status, headers, *, frame=page.main_frame):
+        request = SimpleNamespace(is_navigation_request=lambda: True, frame=frame)
+        on_response(SimpleNamespace(url=page.url, request=request, status=status, headers=headers))
+
+    async def navigate(url, **kwargs):
+        page.url = url
+        if url == LIST_URL:
+            respond(403, {"cf-mitigated": "challenge"})
+            respond(200, {}, frame=object())  # 子框架不能清除主文档的断点。
+        else:
+            respond(200, {})
+
+    async def manual_navigation(_seconds):
+        respond(200, {})
+
+    monkeypatch.setattr(asyncio, "sleep", manual_navigation)
+    page.goto = AsyncMock(side_effect=navigate)
+    page.content = AsyncMock(side_effect=[
+        "<main></main>", "<main></main>", '<a data-automation="jobTitle" href="/job/42">岗位</a>', detail_html(),
+    ])
+    result = asyncio.run(read_jobs(source.load, lambda job: job.number == "42", wait_for_user=source.wait_for_user))
+    assert (result.status, result.read, result.inserted) == ("ok", 1, 1)
+    assert [call.args[0] for call in page.goto.await_args_list] == [LIST_URL, "https://hk.jobsdb.com/job/42"]
+    assert "请在浏览器窗口里完成 JobsDB 的安全验证" in capsys.readouterr().out
+
+
+def test_challenge_after_observed_recovery_stops_before_next_job(monkeypatch):
+    page = SimpleNamespace(url=LIST_URL, on=Mock())
+
+    async def navigate(url, **kwargs):
+        page.url = url
+
+    page.goto = AsyncMock(side_effect=navigate)
+    page.content = AsyncMock(side_effect=[
+        "<title>Just a moment...</title>", '<a data-automation="jobTitle" href="/job/42">岗位</a>',
+        "<main>Verify you are human</main>",
+    ])
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    source = BrowserPages(page)
+    result = asyncio.run(read_jobs(source.load, pytest.fail, wait_for_user=source.wait_for_user))
+    assert result.status == "stopped" and "再次出现" in result.reason
+    assert (result.read, result.inserted, result.skipped) == (0, 0, 0)
+    assert page.goto.await_count == 2
+
+
+@pytest.mark.parametrize("control", ['<button>查看完整<span>职位</span></button>', '<a href="/job/123">查看完整職位</a>'])
+def test_full_job_control_marks_truncated_detail(control):
+    page = Page("https://hk.jobsdb.com/job/123", detail_html() + control)
+    assert page.job("123") is None
+
+
+def test_cli_exits_one_without_waiting_for_retained_window(tmp_path, monkeypatch):
+    summary = {"status": "stopped", "keep_window": True}
+    worker = SimpleNamespace(stdout=StringIO(json.dumps(summary) + "\n"), wait=Mock())
+    monkeypatch.setattr("jobpilot.jobsdb_read_cli.subprocess.Popen", lambda *args, **kwargs: worker)
+    assert main(["--data-dir", str(tmp_path)]) == 1
+    worker.wait.assert_not_called()
+
+
+def test_verification_timeout_reports_before_user_closes_window(tmp_path, monkeypatch):
+    page = SimpleNamespace(url=LIST_URL, goto=AsyncMock(), on=Mock(), remove_listener=Mock(),
+                           content=AsyncMock(return_value="<title>Just a moment...</title>"))
+    context = SimpleNamespace(pages=[page], on=Mock(), close=AsyncMock())
+    launch = AsyncMock(return_value=context)
+    playwright = MagicMock()
+    playwright.__aenter__.return_value = SimpleNamespace(chromium=SimpleNamespace(launch_persistent_context=launch))
+    monkeypatch.setattr("playwright.async_api.async_playwright", lambda: playwright)
+    monkeypatch.setattr("jobpilot.jobsdb_live.CHROME_APP", tmp_path)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock(side_effect=TimeoutError))
+
+    async def run():
+        reported = asyncio.get_running_loop().create_future()
+        worker = asyncio.create_task(run_browser(tmp_path, LIST_URL, 40, 120, reported.set_result))
+        result = await asyncio.wait_for(reported, 1)
+        assert result.status == "stopped" and result.keep_window and "600 秒" in result.reason
+        assert not worker.done()
+        context.close.assert_not_awaited()
+        assert context.on.call_args.args[0] == "close"
+        context.on.call_args.args[1](context)
+        assert await worker == result
+
+    asyncio.run(run())
+    assert launch.call_args.args == (tmp_path / "profile" / "jobsdb",)
+    context.close.assert_awaited_once()
+    page.goto.assert_awaited_once()
+
+
+def test_closed_page_during_manual_verification_stops_read(monkeypatch):
+    from playwright.async_api import Error
+
+    page = SimpleNamespace(
+        url=LIST_URL, on=Mock(), goto=AsyncMock(), is_closed=lambda: True,
+        content=AsyncMock(side_effect=["<title>Just a moment...</title>", Error("Target closed")]),
+    )
+    source = BrowserPages(page)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    result = asyncio.run(read_jobs(source.load, pytest.fail, wait_for_user=source.wait_for_user))
+    assert result.status == "stopped" and result.reason == "人工等待期间 JobsDB 页面已关闭。"
+    assert not result.keep_window
+    assert (result.read, result.inserted, result.skipped) == (0, 0, 0)
+    page.goto.assert_awaited_once()
 
 
 def test_read_only_pages_after_reopening(tmp_path):
@@ -285,6 +413,7 @@ def test_profile_start_retries_only_for_contention(tmp_path, capsys, message, re
 
     async def launch(path, **kwargs):
         assert path == profile and kwargs["headless"] is False
+        assert kwargs["channel"] == "chrome" and kwargs["accept_downloads"] is False
         attempts.append(now[0])
         if now[0] != release_at:
             raise Error(message)
@@ -308,7 +437,7 @@ def test_profile_start_retries_only_for_contention(tmp_path, capsys, message, re
         assert attempts == [0]
         assert not capsys.readouterr().out
         return
-    assert capsys.readouterr().out.count("请先关闭之前打开的那个 Chromium 窗口") == 1
+    assert capsys.readouterr().out.count("请先关闭之前打开的 JobsDB 专用 Chrome 窗口") == 1
 
 
 def test_two_challenges_share_one_human_budget():

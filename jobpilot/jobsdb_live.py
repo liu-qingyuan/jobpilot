@@ -5,6 +5,7 @@ import re
 from collections import defaultdict
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from time import monotonic
@@ -14,6 +15,7 @@ from . import storage
 from .jobsdb_url import platform_job_id, valid_list_url
 
 LIST_URL = "https://hk.jobsdb.com/jobs"
+CHROME_APP = Path("/Applications/Google Chrome.app")
 DEFAULT_WAIT = 600
 LOGIN = "需要登录 JobsDB"
 CHALLENGE = "需要完成安全验证或验证码"
@@ -40,7 +42,7 @@ class Job:
 class Page(HTMLParser):
     """只收集可识别的岗位节点、列表链接和访问断点。"""
 
-    def __init__(self, url, html, status=200):
+    def __init__(self, url, html, status=200, *, challenge=False):
         super().__init__()
         self.url = url
         self.status = status
@@ -49,7 +51,7 @@ class Page(HTMLParser):
         self.fields = defaultdict(list)
         self.text = []
         self.stack = []
-        self.challenge = False
+        self.challenge = challenge
         self.password = False
         self.feed(html)
         self.close()
@@ -64,8 +66,12 @@ class Page(HTMLParser):
             if tag in BLOCK:
                 self.handle_data("\n")
             name = FIELDS.get(key)
-            if not name and tag in ("title", "h1", "h2"):
+            if tag == "title":
+                name = "document_title"
+            elif not name and tag in ("h1", "h2"):
                 name = "heading"
+            elif not name and tag in ("a", "button"):
+                name = "control"
             if name:
                 capture = []
                 self.fields[name].append(capture)
@@ -76,7 +82,8 @@ class Page(HTMLParser):
                 if "next" in (a.get("rel") or "").split() or key == "page-next":
                     self.next_url = urljoin(self.url, href)
             if tag == "iframe":
-                self.challenge |= bool(re.search("challenge|captcha", str(a), re.I))
+                self.challenge |= any(re.search("challenge|captcha", a.get(attr) or "", re.I)
+                                      for attr in ("src", "title", "name"))
             if tag == "input" and a.get("type") == "password":
                 self.password = True
         if tag not in VOID:
@@ -104,19 +111,21 @@ class Page(HTMLParser):
         return values.pop() if len(values) == 1 else ""
 
     def stop_reason(self):
-        headings = " ".join("".join(parts) for parts in self.fields["heading"]).casefold()
+        headings = " ".join("".join(parts) for parts in
+                            self.fields["document_title"] + self.fields["heading"]).casefold()
         # 访客导航中的 Sign in 很常见，只有明确的访问断点才等待人工处理。
         wall = " ".join(" ".join(self.text).casefold().split())
+        lines = [" ".join(line.casefold().split()) for line in "".join(self.text).splitlines()]
         parts = urlsplit(self.url)
         if self.status == 429 or re.search(r"too many requests|rate limit|请求过多|請求過多", headings):
             return "JobsDB 已限流"
-        if self.challenge or re.search(r"verify you are human|performing security verification", wall) or re.search(
-            r"just a moment|attention required|unusual traffic|请稍候|verify you are human|security (check|verification)|captcha|安全驗證|安全验证|請稍候", headings
-        ):
+        if (self.challenge or "security check" in lines
+                or re.search(r"verify you are human|performing security verification", wall)
+                or re.search(r"just a moment|attention required|unusual traffic|请稍候|verify you are human|"
+                             r"security (check|verification)|captcha|安全驗證|安全验证|請稍候", headings)):
             return CHALLENGE
         login_prompt = re.compile(r"(?:please )?(?:sign|log) in to (?:continue|view jobs|view this job)[.!]?")
-        login_required = any(login_prompt.fullmatch(" ".join(line.casefold().split()))
-                             for line in "".join(self.text).splitlines())
+        login_required = any(login_prompt.fullmatch(line) for line in lines)
         if (login_required
                 or self.password or self.status == 401 or parts.hostname in {"id.seek.com", "auth.seek.com", "login.seek.com"}
                 or re.search(r"/(?:oauth|auth|login|signin|sign-in)(?:/|$)", parts.path, re.I)
@@ -133,8 +142,9 @@ class Page(HTMLParser):
         if self.url.split("?")[0].split("#")[0].rstrip("/") != canonical:
             return None
         title, company, jd = (self.field(name) for name in ("title", "company", "jd"))
-        preview = re.search(r"(?:\.\.\.|…|\bshow more|\bread more|顯示更多|展开全文)\s*$", jd, re.I)
-        if not title or not company or len(jd) < 120 or preview:
+        preview = re.search(r"(?:\.\.\.|…|\bshow more|\bread more|顯示更多|展开全文|查看完整職位|查看完整职位)\s*$", jd, re.I)
+        full_job_link = any("".join(parts).strip() in ("查看完整職位", "查看完整职位") for parts in self.fields["control"])
+        if not title or not company or len(jd) < 120 or preview or full_job_link:
             return None
         return Job(number, canonical, title, company, self.field("region") or "未知地区", jd)
 
@@ -282,16 +292,27 @@ class BrowserPages:
     def __init__(self, page):
         self.page = page
         self.status = 200
+        self.header_challenge = False
+        self.challenge_resolved = False
         page.on("response", self._response)
 
     def _response(self, response):
         request = response.request
         if request.is_navigation_request() and request.frame == self.page.main_frame:
             self.status = response.status
+            self.header_challenge = response.headers.get("cf-mitigated", "").casefold() == "challenge"
+            if self.header_challenge:
+                when = datetime.now().astimezone().isoformat(timespec="seconds")
+                print(f"{when} 主文档 {urlsplit(response.url).path} HTTP {self.status}，cf-mitigated: challenge", flush=True)
 
     async def snapshot(self):
         html = await self.page.content()
-        return Page(self.page.url, html, self.status)
+        page = Page(self.page.url, html, self.status, challenge=self.header_challenge)
+        if page.challenge and not self.header_challenge:
+            frames = self.page.locator('iframe:is([src*="challenge" i], [title*="challenge" i], [name*="challenge" i], '
+                                       '[src*="captcha" i], [title*="captcha" i], [name*="captcha" i]):visible')
+            page.challenge = await frames.count() > 0
+        return page
 
     async def load(self, url, seconds):
         from playwright.async_api import TimeoutError as BrowserTimeout
@@ -300,26 +321,49 @@ class BrowserPages:
             await self.page.goto(url, wait_until="domcontentloaded", timeout=seconds * 1000)
         except BrowserTimeout:
             raise StopRead(DEADLINE) from None
-        return await self.snapshot()
+        page = await self.snapshot()
+        if page.stop_reason() == CHALLENGE:
+            title = " ".join(page.field("document_title").split())
+            print(f"验证页标题：{title or '（无标题）'}", flush=True)
+        return page
 
     async def wait_for_user(self, target, reason, seconds):
         from playwright.async_api import Error
 
-        print(f"【需要你操作】{reason}。剩余人工时间 {seconds:.0f} 秒，请在当前浏览器窗口操作，完成后回到岗位或列表页即可自动继续。", flush=True)
+        number = platform_job_id(target)
+        destination = "原岗位详情页" if number else "岗位列表页"
+        if reason == CHALLENGE and self.challenge_resolved:
+            raise StopRead("人工验证恢复后再次出现 JobsDB 安全验证，已停止读取。")
+        action = "JobsDB 的安全验证" if reason == CHALLENGE else "JobsDB 登录"
+        print(f"【需要你操作】请在浏览器窗口里完成 {action}，完成后停留在{destination}即可自动继续。"
+              f"剩余人工时间 {seconds:.0f} 秒。", flush=True)
 
+        waiting_for_challenge = reason == CHALLENGE
         while True:
             await asyncio.sleep(1)
             try:
                 page = await self.snapshot()
             except Error as exc:
+                if self.page.is_closed():
+                    raise StopRead("人工等待期间 JobsDB 页面已关闭。") from None
                 if "navigating" in str(exc) or "Execution context was destroyed" in str(exc):
                     continue
                 raise
             reason = page.stop_reason()
             if reason and reason not in (LOGIN, CHALLENGE):
                 return page
-            if not reason and (page.url.split("#")[0] == target or
-                               platform_job_id(target) and page.job(platform_job_id(target))):
+            if reason == CHALLENGE:
+                waiting_for_challenge = True
+            if reason:
+                continue
+            if number:
+                ready = (page.url.split("?")[0].split("#")[0].rstrip("/") == target
+                         and bool(page.fields["jd"] or page.fields["title"]))
+            else:
+                ready = page.url.split("#")[0] == target and bool(page.ids)
+            if ready:
+                if waiting_for_challenge:
+                    self.challenge_resolved = True
                 return page
 
 
@@ -330,14 +374,14 @@ async def launch_profile(launch, profile, *, clock=monotonic, sleep=asyncio.slee
     prompted = False
     while (left := deadline - clock()) > 0:
         try:
-            return await launch(profile, headless=False, accept_downloads=False, timeout=left * 1000)
+            return await launch(profile, channel="chrome", headless=False, accept_downloads=False, timeout=left * 1000)
         except Error as exc:
             if not re.search(r"SingletonLock[^\n]*file exists|Opening in existing browser session|"
                              r"(?:profile|user data directory)[^\n]*(?:in use|locked)|"
                              r"Failed to create a ProcessSingleton", str(exc), re.I):
                 raise
             if not prompted:
-                print("浏览器资料正被占用，请先关闭之前打开的那个 Chromium 窗口。"
+                print("浏览器资料正被占用，请先关闭之前打开的 JobsDB 专用 Chrome 窗口。"
                       "将每 2 秒重试，最多等待 120 秒。", flush=True)
                 prompted = True
         await sleep(min(2, max(0, deadline - clock())))
@@ -345,14 +389,14 @@ async def launch_profile(launch, profile, *, clock=monotonic, sleep=asyncio.slee
 
 
 async def run_browser(data_dir, url, limit, seconds, report, *, wait_seconds=DEFAULT_WAIT):
+    if not CHROME_APP.is_dir():
+        raise RuntimeError(f"未找到正式 Google Chrome，请先将 Google Chrome 安装到 {CHROME_APP}。")
     try:
         from playwright.async_api import async_playwright
     except ImportError:
         raise RuntimeError("缺少 Playwright，请运行 ./.venv/bin/pip install -r requirements.txt。") from None
 
     async with async_playwright() as pw:
-        if not Path(pw.chromium.executable_path).is_file():
-            raise RuntimeError("缺少 Chromium，请运行 ./.venv/bin/playwright install chromium。")
         path = storage.initialize(data_dir)
         context = await launch_profile(pw.chromium.launch_persistent_context, path.parent / "profile" / "jobsdb")
         closed = asyncio.Event()
@@ -364,6 +408,7 @@ async def run_browser(data_dir, url, limit, seconds, report, *, wait_seconds=DEF
                                          limit=limit, seconds=seconds, wait_seconds=wait_seconds,
                                          wait_for_user=source.wait_for_user)
             if result.keep_window:
+                source.page.remove_listener("response", source._response)
                 report(result)
                 # 命令已返回。只维持这个可交互窗口，用户关窗时释放 profile。
                 await closed.wait()
