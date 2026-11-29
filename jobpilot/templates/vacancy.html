@@ -36,6 +36,9 @@
       <aside class="panel next-step">
         <h2>下一步</h2>
         <p>{{ job.next_step }}</p>
+        {% if job.evidence_summary %}
+          <p class="evidence-summary">{{ job.evidence_summary }}</p>
+        {% endif %}
         <a id="advanced-link" href="#job-facts">查看岗位细节 ↓</a>
       </aside>
       <details class="panel more" id="advanced">

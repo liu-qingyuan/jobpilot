@@ -24,6 +24,9 @@
                   <div class="job-action">
                     <span class="badge {{ job.tone }}">{{ job.status }}</span>
                     <p>{{ job.next_step }}</p>
+                    {% if job.evidence_summary %}
+                      <p class="evidence-summary">{{ job.evidence_summary }}</p>
+                    {% endif %}
                   </div>
                   <span class="row-arrow" aria-hidden="true">↗</span>
                 </a>

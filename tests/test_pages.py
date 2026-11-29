@@ -1,6 +1,7 @@
 import sqlite3
 from contextlib import closing
 from html.parser import HTMLParser
+from pathlib import Path
 from urllib.parse import urlsplit
 from xml.etree.ElementTree import TreeBuilder
 
@@ -52,6 +53,24 @@ def sample_data(app, data_dir):
         yield db
 
 
+def remove_sample_jobs(db, alias_ids):
+    for table in ("todo", "vacancy_step", "vacancy_completion", "vacancy_evidence"):
+        db.execute(f"DELETE FROM {table} WHERE alias_id IN (?, ?)", alias_ids)
+    db.execute("DELETE FROM vacancy_alias WHERE id IN (?, ?)", alias_ids)
+
+
+@pytest.fixture
+def issue_3_client(client, sample_data):
+    remove_sample_jobs(sample_data, ("boss-tide", "jobsdb-field"))
+    return client
+
+
+@pytest.fixture
+def evidence_only_client(client, sample_data):
+    remove_sample_jobs(sample_data, ("boss-shio", "jobsdb-cedar"))
+    return client
+
+
 def page(client, path):
     response = client.get(path)
     assert response.status_code == 200, path
@@ -65,8 +84,16 @@ def visible_text(element):
     return " ".join(" ".join(element.itertext()).split())
 
 
-def test_home_shows_two_jobs_and_one_todo(client):
-    home = page(client, "/")
+def detail_facts(detail):
+    facts = detail.find(".//details/dl")
+    return {
+        visible_text(label): visible_text(value)
+        for label, value in zip(facts.findall("dt"), facts.findall("dd"), strict=True)
+    }
+
+
+def test_home_shows_two_jobs_and_one_todo(issue_3_client):
+    home = page(issue_3_client, "/")
     cards = home.findall(".//ul[@class='platform-cards']/li/a")
     assert [visible_text(card.find("h2")) for card in cards] == ["Boss 直聘", "JobsDB"]
     assert all("1 个岗位" in visible_text(card) for card in cards)
@@ -86,12 +113,12 @@ def test_home_shows_two_jobs_and_one_todo(client):
     ids=["boss", "jobsdb"],
 )
 def test_platform_lists_only_its_job_in_discovered(
-    client, platform, company, role, status, next_step, other_company,
+    issue_3_client, platform, company, role, status, next_step, other_company,
 ):
-    home = page(client, "/")
+    home = page(issue_3_client, "/")
     card = next(card for card in home.findall(".//ul[@class='platform-cards']/li/a")
                 if visible_text(card.find("h2")) == platform)
-    listing = page(client, card.attrib["href"])
+    listing = page(issue_3_client, card.attrib["href"])
     assert visible_text(listing.find(".//h1")) == platform
     assert other_company not in visible_text(listing.find("body"))
     group = listing.find(".//section[@aria-label='已发现']")
@@ -116,7 +143,7 @@ def test_job_detail_matches_row_and_returns_to_its_platform(
 ):
     platform_path = f"/platforms/{channel}"
     listing = page(client, platform_path)
-    row = listing.find(".//a[@class='job']")
+    row = listing.find(".//section[@aria-label='已发现']//a[@class='job']")
     detail = page(client, row.attrib["href"])
     assert visible_text(detail.find(".//h1")) == visible_text(row.find(".//h3"))
     assert company in visible_text(detail.find(".//div[@class='detail-heading']"))
@@ -138,9 +165,8 @@ def test_job_detail_matches_row_and_returns_to_its_platform(
     assert f"返回 {visible_text(source)}" in visible_text(back)
     for link in (source, back):
         assert link.attrib["href"] == platform_path
-        assert page(client, link.attrib["href"]).find(".//a[@class='job']").attrib["href"] == (
-            row.attrib["href"]
-        )
+        returned = page(client, link.attrib["href"])
+        assert returned.find(f".//a[@href='{row.attrib['href']}']") is not None
 
 
 @pytest.mark.parametrize(
@@ -157,7 +183,8 @@ def test_advanced_panel_is_collapsed_and_has_a_local_details_link(
     client, channel, source, connection, match, material, hint,
 ):
     listing = page(client, f"/platforms/{channel}")
-    detail = page(client, listing.find(".//a[@class='job']").attrib["href"])
+    row = listing.find(".//section[@aria-label='已发现']//a[@class='job']")
+    detail = page(client, row.attrib["href"])
     disclosure = detail.find(".//details")
     assert visible_text(disclosure.find("summary")) == "高级 · 岗位细节"
     assert "open" not in disclosure.attrib
@@ -186,7 +213,7 @@ def test_todo_opens_the_same_jobsdb_alias_as_the_platform_row(client):
     details_link = todo.find(".//a")
     assert visible_text(details_link) == "查看材料"
     platform = page(client, "/platforms/jobsdb")
-    assert details_link.attrib["href"] == platform.find(".//a[@class='job']").attrib["href"]
+    assert platform.find(f".//a[@class='job'][@href='{details_link.attrib['href']}']") is not None
     assert visible_text(page(client, details_link.attrib["href"]).find(".//h1")) == "产品设计师"
 
 
@@ -205,15 +232,15 @@ def test_no_todos_hides_home_reminder_and_shows_inbox_empty_state(no_todo_client
     assert inbox.findall(".//article") == []
 
 
-def test_platform_rows_follow_recorded_list_membership(client, sample_data):
+def test_platform_rows_follow_recorded_list_membership(issue_3_client, sample_data):
     sample_data.execute("INSERT INTO platform_list VALUES ('jobsdb', '简历不匹配')")
     sample_data.execute("UPDATE vacancy_alias SET list_name = '简历不匹配' WHERE id = 'jobsdb-cedar'")
-    listing = page(client, "/platforms/jobsdb")
+    listing = page(issue_3_client, "/platforms/jobsdb")
     row, = listing.findall(".//a[@class='job']")
     assert "松间设计（示例）" in visible_text(row)
     assert row is listing.find(".//section[@aria-label='简历不匹配']//li/a")
     assert listing.find(".//section[@aria-label='已发现']//li/a") is None
-    detail = page(client, row.attrib["href"])
+    detail = page(issue_3_client, row.attrib["href"])
     assert "简历不匹配" in [visible_text(field) for field in detail.findall(".//details/dl/dd")]
 
 
@@ -223,7 +250,8 @@ def completed_goal_client(client, sample_data):
     sample_data.executescript("""
         INSERT INTO vacancy_completion
         VALUES ('jobsdb-cedar', '确认材料', '示例依据：本岗可使用示例简历 · 第一版。');
-        UPDATE vacancy_alias SET material_status = '已确认' WHERE id = 'jobsdb-cedar';
+        UPDATE vacancy_alias SET material_status = '已确认', blocked_step = '登录 JobsDB 后才能申请。'
+        WHERE id = 'jobsdb-cedar';
         UPDATE vacancy_step SET progress = '已确认', note = '已确认本岗使用的示例简历版本。', tone = 'past'
         WHERE alias_id = 'jobsdb-cedar' AND position = 3;
         UPDATE vacancy_step SET note = '材料已确认，申请仍需平台登录。'
@@ -235,7 +263,7 @@ def completed_goal_client(client, sample_data):
 
 def test_completed_current_goal_is_shown_in_both_row_and_detail(completed_goal_client):
     listing = page(completed_goal_client, "/platforms/jobsdb")
-    row = listing.find(".//a[@class='job']")
+    row = listing.find(".//section[@aria-label='已发现']//a[@class='job']")
     assert row.attrib["href"] == "/vacancies/jobsdb-cedar"
     assert "已完成" in visible_text(row.find(".//div[@class='job-action']/span"))
     detail = page(completed_goal_client, row.attrib["href"])
@@ -252,10 +280,137 @@ def test_evidence_for_a_different_goal_does_not_complete_the_job(client, sample_
         VALUES ('jobsdb-cedar', '完成预筛', '示例依据：本机预筛已通过。')
     """)
     listing = page(client, "/platforms/jobsdb")
-    row = listing.find(".//a[@class='job']")
+    row = listing.find(".//section[@aria-label='已发现']//a[@class='job']")
     assert visible_text(row.find(".//div[@class='job-action']/span")) == "卡住需处理"
     detail = page(client, row.attrib["href"])
     assert visible_text(detail.find(".//div[@class='detail-heading']/span")) == "卡住需处理"
+
+
+def test_boss_greeting_shows_unresolved_contact_without_retry(evidence_only_client):
+    listing = page(evidence_only_client, "/platforms/boss")
+    group = listing.find(".//section[@aria-label='已打招呼']")
+    assert group is not None
+    assert visible_text(group.find(".//h2")) == "已打招呼"
+    row, = group.findall(".//a[@class='job']")
+    assert listing.findall(".//a[@class='job']") == [row]
+    assert visible_text(row.find(".//h3")) == "数据分析师"
+    assert "汀岸科技（示例）" in visible_text(row)
+    assert visible_text(row.find(".//span[@class='badge violet']")) == "结果不明别重试"
+    assert visible_text(row.find(".//p[@class='evidence-summary']")) == "首联结果待核对"
+
+    detail = page(evidence_only_client, row.attrib["href"])
+    assert visible_text(detail.find(".//h1")) == "数据分析师"
+    assert "汀岸科技（示例）" in visible_text(detail.find(".//div[@class='detail-heading']"))
+    assert visible_text(detail.find(".//div[@class='detail-heading']/span")) == "结果不明别重试"
+    assert visible_text(detail.find(".//p[@class='evidence-summary']")) == "首联结果待核对"
+    next_step = "核对原会话里是否有本次消息。"
+    assert visible_text(row.find(".//div[@class='job-action']/p")) == next_step
+    assert visible_text(detail.find(".//aside[@class='panel next-step']/p")) == next_step
+
+    steps = detail.findall(".//section[@class='panel timeline']/ol/li")
+    assert [visible_text(step.find(".//strong")) for step in steps] == [
+        "发现", "匹配", "备料", "首联", "回执",
+    ]
+    assert "已占位" in visible_text(steps[3])
+    assert "缺对应回执" in visible_text(steps[4])
+    clues = detail_facts(detail)
+    for label in ("已占位", "缺对应回执", "缺证明的旧成功标记仅供核对"):
+        assert label in clues["核对线索"]
+    assert "完成依据" not in clues
+    assert "旧成功" not in visible_text(row)
+    assert visible_text(detail.find(".//main")).count("旧成功") == 1
+    for document in (listing, detail):
+        assert not any("重试" in visible_text(link).replace("结果不明别重试", "")
+                       for link in document.findall(".//a"))
+        assert not any(element.tag in {"form", "button", "input"} for element in document.iter())
+
+
+def test_jobsdb_shows_application_proof_separately_from_attachment_verification(evidence_only_client):
+    listing = page(evidence_only_client, "/platforms/jobsdb")
+    group = listing.find(".//section[@aria-label='已发送简历']")
+    assert group is not None
+    assert visible_text(group.find(".//h2")) == "已发送简历"
+    row, = group.findall(".//a[@class='job']")
+    assert listing.findall(".//a[@class='job']") == [row]
+    assert visible_text(row.find(".//h3")) == "运营分析师"
+    assert "禾序研究（示例）" in visible_text(row)
+    assert visible_text(row.find(".//div[@class='job-action']/span")) == "已完成"
+    summary = "申请已提交、附件接收待核实"
+    assert visible_text(row.find(".//p[@class='evidence-summary']")) == summary
+
+    detail = page(evidence_only_client, row.attrib["href"])
+    assert visible_text(detail.find(".//h1")) == "运营分析师"
+    assert "禾序研究（示例）" in visible_text(detail.find(".//div[@class='detail-heading']"))
+    assert visible_text(detail.find(".//div[@class='detail-heading']/span")) == "已完成"
+    assert visible_text(detail.find(".//p[@class='evidence-summary']")) == summary
+    next_step = "申请已提交，核对附件是否被接收。"
+    assert visible_text(row.find(".//div[@class='job-action']/p")) == next_step
+    assert visible_text(detail.find(".//aside[@class='panel next-step']/p")) == next_step
+
+    steps = detail.findall(".//section[@class='panel timeline']/ol/li")
+    assert [visible_text(step.find(".//strong")) for step in steps] == [
+        "发现", "匹配", "备料", "申请", "回执",
+    ]
+    assert "平台回执确认本岗申请已提交" in visible_text(steps[3])
+    assert "附件接收待核实" in visible_text(steps[4])
+    facts = detail_facts(detail)
+    assert "申请提交回执确认本岗申请已提交" in facts["完成依据"]
+    assert "附件" not in facts["完成依据"]
+    assert "核对同一申请的附件名称和接收凭据" in facts["核对线索"]
+    assert "附件已接收" not in visible_text(detail)
+
+
+def test_status_precedence_for_the_same_platform_alias(completed_goal_client, sample_data):
+    client = completed_goal_client
+    detail_path = "/vacancies/jobsdb-cedar"
+    verification_step = "核对本次申请是否有对应回执。"
+
+    def assert_status_on_both_pages(expected_status, expected_step):
+        listing = page(client, "/platforms/jobsdb")
+        row = listing.find(f".//a[@class='job'][@href='{detail_path}']")
+        detail = page(client, row.attrib["href"])
+        assert visible_text(row.find(".//div[@class='job-action']/span")) == expected_status
+        assert visible_text(detail.find(".//div[@class='detail-heading']/span")) == expected_status
+        assert visible_text(row.find(".//div[@class='job-action']/p")) == expected_step
+        assert visible_text(detail.find(".//aside[@class='panel next-step']/p")) == expected_step
+
+    assert_status_on_both_pages("已完成", "已完成「确认材料」。")
+
+    sample_data.execute("""
+        INSERT INTO vacancy_evidence
+        VALUES ('jobsdb-cedar', '申请结果待核对', ?, 1, 0)
+    """, (verification_step,))
+    assert_status_on_both_pages("结果不明别重试", verification_step)
+
+
+@pytest.mark.parametrize("existing_ledger", [False, True], ids=["fresh", "upgrade-v1"])
+def test_evidence_samples_are_available_after_start_and_restart(data_dir, existing_ledger):
+    if existing_ledger:
+        data_dir.mkdir()
+        initial_sql = Path(__file__).resolve().parents[1] / "jobpilot" / "initial.sql"
+        with closing(sqlite3.connect(data_dir / "jobpilot.sqlite3", autocommit=True)) as db:
+            db.execute("PRAGMA journal_mode = WAL")
+            db.execute("PRAGMA foreign_keys = ON")
+            db.executescript(initial_sql.read_text(encoding="utf-8"))
+            db.execute("INSERT INTO platform_list VALUES ('boss', '已打招呼')")
+            db.execute("UPDATE vacancy SET title = '数据运营（已有账本）' WHERE id = 'shio'")
+            db.execute("PRAGMA user_version = 1")
+
+    for _ in range(2):
+        client = create_app(data_dir).test_client()
+        home = page(client, "/")
+        cards = home.findall(".//ul[@class='platform-cards']/li/a")
+        assert len(cards) == 2 and all("2 个岗位" in visible_text(card) for card in cards)
+        assert "有 1 件事等你处理" in visible_text(home.find(".//aside[@class='reminder']"))
+        assert len(page(client, "/inbox").findall(".//article[@class='panel ticket']")) == 1
+        for channel, original_id, original_title, new_id in (
+            ("boss", "boss-shio", "数据运营（已有账本）" if existing_ledger else "数据运营", "boss-tide"),
+            ("jobsdb", "jobsdb-cedar", "产品设计师", "jobsdb-field"),
+        ):
+            listing = page(client, f"/platforms/{channel}")
+            links = {row.attrib["href"] for row in listing.findall(".//a[@class='job']")}
+            assert links == {f"/vacancies/{original_id}", f"/vacancies/{new_id}"}
+            assert visible_text(page(client, f"/vacancies/{original_id}").find(".//h1")) == original_title
 
 
 def test_navigation_and_assets_stay_local_and_read_only(client):
@@ -299,6 +454,7 @@ def test_navigation_and_assets_stay_local_and_read_only(client):
     assert visited == {
         "/", "/inbox", "/platforms/boss", "/platforms/jobsdb",
         "/vacancies/boss-shio", "/vacancies/jobsdb-cedar",
+        "/vacancies/boss-tide", "/vacancies/jobsdb-field",
     }
     assert assets == {"/static/app.css", "/static/vacancy.js"}
     for path in assets:

@@ -38,6 +38,7 @@ def initialize(data_dir: Path) -> Path:
     data_dir.mkdir(parents=True, exist_ok=True)
     path = data_dir / "jobpilot.sqlite3"
     initial_data = Path(__file__).with_name("initial.sql").read_text(encoding="utf-8")
+    evidence_data = Path(__file__).with_name("evidence.sql").read_text(encoding="utf-8")
     with closing(connect(path)) as db:
         try:
             db.execute("SELECT json_valid('[]')").fetchone()
@@ -49,8 +50,11 @@ def initialize(data_dir: Path) -> Path:
         version = db.execute("PRAGMA user_version").fetchone()[0]
         if version == 0:
             db.executescript(initial_data)
-            db.execute("PRAGMA user_version = 1")
-        elif version != 1:
+            version = 1
+        if version == 1:
+            db.executescript(evidence_data)
+            db.execute("PRAGMA user_version = 2")
+        elif version != 2:
             raise RuntimeError(f"Unsupported JobPilot database version: {version}")
         db.execute("COMMIT")
     return path

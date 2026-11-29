@@ -9,19 +9,24 @@ from . import storage
 JOB_ROWS = """
     SELECT a.*, v.company, v.title, v.region, p.name AS platform_name,
            p.connection_example, p.contact_label, r.name AS resume_name,
-           c.evidence AS completion_evidence
+           c.evidence AS completion_evidence, e.summary AS evidence_summary,
+           e.verification_step, e.has_reservation, e.has_matching_receipt
     FROM vacancy_alias AS a
     JOIN vacancy AS v ON v.id = a.vacancy_id
     JOIN platform AS p ON p.id = a.channel
     JOIN resume AS r ON r.id = a.resume_id
     LEFT JOIN vacancy_completion AS c ON c.alias_id = a.id AND c.goal = a.current_goal
+    LEFT JOIN vacancy_evidence AS e ON e.alias_id = a.id
 """
 
 
 def job_view(row):
     job = dict(row)
-    if job["completion_evidence"]:
-        job.update(status="已完成", tone="done", next_step=f"已完成「{job['current_goal']}」。")
+    if job["has_reservation"] and not job["has_matching_receipt"]:
+        job.update(status="结果不明别重试", tone="violet", next_step=job["verification_step"])
+    elif job["completion_evidence"]:
+        next_step = job["verification_step"] or f"已完成「{job['current_goal']}」。"
+        job.update(status="已完成", tone="done", next_step=next_step)
     elif job["blocked_step"]:
         job.update(status="卡住需处理", tone="blocked", next_step=job["blocked_step"])
     else:
