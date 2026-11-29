@@ -79,9 +79,23 @@
 
 ## 2026-11-30 现场观察
 
-- 本轮通过 Playwright 1.65.2 启动正式 Google Chrome 158.0.8127.37。已从进程核对可执行文件 `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`。数据目录为 `/tmp/jobpilot-live`，独立 profile 为 `/tmp/jobpilot-live/profile/jobsdb`。本读取器只使用正式 Chrome，安全验证由用户本人在可见窗口完成，不使用任何自动求解器。
-- 入口为 `https://hk.jobsdb.com/jobs`。07:33:22（UTC+8）首次导航显示 `Just a moment...`，主文档返回 HTTP 403，响应头含 `cf-mitigated: challenge`。读取器提示用户完成验证后停留在岗位列表页，随后只轮询原窗口。07:35:43 和 07:37:01 又观察到同一路径的主文档返回 403 和相同验证头。始终没有观察到可读列表，也没有发起详情导航。无法从这些响应判断用户是否完成过验证控件。
-- 人工等待期间页面关闭，命令以 1 退出，`keep_window=false`。验证结果为未观察到通过。读取 0、新增 0、跳过 0。此前使用 Chrome for Testing 时，曾验证过 600 秒到期后保留原窗口；此前正式 Chrome 的一次试读也因等待期间关窗而停止。
-- 本轮退出后，同一目录的 Flask 平台页 `GET /platforms/jobsdb` 返回 200。「已发现」中仅有默认样本；平台页三个岗位均来自 `sample-v1`。真实岗位编号、标题和详情返回码待取证，摘要、五步时间线及「尚未上传／尚未申请／未送达」仍待真实岗位验证。库中 attempt、claim、已用外发次数均为 0。
-- 岗位 DOM 未取得，本轮无法给出实站选择器差异。当前解析列表卡片使用 `a[data-automation="jobTitle"]` 或 `a[data-automation="job-title"]`，从链接提取编号，按香港站 `/job/<编号>` 核对详情。详情的标题、雇主、地区和正文分别读取 `job-detail-title`、`advertiser-name` 或 `job-detail-advertiser`、`job-detail-location`、`jobAdDetails`。下一页使用 `rel="next"` 或 `data-automation="page-next"`。这些选择器及规范详情 URL 仍待实站确认。
-- 假页面覆盖同岗核对、标题与雇主必填、正文至少 120 字符及末尾截断提示。本轮增加「查看完整职位／查看完整職位」的正文末尾文案和链接、按钮判据，命中即跳过；实站控件的位置和文案仍待核对。
+### Chrome 直连与验证（UTC+8）
+
+- 早前通过 Playwright 启动的 Chrome for Testing 和正式 Chrome 均遇到 Cloudflare Turnstile。正式 Chrome 在 07:33–07:37 三次收到列表主文档 HTTP 403，响应头为 `cf-mitigated: challenge`。用户报告，自己的日常 Chrome 走 VPN，通常手动点一次就能通过。
+- 这次由读取器启动正式 Google Chrome 158.0.8127.37，使用 `/tmp/jobpilot-live/profile/chrome` 和 `--no-proxy-server --proxy-bypass-list=*`，系统代理与 VPN 保持开启。Playwright 1.65.2 通过本机端口 9222 接管新标签页，`/json/version` 报告 CDP 协议 1.3。直连参数作用于这个 Chrome 的代理选择，系统级 VPN 的实际出口 IP 未测量。
+- **直连后的首次访问仍出现验证。** 07:40:26 列表入口 `https://hk.jobsdb.com/jobs` 返回 307，07:40:27 返回 403 和 `cf-mitigated: challenge`。标题为 `Just a moment...`，地址短暂带 Cloudflare 查询参数，截图可见 `Performing security verification`。读取器提示一次并观察原标签。07:40:32 同一列表主文档返回 200，验证头消失，随后读到岗位。工具全程没有点击验证控件；是否有人手动点击，浏览器日志无法确认。需要交互的验证只由用户手动完成，不使用自动求解器。
+- 07:40:32–07:41:08 导航两个列表页及 40 个同岗详情，达到 40 岗上限，读取 40、新增 40、跳过 0，退出码 0。07:44 复用同一 Chrome 复读前三岗，入口直接返回 200，读取 3、新增 0、跳过 0，达到本次 3 岗上限。读取标签已关闭，专用窗口仍开着。截图仅存本机 `/tmp/jobpilot-live/evidence/`，验证页为 `jobsdb-20261130-074027-218837.png`，正常列表与详情分别为 `real-list.png` 和 `real-detail.png`。
+
+### 从实际页面核对的选择器
+
+| 对象 | 本机 Chrome 观察 | 读取器处理 |
+| --- | --- | --- |
+| 列表卡片、编号 | `/jobs` 列表第一页有 30 个不同编号，标题锚点为 `a[data-automation="jobTitle"]`。链接形如 `/job/96186825?type=standard&ref=search-standalone&origin=cardTitle#sol=…`。同卡还有覆盖层链接。 | 从标题链接的路径取编号，忽略查询串和片段，同岗只计一次。 |
+| 下一页 | `a[rel~="next"]` 的完整属性是 `rel="nofollow next" data-automation="page-2" aria-label="Next" href="/jobs?page=2"`。同地址的数字按钮只有 `rel="nofollow"`。07:40:59 实际到达 `/jobs?page=2`，主文档 200。 | 按 rel 中独立的 `next` 取 href。已有解析适配此形态，已增加回归用例。 |
+| 详情地址 | 从首张卡片取编号后打开 `https://hk.jobsdb.com/job/96186825`，最终地址与目标相同，返回 200。该页未见 `link[rel="canonical"]`。 | 核对最终 URL 的站点、路径和岗位编号。 |
+| 标题、雇主、地区、正文 | 在该详情页分别命中 `h1[data-automation="job-detail-title"]`、`span[data-automation="advertiser-name"]`、`span[data-automation="job-detail-location"]`、`div[data-automation="jobAdDetails"]`，各一处。正文容器可见文本长 2063 字符。 | 现有字段均命中。备用标记 `job-title`、`job-detail-advertiser`、`page-next` 未由本次抽查证实。 |
+| 截断 | 抽查的完整详情中未见「查看完整职位／查看完整職位」链接或按钮；截断页的真实控件仍待观察。 | 仅接受同岗、标题和雇主齐全、正文至少 120 字符的详情。正文末尾有省略号或展开提示、页面有「查看完整职位／查看完整職位」链接或按钮时跳过。保留原判据。 |
+
+### 本地工作台复核
+
+用 `/tmp/jobpilot-live` 创建 Flask 测试客户端。`GET /platforms/jobsdb` 返回 200，「已发现」含 40 个与本轮真实 JD 关联的不同别名。逐个打开这 40 个详情均返回 200，摘要与库中记录一致，均有五步时间线及「尚未上传 / 尚未申请 / 未送达」。例如 `/vacancies/jobsdb-96186825` 显示 **Store Manager 店鋪主管**。复读后仍有 40 个真实别名；attempt、claim、已用外发次数均为 0。

@@ -7,15 +7,14 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 from html.parser import HTMLParser
-from pathlib import Path
+from inspect import signature
 from time import monotonic
 from urllib.parse import urljoin, urlsplit
 
-from . import storage
+from . import jobsdb_chrome, storage
 from .jobsdb_url import platform_job_id, valid_list_url
 
 LIST_URL = "https://hk.jobsdb.com/jobs"
-CHROME_APP = Path("/Applications/Google Chrome.app")
 DEFAULT_WAIT = 600
 LOGIN = "需要登录 JobsDB"
 CHALLENGE = "需要完成安全验证或验证码"
@@ -198,7 +197,9 @@ class Summary:
 
 
 class StopRead(Exception):
-    pass
+    def __init__(self, reason, *, keep_window=False):
+        super().__init__(reason)
+        self.keep_window = keep_window
 
 
 def validate(url, limit, seconds, wait_seconds=DEFAULT_WAIT):
@@ -240,8 +241,7 @@ async def read_jobs(load, save, *, url=LIST_URL, limit=40, seconds=120, wait_sec
                 if elapsed >= human_seconds:
                     raise TimeoutError
             except TimeoutError:
-                result.keep_window = True
-                raise StopRead(f"{reason}，人工等待已满 {wait_seconds} 秒，窗口已保留。") from None
+                raise StopRead(f"{reason}，人工等待已满 {wait_seconds} 秒，窗口已保留。", keep_window=True) from None
             deadline += elapsed
             human_seconds -= elapsed
             reason = page.stop_reason()
@@ -279,7 +279,9 @@ async def read_jobs(load, save, *, url=LIST_URL, limit=40, seconds=120, wait_sec
             if not listing.next_url:
                 break
             url = listing.next_url
+        result.reason = f"达到 {limit} 岗上限" if len(numbers) == limit else "列表没有下一页"
     except (StopRead, TimeoutError) as exc:
+        result.keep_window = isinstance(exc, StopRead) and exc.keep_window
         result.status = "stopped"
         result.reason = str(exc) or DEADLINE
     except Exception as exc:
@@ -289,8 +291,10 @@ async def read_jobs(load, save, *, url=LIST_URL, limit=40, seconds=120, wait_sec
 
 
 class BrowserPages:
-    def __init__(self, page):
+    def __init__(self, page, evidence=None):
         self.page = page
+        self.evidence = evidence
+        self.captured = False
         self.status = 200
         self.header_challenge = False
         self.challenge_resolved = False
@@ -301,9 +305,22 @@ class BrowserPages:
         if request.is_navigation_request() and request.frame == self.page.main_frame:
             self.status = response.status
             self.header_challenge = response.headers.get("cf-mitigated", "").casefold() == "challenge"
-            if self.header_challenge:
-                when = datetime.now().astimezone().isoformat(timespec="seconds")
-                print(f"{when} 主文档 {urlsplit(response.url).path} HTTP {self.status}，cf-mitigated: challenge", flush=True)
+            when = datetime.now().astimezone().isoformat(timespec="seconds")
+            header = response.headers.get("cf-mitigated", "（无）")
+            print(f"{when} 主文档 {response.url} HTTP {self.status}，cf-mitigated: {header}", flush=True)
+
+    async def capture(self):
+        if self.evidence is None:
+            return
+        self.evidence.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().astimezone().strftime("%Y%m%d-%H%M%S-%f")
+        path = self.evidence / f"jobsdb-{stamp}.png"
+        await self.page.screenshot(path=path, timeout=5000)
+        visible = await self.page.locator("body").inner_text(timeout=3000)
+        print(f"最终 URL {self.page.url}，标题 {await self.page.title()}，"
+              f"可见文本 {' '.join(visible.split())[:200]}", flush=True)
+        self.captured = True
+        print(f"截图 {path}", flush=True)
 
     async def snapshot(self):
         html = await self.page.content()
@@ -315,16 +332,19 @@ class BrowserPages:
         return page
 
     async def load(self, url, seconds):
-        from playwright.async_api import TimeoutError as BrowserTimeout
+        from playwright.async_api import Error, TimeoutError as BrowserTimeout
 
         try:
             await self.page.goto(url, wait_until="domcontentloaded", timeout=seconds * 1000)
         except BrowserTimeout:
             raise StopRead(DEADLINE) from None
+        except Error:
+            if not self.page.is_closed():
+                await self.capture()
+            raise
         page = await self.snapshot()
-        if page.stop_reason() == CHALLENGE:
-            title = " ".join(page.field("document_title").split())
-            print(f"验证页标题：{title or '（无标题）'}", flush=True)
+        if not self.captured or page.stop_reason() == CHALLENGE:
+            await self.capture()
         return page
 
     async def wait_for_user(self, target, reason, seconds):
@@ -333,14 +353,14 @@ class BrowserPages:
         number = platform_job_id(target)
         destination = "原岗位详情页" if number else "岗位列表页"
         if reason == CHALLENGE and self.challenge_resolved:
-            raise StopRead("人工验证恢复后再次出现 JobsDB 安全验证，已停止读取。")
+            raise StopRead("恢复后再次出现 JobsDB 安全验证，已停止读取并保留窗口。", keep_window=True)
         action = "JobsDB 的安全验证" if reason == CHALLENGE else "JobsDB 登录"
         print(f"【需要你操作】请在浏览器窗口里完成 {action}，完成后停留在{destination}即可自动继续。"
               f"剩余人工时间 {seconds:.0f} 秒。", flush=True)
 
         waiting_for_challenge = reason == CHALLENGE
         while True:
-            await asyncio.sleep(1)
+            await asyncio.sleep(5)
             try:
                 page = await self.snapshot()
             except Error as exc:
@@ -364,54 +384,33 @@ class BrowserPages:
             if ready:
                 if waiting_for_challenge:
                     self.challenge_resolved = True
+                    await self.capture()
                 return page
 
 
-async def launch_profile(launch, profile, *, clock=monotonic, sleep=asyncio.sleep):
-    from playwright.async_api import Error
-
-    deadline = clock() + 120
-    prompted = False
-    while (left := deadline - clock()) > 0:
-        try:
-            return await launch(profile, channel="chrome", headless=False, accept_downloads=False, timeout=left * 1000)
-        except Error as exc:
-            if not re.search(r"SingletonLock[^\n]*file exists|Opening in existing browser session|"
-                             r"(?:profile|user data directory)[^\n]*(?:in use|locked)|"
-                             r"Failed to create a ProcessSingleton", str(exc), re.I):
-                raise
-            if not prompted:
-                print("浏览器资料正被占用，请先关闭之前打开的 JobsDB 专用 Chrome 窗口。"
-                      "将每 2 秒重试，最多等待 120 秒。", flush=True)
-                prompted = True
-        await sleep(min(2, max(0, deadline - clock())))
-    raise RuntimeError("浏览器资料仍被占用，启动重试已满 120 秒。")
-
-
-async def run_browser(data_dir, url, limit, seconds, report, *, wait_seconds=DEFAULT_WAIT):
-    if not CHROME_APP.is_dir():
-        raise RuntimeError(f"未找到正式 Google Chrome，请先将 Google Chrome 安装到 {CHROME_APP}。")
+async def run_browser(data_dir, url, limit, seconds, *, wait_seconds=DEFAULT_WAIT, attach=None):
     try:
         from playwright.async_api import async_playwright
     except ImportError:
         raise RuntimeError("缺少 Playwright，请运行 ./.venv/bin/pip install -r requirements.txt。") from None
 
+    ws_url = await jobsdb_chrome.endpoint(data_dir, attach)
     async with async_playwright() as pw:
-        path = storage.initialize(data_dir)
-        context = await launch_profile(pw.chromium.launch_persistent_context, path.parent / "profile" / "jobsdb")
-        closed = asyncio.Event()
-        context.on("close", lambda _: closed.set())
+        connect = pw.chromium.connect_over_cdp
+        # 新版 Playwright 可保留现有 context 的显示与下载设置。
+        options = {"no_defaults": True} if "no_defaults" in signature(connect).parameters else {}
+        browser = await connect(ws_url, **options)
+        page = await browser.contexts[0].new_page()
+        keep = False
         try:
-            source = BrowserPages(context.pages[0] if context.pages else await context.new_page())
+            path = storage.initialize(data_dir)
+            source = BrowserPages(page, path.parent / "evidence")
             with closing(storage.connect(path)) as db:
                 result = await read_jobs(source.load, lambda job: save_job(db, job), url=url,
                                          limit=limit, seconds=seconds, wait_seconds=wait_seconds,
                                          wait_for_user=source.wait_for_user)
-            if result.keep_window:
-                source.page.remove_listener("response", source._response)
-                report(result)
-                # 命令已返回。只维持这个可交互窗口，用户关窗时释放 profile。
-                await closed.wait()
+            keep = result.keep_window
             return result
         finally:
-            await context.close()
+            if not keep and not page.is_closed():
+                await page.close()

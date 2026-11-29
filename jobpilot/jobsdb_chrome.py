@@ -1,0 +1,143 @@
+"""启动 JobsDB 专用直连 Chrome，或接入用户指定的本机 CDP 端口。"""
+
+import asyncio
+import errno
+import json
+import re
+import socket
+import subprocess
+from http.client import HTTPConnection, HTTPException
+from pathlib import Path
+from time import monotonic
+from urllib.parse import urlsplit
+
+CHROME = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+DIRECT = ("--no-proxy-server", "--proxy-bypass-list=*")
+
+
+def _version(port):
+    conn = HTTPConnection("127.0.0.1", port, timeout=1)
+    try:
+        conn.request("GET", "/json/version")
+        response = conn.getresponse()
+        if response.status == 200:
+            version = json.loads(response.read(65536))
+            prefix = f"ws://127.0.0.1:{port}/devtools/browser/"
+            if (isinstance(version, dict) and version.get("Browser")
+                    and str(version.get("webSocketDebuggerUrl")).startswith(prefix)):
+                return version
+    except (OSError, HTTPException, ValueError):
+        pass
+    finally:
+        conn.close()
+    return None
+
+
+def _port_free(port):
+    with socket.socket() as sock:
+        try:
+            sock.bind(("127.0.0.1", port))
+        except OSError as exc:
+            if exc.errno != errno.EADDRINUSE:
+                raise
+            return False
+        return True
+
+
+def _listens(pid, port):
+    return subprocess.run(
+        ["lsof", "-nP", "-a", "-p", str(pid), f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+        capture_output=True,
+    ).returncode == 0
+
+
+def _profile_owner(profile):
+    # macOS Chrome 的 SingletonLock 是指向 hostname-pid 的软链接。
+    try:
+        pid = int((profile / "SingletonLock").readlink().name.rsplit("-", 1)[-1])
+    except (FileNotFoundError, ValueError):
+        return None
+    command = subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "command="],
+                             capture_output=True, text=True).stdout.strip()
+    if not command:
+        return None
+    port = re.search(r" --remote-debugging-port=(\d+)\b", command)
+    # /tmp 在 macOS 上等价于 /private/tmp。
+    expected_profile = re.search(r" --user-data-dir=(.*?)(?= --|$)", command)
+    if (command.startswith(str(CHROME) + " ") and expected_profile
+            and Path(expected_profile[1]).resolve() == profile.resolve()
+            and port and all(flag in command.split() for flag in DIRECT)):
+        return pid, int(port[1])
+    return pid, None
+
+
+def _connected(port, version):
+    print(f"CDP http://127.0.0.1:{port}/json/version，{version['Browser']}，"
+          f"协议 {version.get('Protocol-Version', '未知')}", flush=True)
+    return version["webSocketDebuggerUrl"]
+
+
+def _unavailable(port):
+    return RuntimeError(f"无法连接 http://127.0.0.1:{port}/json/version，请核对 Chrome 的远程调试端口。")
+
+
+def _launch(profile):
+    for port in range(9222, 65536):
+        if _port_free(port):
+            break
+        # 可访问的其他 profile 也不能接管。
+        service = "其他 CDP 服务" if _version(port) else "非 CDP 服务"
+        print(f"端口 {port} 已被{service}占用，顺延。", flush=True)
+    else:
+        raise RuntimeError("没有可用的本机 CDP 端口。")
+    proc = subprocess.Popen(
+        [str(CHROME), f"--user-data-dir={profile}", f"--remote-debugging-port={port}",
+         "--no-first-run", "--no-default-browser-check", *DIRECT, "about:blank"],
+        start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    return proc, port
+
+
+async def endpoint(data_dir, attach=None):
+    if attach is not None:
+        parts = urlsplit(attach)
+        if (parts.scheme != "http" or parts.hostname not in ("127.0.0.1", "localhost")
+                or parts.username is not None or not parts.port or parts.path not in ("", "/")
+                or parts.query or parts.fragment):
+            raise ValueError("--attach 需要本机回环地址，例如 http://127.0.0.1:9222。")
+        version = _version(parts.port)
+        if not version:
+            raise _unavailable(parts.port)
+        return _connected(parts.port, version)
+
+    if not CHROME.is_file():
+        raise RuntimeError(f"未找到正式 Google Chrome：{CHROME}")
+    profile = data_dir.expanduser().absolute() / "profile" / "chrome"
+    profile.mkdir(parents=True, exist_ok=True)
+    deadline = monotonic() + 120
+    prompted = False
+    owner = _profile_owner(profile)
+    while True:
+        if owner is None:
+            proc, port = _launch(profile)
+            startup = monotonic() + 15
+            while proc.poll() is None and monotonic() < startup:
+                if (version := _version(port)) and _listens(proc.pid, port):
+                    return _connected(port, version)
+                await asyncio.sleep(0.2)
+            # 同时启动时，另一进程可能在检查与 Popen 之间取得专用 profile。
+            owner = _profile_owner(profile)
+            if proc.poll() is None or owner is None:
+                raise _unavailable(port)
+
+        pid, port = owner
+        if port and (version := _version(port)) and _listens(pid, port):
+            return _connected(port, version)
+        if not prompted:
+            print("浏览器资料正被占用，请先关闭之前打开的 JobsDB 专用 Chrome 窗口。"
+                  "每 2 秒重试，最多等待 120 秒。", flush=True)
+            prompted = True
+        if monotonic() >= deadline:
+            raise RuntimeError("浏览器资料仍被占用，启动重试已满 120 秒。")
+        await asyncio.sleep(2)
+        owner = _profile_owner(profile)

@@ -2,14 +2,13 @@ import asyncio
 import json
 from contextlib import closing
 from dataclasses import replace
-from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
 from jobpilot import storage
-from jobpilot.jobsdb_live import BrowserPages, CHALLENGE, LIST_URL, LOGIN, Job, Page, read_jobs, run_browser, save_job, validate
+from jobpilot.jobsdb_live import BrowserPages, CHALLENGE, LIST_URL, LOGIN, Job, Page, Summary, read_jobs, run_browser, save_job, validate
 from jobpilot.jobsdb_read_cli import main
 
 
@@ -136,14 +135,15 @@ def test_cli_rejects_invalid_inputs_before_browser_or_db(tmp_path, capsys, name,
     assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("options,expected", [([], "600"), (["--wait", "60"], "60"), (["--wait", "900"], "900")])
-def test_cli_passes_wait_to_worker(tmp_path, monkeypatch, options, expected):
-    def spawn(command, **kwargs):
-        assert command[-5:] == [str(tmp_path), LIST_URL, "40", "120", expected]
-        return SimpleNamespace(stdout=StringIO('{"status":"ok","keep_window":false}\n'), wait=lambda: 0)
-
-    monkeypatch.setattr("jobpilot.jobsdb_read_cli.subprocess.Popen", spawn)
+@pytest.mark.parametrize("options,expected,attach", [
+    ([], 600, None), (["--launch", "--wait", "60"], 60, None),
+    (["--attach", "http://127.0.0.1:9230", "--wait", "900"], 900, "http://127.0.0.1:9230"),
+])
+def test_cli_passes_browser_mode_and_wait(tmp_path, monkeypatch, options, expected, attach):
+    run = AsyncMock(return_value=Summary())
+    monkeypatch.setattr("jobpilot.jobsdb_read_cli.run_browser", run)
     assert main(["--data-dir", str(tmp_path), *options]) == 0
+    run.assert_awaited_once_with(tmp_path, LIST_URL, 40, 120, wait_seconds=expected, attach=attach)
 
 
 def test_manual_wait_resumes_with_unused_read_time():
@@ -199,9 +199,9 @@ def test_body_only_challenge_and_login_wall():
 
 
 def test_missing_chrome_stops_before_starting_browser(tmp_path, monkeypatch):
-    monkeypatch.setattr("jobpilot.jobsdb_live.CHROME_APP", tmp_path / "Google Chrome.app")
+    monkeypatch.setattr("jobpilot.jobsdb_chrome.CHROME", tmp_path / "Google Chrome.app")
     with pytest.raises(RuntimeError, match="未找到正式 Google Chrome"):
-        asyncio.run(run_browser(tmp_path, LIST_URL, 40, 120, pytest.fail))
+        asyncio.run(run_browser(tmp_path, LIST_URL, 40, 120))
     assert not list(tmp_path.iterdir())
 
 
@@ -260,7 +260,7 @@ def test_challenge_after_observed_recovery_stops_before_next_job(monkeypatch):
     monkeypatch.setattr(asyncio, "sleep", AsyncMock())
     source = BrowserPages(page)
     result = asyncio.run(read_jobs(source.load, pytest.fail, wait_for_user=source.wait_for_user))
-    assert result.status == "stopped" and "再次出现" in result.reason
+    assert result.status == "stopped" and result.keep_window and "再次出现" in result.reason
     assert (result.read, result.inserted, result.skipped) == (0, 0, 0)
     assert page.goto.await_count == 2
 
@@ -271,40 +271,49 @@ def test_full_job_control_marks_truncated_detail(control):
     assert page.job("123") is None
 
 
-def test_cli_exits_one_without_waiting_for_retained_window(tmp_path, monkeypatch):
-    summary = {"status": "stopped", "keep_window": True}
-    worker = SimpleNamespace(stdout=StringIO(json.dumps(summary) + "\n"), wait=Mock())
-    monkeypatch.setattr("jobpilot.jobsdb_read_cli.subprocess.Popen", lambda *args, **kwargs: worker)
-    assert main(["--data-dir", str(tmp_path)]) == 1
-    worker.wait.assert_not_called()
+@pytest.mark.parametrize("challenge", [True, False])
+def test_cdp_reads_only_own_tab_and_keeps_timeout_window(tmp_path, monkeypatch, capsys, challenge):
+    page = MagicMock()
+    page.url = LIST_URL
+    page.is_closed.return_value = False
+    page.goto = AsyncMock()
+    page.close = AsyncMock()
+    page.screenshot = AsyncMock()
+    page.title = AsyncMock(return_value="现场标题")
+    page.locator.return_value.inner_text = AsyncMock(return_value="甲" * 210)
+    page.content = AsyncMock(return_value="<title>Just a moment...</title>" if challenge else "<main/>")
+    context = MagicMock()
+    context.new_page = AsyncMock(return_value=page)
+    browser = MagicMock(contexts=[context])
+    pw = MagicMock()
+    chromium = pw.__aenter__.return_value.chromium
+    chromium.connect_over_cdp = AsyncMock(return_value=browser)
+    monkeypatch.setattr("playwright.async_api.async_playwright", lambda: pw)
+    monkeypatch.setattr("jobpilot.jobsdb_chrome.endpoint", AsyncMock(return_value="ws://test"))
+    sleep = AsyncMock(side_effect=TimeoutError)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
 
-
-def test_verification_timeout_reports_before_user_closes_window(tmp_path, monkeypatch):
-    page = SimpleNamespace(url=LIST_URL, goto=AsyncMock(), on=Mock(), remove_listener=Mock(),
-                           content=AsyncMock(return_value="<title>Just a moment...</title>"))
-    context = SimpleNamespace(pages=[page], on=Mock(), close=AsyncMock())
-    launch = AsyncMock(return_value=context)
-    playwright = MagicMock()
-    playwright.__aenter__.return_value = SimpleNamespace(chromium=SimpleNamespace(launch_persistent_context=launch))
-    monkeypatch.setattr("playwright.async_api.async_playwright", lambda: playwright)
-    monkeypatch.setattr("jobpilot.jobsdb_live.CHROME_APP", tmp_path)
-    monkeypatch.setattr(asyncio, "sleep", AsyncMock(side_effect=TimeoutError))
-
-    async def run():
-        reported = asyncio.get_running_loop().create_future()
-        worker = asyncio.create_task(run_browser(tmp_path, LIST_URL, 40, 120, reported.set_result))
-        result = await asyncio.wait_for(reported, 1)
-        assert result.status == "stopped" and result.keep_window and "600 秒" in result.reason
-        assert not worker.done()
-        context.close.assert_not_awaited()
-        assert context.on.call_args.args[0] == "close"
-        context.on.call_args.args[1](context)
-        assert await worker == result
-
-    asyncio.run(run())
-    assert launch.call_args.args == (tmp_path / "profile" / "jobsdb",)
-    context.close.assert_awaited_once()
+    assert main(["--data-dir", str(tmp_path), "--attach", "http://127.0.0.1:9222"]) == 1
+    lines = capsys.readouterr().out.splitlines()
+    summary = json.loads(lines[-1])
+    assert summary["status"] == "stopped" and summary["keep_window"] == challenge
+    assert any("甲" * 200 in line and "甲" * 201 not in line for line in lines)
+    assert page.screenshot.await_args.kwargs["path"].parent == tmp_path / "evidence"
+    if challenge:
+        sleep.assert_awaited_once_with(5)
+        assert "600 秒" in summary["reason"]
+        page.close.assert_not_awaited()
+    else:
+        assert "结构变化" in summary["reason"]
+        page.close.assert_awaited_once()
+    context.new_page.assert_awaited_once()
     page.goto.assert_awaited_once()
+    context.close.assert_not_called()
+    browser.close.assert_not_called()
+    browser.new_context.assert_not_called()
+    chromium.launch.assert_not_called()
+    chromium.launch_persistent_context.assert_not_called()
+    chromium.connect_over_cdp.assert_awaited_once()
 
 
 def test_closed_page_during_manual_verification_stops_read(monkeypatch):
@@ -398,48 +407,6 @@ def test_saved_jobs_link_does_not_block_a_public_detail():
     assert page.job("123").title == "合成岗"
 
 
-@pytest.mark.parametrize("message,release_at", [
-    ("Failed to create SingletonLock: File exists (17)", 4),
-    ("user data directory is already in use", None),
-    ("browserType.launchPersistentContext: Executable doesn't exist", None),
-])
-def test_profile_start_retries_only_for_contention(tmp_path, capsys, message, release_at):
-    from playwright.async_api import Error
-    from jobpilot.jobsdb_live import launch_profile
-
-    now = [0]
-    attempts = []
-    profile = tmp_path / "profile" / "jobsdb"
-
-    async def launch(path, **kwargs):
-        assert path == profile and kwargs["headless"] is False
-        assert kwargs["channel"] == "chrome" and kwargs["accept_downloads"] is False
-        attempts.append(now[0])
-        if now[0] != release_at:
-            raise Error(message)
-        return "context"
-
-    async def sleep(seconds):
-        assert seconds == 2
-        now[0] += seconds
-
-    start = launch_profile(launch, profile, clock=lambda: now[0], sleep=sleep)
-    if release_at is not None:
-        assert asyncio.run(start) == "context"
-        assert attempts == [0, 2, 4]
-    elif message.startswith("user data"):
-        with pytest.raises(RuntimeError, match="120 秒"):
-            asyncio.run(start)
-        assert now[0] == 120
-    else:
-        with pytest.raises(Error, match="Executable"):
-            asyncio.run(start)
-        assert attempts == [0]
-        assert not capsys.readouterr().out
-        return
-    assert capsys.readouterr().out.count("请先关闭之前打开的 JobsDB 专用 Chrome 窗口") == 1
-
-
 def test_two_challenges_share_one_human_budget():
     now = [0]
     calls = []
@@ -461,3 +428,13 @@ def test_two_challenges_share_one_human_budget():
     assert calls == [("read", 120), ("wait", 60), ("read", 118), ("wait", 10)]
     assert result.keep_window and result.status == "stopped" and "60 秒" in result.reason
     assert (result.read, result.inserted, result.skipped) == (0, 0, 0)
+
+
+def test_list_card_with_tracking_and_pagination_rel_tokens():
+    html = ('<a data-automation="job-list-item-link-overlay" href="/job/123">岗位</a>'
+            '<a data-automation="jobTitle" href="/job/123?type=standard&amp;origin=cardTitle#sol=abc">岗位</a>'
+            '<a data-automation="page-2" rel="nofollow" href="/jobs?page=2">2</a>'
+            '<a data-automation="page-2" rel="nofollow next" href="/jobs?page=2">Next</a>')
+    page = Page(LIST_URL, html)
+    assert page.ids == ["123"]
+    assert page.next_url == LIST_URL + "?page=2"

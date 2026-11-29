@@ -3,8 +3,6 @@
 import argparse
 import asyncio
 import json
-import subprocess
-import sys
 from dataclasses import asdict
 from pathlib import Path
 
@@ -16,20 +14,6 @@ class Parser(argparse.ArgumentParser):
         raise ValueError(message)
 
 
-def report(summary):
-    print(json.dumps(asdict(summary), ensure_ascii=False), flush=True)
-
-
-def browser_worker():
-    data_dir, url, limit, seconds, wait = sys.argv[1:]
-    try:
-        result = asyncio.run(run_browser(Path(data_dir), url, int(limit), int(seconds), report, wait_seconds=int(wait)))
-    except Exception as exc:
-        result = Summary(status="error", reason=str(exc))
-    if not result.keep_window:
-        report(result)
-
-
 def main(argv=None):
     parser = Parser(allow_abbrev=False)
     parser.add_argument("--data-dir", type=Path, required=True)
@@ -37,34 +21,18 @@ def main(argv=None):
     parser.add_argument("--limit", type=int, default=40)
     parser.add_argument("--seconds", type=int, default=120)
     parser.add_argument("--wait", type=int, default=DEFAULT_WAIT, help="整轮人工等待秒数（60–900，默认 600）")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--launch", action="store_true", help="启动或复用专用直连 Chrome（默认）")
+    modes.add_argument("--attach", metavar="URL", help="接管已启动的专用 Chrome，例如 http://127.0.0.1:9222")
     try:
         args = parser.parse_args(argv)
         validate(args.url, args.limit, args.seconds, args.wait)
-        # 单独的窗口所有者让 CLI 能按时退出，同时保留用户正在操作的同一标签页。
-        worker = subprocess.Popen(
-            [sys.executable, "-c", "from jobpilot.jobsdb_read_cli import browser_worker; browser_worker()",
-             str(args.data_dir), args.url, str(args.limit), str(args.seconds), str(args.wait)],
-            start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, text=True,
-        )
-        try:
-            for line in worker.stdout:
-                print(line, end="", flush=True)
-                if line.startswith("{"):
-                    summary = json.loads(line)
-                    if not summary["keep_window"]:
-                        worker.wait()
-                    return 0 if summary["status"] == "ok" else 1
-            raise RuntimeError(f"浏览器进程未返回读取结果（退出码 {worker.wait()}）。")
-        except BaseException:
-            worker.terminate()
-            worker.wait()
-            raise
-        finally:
-            worker.stdout.close()
+        result = asyncio.run(run_browser(args.data_dir, args.url, args.limit, args.seconds,
+                                         wait_seconds=args.wait, attach=args.attach))
     except Exception as exc:
-        report(Summary(status="error", reason=str(exc)))
-        return 1
+        result = Summary(status="error", reason=str(exc))
+    print(json.dumps(asdict(result), ensure_ascii=False), flush=True)
+    return 0 if result.status == "ok" else 1
 
 
 if __name__ == "__main__":
