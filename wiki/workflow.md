@@ -26,3 +26,7 @@
 - 2026-11-30：triage 标签限定为 `needs-triage`、`needs-info`、`ready-for-agent`、`ready-for-human`、`wontfix`。来源：[标签约定](../docs/agents/triage-labels.md)。
 - 2026-11-30：领域文档采用单 context，约定根目录 `GLOSSARY.md` 与 `docs/adr/` 为领域术语及决策记录位置。来源：[领域文档约定](../docs/agents/domain.md)。
 - 2026-11-30：项目文档使用中文。参见[用户偏好](user-preferences.md)。
+
+## 交付记录
+
+- **2026-11-30**　[#3 冷启动后走通两岗与材料待办](https://github.com/liu-qingyuan/jobpilot/issues/3)已交付，提交为 [`3082367dc867a5c7b627141f285cdc07c5703021`](https://github.com/liu-qingyuan/jobpilot/commit/3082367dc867a5c7b627141f285cdc07c5703021)，全量 pytest 13 项通过。同一数据目录重启后，两个岗位链接保持稳定，仍为两岗一待办。常规真实浏览器会话的进程级网络流量待观测。现有样本均为合成数据，实站登录、真实岗位与平台回执待验证。
