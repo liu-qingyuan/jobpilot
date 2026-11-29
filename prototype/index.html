@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>工作台 · 求职手记</title>
+    <link rel="stylesheet" href="assets/app.css">
+  </head>
+  <body>
+    <a href="#main" class="skip">跳到主要内容</a>
+    <header>
+      <div class="bar">
+        <a class="brand" href="index.html"><i class="mark" aria-hidden="true"></i>求职手记</a>
+        <nav aria-label="主导航">
+          <a href="index.html" aria-current="page">工作台</a><a href="inbox.html">待处理</a>
+        </nav>
+        <span class="stamp">原型 v0 · 假数据</span>
+      </div>
+    </header>
+    <main id="main">
+      <div class="heading">
+        <h1>求职工作台</h1>
+        <p>先选一个平台，进去看它自己的岗位和设置。</p>
+      </div>
+      <div class="focus">
+        <p>有 4 件事等你处理</p>
+        <a class="button" href="inbox.html">去待处理 →</a>
+      </div>
+      <ul class="platform-card-grid">
+        <li>
+          <a class="panel platform-card" href="boss.html">
+            <div class="platform-card-heading">
+              <span class="tile tide platform-letter" aria-hidden="true">B</span>
+              <h2>Boss 直聘</h2>
+              <span class="badge done">已连接</span>
+            </div>
+            <p>浏览器里已经看到你的账号。</p>
+            <dl class="platform-card-actions">
+              <dt>现在能做</dt><dd>读取岗位、发送文字首联；双方打过招呼后可发简历</dd>
+              <dt>不能做</dt><dd>提交正式申请</dd>
+            </dl>
+            <div class="platform-card-footer">
+              <span class="meta">3 个岗位 · 2 个待跟进</span>
+              <span class="secondary">进入 Boss 直聘 →</span>
+            </div>
+          </a>
+        </li>
+        <li>
+          <a class="panel platform-card" href="jobsdb.html">
+            <div class="platform-card-heading">
+              <span class="tile cedar platform-letter" aria-hidden="true">J</span>
+              <h2>JobsDB</h2>
+              <span class="badge blocked">需要你登录</span>
+            </div>
+            <p>登录要在浏览器里由你本人完成。</p>
+            <dl class="platform-card-actions">
+              <dt>现在能做</dt><dd>读取岗位、单岗申请（含简历）</dd>
+              <dt>不能做</dt><dd>登录前读不到新岗位</dd>
+            </dl>
+            <div class="platform-card-footer">
+              <span class="meta">3 个岗位 · 1 个待跟进</span>
+              <span class="secondary">进入 JobsDB →</span>
+            </div>
+          </a>
+        </li>
+        <li>
+          <a class="panel platform-card" href="offertoday.html">
+            <div class="platform-card-heading">
+              <span class="tile isle platform-letter" aria-hidden="true">O</span>
+              <h2>OfferToday</h2>
+              <span class="badge waiting">只读可用</span>
+            </div>
+            <p>浏览器已接入，账号还没核实。</p>
+            <dl class="platform-card-actions">
+              <dt>现在能做</dt><dd>读取公开岗位</dd>
+              <dt>不能做</dt><dd>自动联系、发送简历</dd>
+            </dl>
+            <div class="platform-card-footer">
+              <span class="meta">1 个岗位 · 1 个待跟进</span>
+              <span class="secondary">进入 OfferToday →</span>
+            </div>
+          </a>
+        </li>
+        <li>
+          <article class="panel platform-card platform-card-disabled">
+            <div class="platform-card-heading">
+              <span class="tile off platform-letter" aria-hidden="true">官</span>
+              <h2>官网</h2>
+              <span class="badge off">未配置</span>
+            </div>
+            <p>没有配置外部执行器，本阶段不可执行。</p>
+            <dl class="platform-card-actions">
+              <dt>现在能做</dt><dd>暂无</dd>
+              <dt>不能做</dt><dd>读取岗位、提交申请</dd>
+            </dl>
+            <div class="platform-card-footer">
+              <span class="meta">0 个岗位</span>
+            </div>
+          </article>
+        </li>
+      </ul>
+    </main>
+  </body>
+</html>
