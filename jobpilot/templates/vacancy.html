@@ -41,11 +41,9 @@
         {% endif %}
         <a id="advanced-link" href="#job-facts">查看岗位细节 ↓</a>
       </aside>
-      {% if read_status %}
-        <section class="panel settings" aria-label="JobsDB 读取与核准状态">
-          {% with status = read_status %}
-            {% include "jobsdb_read_status.html" %}
-          {% endwith %}
+      {% if job.ledger_status %}
+        <section class="panel settings" aria-label="JobsDB 岗位状态">
+          {% include "jobsdb_read_status.html" %}
         </section>
       {% endif %}
       <details class="panel more" id="advanced">

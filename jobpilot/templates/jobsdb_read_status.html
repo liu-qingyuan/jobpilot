@@ -1,49 +1,12 @@
 <dl class="jobsdb-evidence">
-  <dt>读取证据</dt>
+  <dt>简历</dt><dd>{{ job.ledger_status.resume }}</dd>
+  <dt>申请</dt><dd>{{ job.ledger_status.application }}</dd>
+  <dt>送达</dt><dd>{{ job.ledger_status.delivery }}</dd>
+  <dt>有效余量</dt>
   <dd>
-    {% if status.evidence %}
-      <p>来源 {{ status.evidence.source_url }}</p>
-      <p>轮次 {{ status.evidence.read_attempt_id }}</p>
-      <p>岗位说明{{ '完整' if status.evidence.description_complete else '不完整' }} · 本次读取剩余 {{ status.evidence.remaining_seconds }} 秒</p>
-    {% else %}
-      <p>暂无读取证据</p>
-    {% endif %}
-    {% if status.remaining_candidates is not none %}
-      <p>剩余预算 {{ status.remaining_candidates }} 个候选槽 · {{ status.remaining_seconds }} 秒</p>
-    {% else %}
-      <p>剩余预算待授权</p>
-    {% endif %}
+    {% for action, label in [('upload', '上传'), ('apply', '提交')] %}
+      {% set auth = job.ledger_status.authorizations.get(action) %}
+      <p>{{ label }} {% if auth %}剩余 {{ auth.remaining }}／{{ auth.max_outbound }} 次（已用 {{ auth.used_outbound }}）{% else %}待授权{% endif %}</p>
+    {% endfor %}
   </dd>
-  <dt>核准包状态</dt>
-  <dd>{{ '已就绪' if status.package_ready else '未就绪' }}</dd>
-  <dt>单岗申请能力</dt>
-  <dd>{{ '写能力已启用' if status.apply_enabled else '写能力未启用' }}</dd>
-  <dt>简历</dt>
-  {% if not status.apply_enabled %}
-    <dd>写能力未启用</dd>
-  {% elif status.resume_uploaded %}
-    <dd>已上传（平台编号 {{ status.resume_platform_id }}）</dd>
-  {% elif status.resume_claimed %}
-    <dd>上传结果未明</dd>
-  {% else %}
-    <dd>尚未上传</dd>
-  {% endif %}
-  <dt>申请</dt>
-  {% if not status.apply_enabled %}
-    <dd>写能力未启用</dd>
-  {% elif status.application_confirmed %}
-    <dd>申请已提交{% if status.application_fingerprint %}（确认页指纹 {{ status.application_fingerprint }}）{% endif %}</dd>
-  {% elif status.submission_claimed %}
-    <dd>结果未明，不要重试</dd>
-  {% else %}
-    <dd>尚未申请</dd>
-  {% endif %}
-  <dt>送达</dt>
-  {% if status.resume_delivered %}
-    <dd>已送达</dd>
-  {% elif status.application_confirmed and not status.resume_uploaded %}
-    <dd>未送达（本次未选简历）</dd>
-  {% else %}
-    <dd>未送达</dd>
-  {% endif %}
 </dl>

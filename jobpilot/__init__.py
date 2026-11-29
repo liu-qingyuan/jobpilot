@@ -3,8 +3,7 @@ from pathlib import Path
 
 from flask import Flask, abort, g, render_template
 
-from . import storage
-from .approval import jobsdb_status
+from . import ledger, storage
 from .facts import grouped_facts
 
 
@@ -61,7 +60,13 @@ def create_app(data_dir: Path) -> Flask:
     def db():
         if "ledger" not in g:
             g.ledger = storage.connect(database, read_only=True)
+            g.ledger.execute("BEGIN")
         return g.ledger
+
+    def job_status(row):
+        if row["channel"] == "jobsdb":
+            return ledger.status(db(), platform=row["channel"], platform_job_id=row["platform_job_id"])
+        return None
 
     @app.teardown_appcontext
     def close_db(_error):
@@ -113,13 +118,15 @@ def create_app(data_dir: Path) -> Flask:
         ).fetchall()
         jobs_by_list = defaultdict(list)
         for row in rows:
-            jobs_by_list[row["list_name"]].append(job_view(row))
+            job = job_view(row)
+            job["ledger_status"] = job_status(row)
+            jobs_by_list[row["list_name"]].append(job)
         groups = [(entry["name"], jobs_by_list[entry["name"]]) for entry in lists]
         login_todo = next((todo for todo in read_todos(db()) if todo["platform_id"] == channel), None)
-        read_status = {row["id"]: jobsdb_status(db(), row["id"]) for row in rows} if channel == "jobsdb" else {}
+        settings = ledger.status(db(), platform=channel, platform_job_id=None)
         return render_template(
             "platform.html", platform=platform, groups=groups, count=len(rows), login_todo=login_todo,
-            read_status=read_status,
+            authorizations=settings["authorizations"],
         )
 
     @app.get("/vacancies/<alias_id>")
@@ -135,8 +142,8 @@ def create_app(data_dir: Path) -> Flask:
             ORDER BY position
         """, (alias_id,)).fetchall()
         labels = ("发现", "匹配", "备料", job["contact_label"], "回执")
-        read_status = jobsdb_status(db(), alias_id) if job["channel"] == "jobsdb" else None
-        return render_template("vacancy.html", job=job, steps=steps, labels=labels, read_status=read_status)
+        job["ledger_status"] = job_status(row)
+        return render_template("vacancy.html", job=job, steps=steps, labels=labels)
 
     @app.get("/inbox")
     def inbox():

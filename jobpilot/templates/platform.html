@@ -33,11 +33,9 @@
                     </div>
                     <span class="row-arrow" aria-hidden="true">↗</span>
                   </a>
-                  {% if read_status.get(job.id) %}
+                  {% if job.ledger_status %}
                     <div class="job-empty">
-                      {% with status = read_status[job.id] %}
-                        {% include "jobsdb_read_status.html" %}
-                      {% endwith %}
+                      {% include "jobsdb_read_status.html" %}
                     </div>
                   {% endif %}
                 </li>
@@ -68,6 +66,14 @@
         <dt>AI 自动投递</dt><dd>{{ platform.automatic_application }}</dd>
       </dl>
       <p class="meta settings-note">预筛结果为预置样本，预算数字仅供展示。</p>
+      <dl class="authorization">
+        {% for action, auth in authorizations.items() %}
+          <dt>{{ {'upload': '上传', 'apply': '提交'}.get(action, action) }}</dt>
+          <dd>上限 {{ auth.max_outbound }} 次 · 已用 {{ auth.used_outbound }} 次 · 有效余量 {{ auth.remaining }} 次 · 到期 {{ auth.expires_utc or auth.expires_at }} UTC</dd>
+        {% else %}
+          <dt>动作授权</dt><dd>待授权</dd>
+        {% endfor %}
+      </dl>
     </aside>
   </div>
   <footer class="return">

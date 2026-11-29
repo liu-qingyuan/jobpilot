@@ -69,8 +69,11 @@ def initialize(data_dir: Path) -> Path:
             version = 5
         if version == 5:
             db.executescript(Path(__file__).with_name("facts.sql").read_text(encoding="utf-8"))
-            db.execute("PRAGMA user_version = 6")
-        elif version != 6:
+            version = 6
+        if version == 6:
+            db.executescript(Path(__file__).with_name("ledger_v7.sql").read_text(encoding="utf-8"))
+            db.execute("PRAGMA user_version = 7")
+        elif version != 7:
             raise RuntimeError(f"Unsupported JobPilot database version: {version}")
         db.execute("COMMIT")
     return path
