@@ -1,0 +1,252 @@
+"""一次 JobsDB 投递。调用方提供写连接，并在整个调用期间持有运行锁。"""
+
+import fcntl
+import hashlib
+import json
+import re
+from contextlib import contextmanager
+from copy import deepcopy
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
+from urllib.parse import urlsplit
+
+from . import ledger
+from .jobsdb_read import platform_job_id as parse_job_id
+
+
+class RunLocked(Exception):
+    pass
+
+
+@contextmanager
+def run_lock(data_dir):
+    with (Path(data_dir) / "run.lock").open("a+b") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RunLocked("已有进程在投递") from exc
+        yield
+
+
+@dataclass(frozen=True)
+class Facts:
+    url: str
+    jd: str
+    questions: dict  # 问题名 -> 本岗可选标签
+    selected_answers: dict
+    options: list  # document-select 的 name / value
+    login_wall: bool = False
+    captcha: bool = False
+    already_applied: bool = False
+
+
+class DeliverySource(Protocol):
+    """#11 实现这些观察与动作。observe 返回同岗最新事实，含复核阶段。"""
+
+
+    def observe(self) -> Facts:
+        raise NotImplementedError("真实来源尚未接入")
+
+    def upload(self, filename, content):
+        raise NotImplementedError
+
+    def select_document(self, value) -> str:
+        """返回页面实际选中值。"""
+        raise NotImplementedError
+
+    def answer(self, answers):
+        raise NotImplementedError
+
+    def review(self, filename) -> tuple[int, str]:
+        """返回文件名出现次数与实际选中的文档编号。"""
+        raise NotImplementedError
+
+    def submit(self):
+        raise NotImplementedError
+
+    def success_page(self) -> tuple[str, str]:
+        raise NotImplementedError
+
+
+class JobsDBSource(DeliverySource):
+    def __init__(self, platform_job_id):
+        self.platform_job_id = platform_job_id
+
+
+def _new_document(before, after, filename):
+    known = {option["value"] for option in before}
+    added = [option for option in after if option["value"] not in known]
+    if not added:
+        return None, "没有新增选项"
+    if len(added) != 1:
+        return None, "新增选项不唯一"
+    name, value = added[0]["name"], added[0]["value"]
+    if not isinstance(value, str) or not value.strip() or value.strip() == filename:
+        return None, "缺少平台文档编号"
+    if name != filename:
+        return None, "新增文件名不匹配"
+    return value, ""
+
+
+def judge_upload(before_options, after_options, expected_filename, selected_value,
+                 review_filename_occurrences, review_selected_value):
+    value, reason = _new_document(before_options, after_options, expected_filename)
+    if reason:
+        return None, reason
+    if value != selected_value:
+        return None, "未选中新上传的文档"
+    if review_filename_occurrences != 1 or review_selected_value != value:
+        return None, "复核页文件不匹配"
+    return {"platform_ref": value, "filename": expected_filename}, ""
+
+
+_SUCCESS = re.compile(r"(?:Your application has been (?:submitted|sent)(?: to [^\r\n]+)?"
+                      r"|Application (?:submitted|sent)|Successfully submitted)[.!]?", re.I)
+
+
+def job_id(url):
+    if not isinstance(url, str) or not url.lower().startswith("https://"):
+        return None
+    return parse_job_id(url)
+
+
+def judge_submit(page_url, expected_job_id, visible_text):
+    if not expected_job_id or job_id(page_url) != expected_job_id:
+        return None, "成功页不属于该岗位"
+    if not any(_SUCCESS.fullmatch(line.strip()) for line in visible_text.splitlines()):
+        return None, "没有成功文案行"
+    return {"platform_ref": "https://hk.jobsdb.com" + urlsplit(page_url).path}, ""
+
+
+def _material(resume, jd, answers):
+    parts = {"resume_sha256": hashlib.sha256(resume).hexdigest(),
+             "jd_sha256": hashlib.sha256(jd.strip().encode()).hexdigest(), "answers": answers}
+    encoded = json.dumps(parts, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+class _Stopped(Exception):
+    pass
+
+
+def _check_page(facts, expected):
+    if job_id(facts.url) != expected:
+        raise _Stopped("页面不属于该岗位")
+    if facts.login_wall or facts.captcha or facts.already_applied:
+        raise _Stopped("观察到登录墙、验证码或岗位已申请")
+    if not facts.jd.strip():
+        raise _Stopped("未取得 JD 文本")
+
+
+def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, source: DeliverySource,
+                 filename, now=None):
+    """resume_bytes 接受字节或读取当前常规文件的函数。上传使用核对过的同一份字节。"""
+    key = dict(platform=platform, platform_job_id=platform_job_id)
+
+    def snapshot():
+        return ledger.status(conn, **key, include_claims=True)
+
+    def result(status, reason=""):
+        state = snapshot()
+        return dict(status=status, reason=reason, claims=state["claims"], evidence=state["evidence"])
+
+    def content():
+        return resume_bytes() if callable(resume_bytes) else bytes(resume_bytes)
+
+    def observe():
+        facts = source.observe()
+        _check_page(facts, platform_job_id)
+        return facts
+
+    try:
+        if platform != "jobsdb":
+            raise _Stopped("JobsDB 来源与授权平台不符")
+        observation_error = None
+        try:
+            first = source.observe()
+        except Exception as exc:
+            # 即使来源不可用，已完成和未明占位仍由持久化证据决定。
+            observation_error = exc
+        state = snapshot()
+        if "apply" in state["evidence"]:
+            return result("SKIPPED", "已提交")
+        if set(state["claims"]) - state["evidence"].keys():
+            return result("UNKNOWN", "已有未取证占位")
+        if observation_error is not None:
+            raise observation_error
+        _check_page(first, platform_job_id)
+        planned = {}
+        for name, choices in first.questions.items():
+            value = answers.get(name)
+            labels = value if isinstance(value, list) else [value]
+            if not labels or any(label not in choices for label in labels):
+                raise _Stopped("缺少可用的问卷选值")
+            planned[name] = value
+        if first.selected_answers != planned:
+            source.answer(planned)
+            first = observe()
+        if first.selected_answers != planned or first.questions.keys() != planned.keys():
+            raise _Stopped("问卷选值不匹配")
+        original = content()
+        original_jd = first.jd.strip()
+        original_answers = deepcopy(planned)
+        fingerprint = _material(original, original_jd, original_answers)
+
+        def claim_and_verify(step):
+            ledger.claim_step(conn, **key, step=step, material_sha256=fingerprint, now=now)
+            current = observe()
+            data = content()
+            if _material(data, current.jd, current.selected_answers) != snapshot()["material_sha256"]:
+                changes = []
+                if data != original:
+                    changes.append("简历字节")
+                if current.jd.strip() != original_jd:
+                    changes.append("JD 文本")
+                if current.selected_answers != original_answers:
+                    changes.append("问卷选值")
+                raise _Stopped("材料变化：" + "、".join(changes))
+            if current.questions.keys() != original_answers.keys():
+                raise _Stopped("问卷选值已变化")
+            return current, data
+
+        upload = state["evidence"].get("upload")
+        if upload is None:
+            current, data = claim_and_verify("upload")
+            before = [dict(option) for option in current.options]
+            source.upload(filename, data)
+            after = observe().options
+            value, reason = _new_document(before, after, filename)
+            if reason:
+                return result("UNKNOWN", reason)
+            selected = source.select_document(value)
+            upload, reason = judge_upload(before, after, filename, selected, *source.review(filename))
+            if reason:
+                return result("UNKNOWN", reason)
+            ledger.record_evidence(conn, **key, step="upload", evidence=upload, now=now)
+        else:
+            if fingerprint != state["material_sha256"]:
+                raise _Stopped("材料与原尝试指纹不符")
+            selected = source.select_document(upload["platform_ref"])
+            if selected != upload["platform_ref"]:
+                raise _Stopped("未选中已取证文档")
+
+        claim_and_verify("apply")
+        review_name = upload.get("filename", filename)
+        if source.review(review_name) != (1, upload["platform_ref"]):
+            raise _Stopped("复核页文件不匹配")
+        source.submit()
+        url, text = source.success_page()
+        evidence, reason = judge_submit(url, platform_job_id, text)
+        if reason:
+            return result("UNKNOWN", reason)
+        ledger.record_evidence(conn, **key, step="apply", evidence=evidence, now=now)
+        return result("SUBMITTED")
+    except ledger.AlreadyClaimed as exc:
+        return result("UNKNOWN", str(exc))
+    except (_Stopped, ledger.MaterialMismatch, ledger.AuthorizationUnavailable,
+            ledger.MissingUploadEvidence) as exc:
+        return result("STOPPED", str(exc))
+    except Exception as exc:
+        # The ledger remains authoritative even if observation fails after a click.
+        return result("ERROR", str(exc))

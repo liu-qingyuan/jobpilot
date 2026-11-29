@@ -193,7 +193,7 @@ def record_evidence(conn, *, platform, platform_job_id, step, evidence, now=None
     return dict(confirmed)
 
 
-def status(conn, *, platform, platform_job_id):
+def status(conn, *, platform, platform_job_id, include_claims=False):
     """Read job evidence and platform allowances in one snapshot. A null job selects settings only."""
     rows = conn.execute("""
         WITH actions(action) AS (
@@ -204,21 +204,27 @@ def status(conn, *, platform, platform_job_id):
                datetime(a.expires_at, 'unixepoch') AS expires_utc,
                CASE WHEN a.expires_at > unixepoch()
                     THEN max(0, a.max_outbound - a.used_outbound) ELSE 0 END AS remaining,
-               c.step, json_extract(c.evidence_json, '$.platform_ref') AS platform_ref
+               c.step, c.evidence_json, t.material_sha256, json_extract(c.evidence_json, '$.platform_ref') AS platform_ref
         FROM actions
         LEFT JOIN authorization a ON a.platform = :platform AND a.action = actions.action
         LEFT JOIN claim c ON c.platform = :platform AND c.platform_job_id = :job AND c.step = actions.action
+        LEFT JOIN attempt t ON t.platform = :platform AND t.platform_job_id = :job
         ORDER BY actions.action
     """, {"platform": platform, "job": platform_job_id})
     authorizations = {}
     claims = {}
+    evidence = {}
+    material_sha256 = None
     for row in rows:
+        material_sha256 = row["material_sha256"]
         if row["max_outbound"] is not None:
             authorizations[row["action"]] = {
                 key: row[key] for key in ("max_outbound", "used_outbound", "expires_at", "expires_utc", "remaining")
             }
         if row["step"] is not None:
             claims[row["step"]] = row["platform_ref"]
+            if include_claims and row["evidence_json"] is not None:
+                evidence[row["step"]] = json.loads(row["evidence_json"])
 
     resume = "上传结果未明" if "upload" in claims else "尚未上传"
     application = "结果未明，不要重试" if "apply" in claims else "尚未申请"
@@ -228,4 +234,7 @@ def status(conn, *, platform, platform_job_id):
     if claims.get("apply"):
         application = f"已提交（平台凭据 {claims['apply']}）"
         delivery = "已送达" if claims.get("upload") else "未送达（本次未选简历）"
-    return {"resume": resume, "application": application, "delivery": delivery, "authorizations": authorizations}
+    projection = {"resume": resume, "application": application, "delivery": delivery, "authorizations": authorizations}
+    if include_claims:
+        projection.update(claims=list(claims), evidence=evidence, material_sha256=material_sha256)
+    return projection
