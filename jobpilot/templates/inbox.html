@@ -4,16 +4,24 @@
   <h1>待处理</h1>
   <div class="tickets">
     {% for todo in todos %}
-      <article class="panel ticket">
+      <article class="panel ticket" id="{{ todo.id }}">
         <div class="ticket-heading">
-          <div>
-            <p class="meta">{{ todo.company }} · {{ todo.platform_name }}</p>
-            <h2>{{ todo.title }}</h2>
-          </div>
+          {% if todo.alias_id is not none %}
+            <div>
+              <p class="meta">{{ todo.company }} · {{ todo.platform_name }}</p>
+              <h2>{{ todo.title }}</h2>
+            </div>
+          {% else %}
+            <h2>{{ todo.platform_name }}</h2>
+          {% endif %}
           <span class="badge blocked">{{ todo.label }}</span>
         </div>
         <p>{{ todo.prompt }}</p>
-        <a href="{{ url_for('vacancy', alias_id=todo.alias_id) }}">查看材料</a>
+        {% if todo.alias_id is not none %}
+          <a href="{{ url_for('vacancy', alias_id=todo.alias_id) }}">{{ todo.link_text }}</a>
+        {% else %}
+          <a href="{{ url_for('platform', channel=todo.platform_id) }}">{{ todo.link_text }}</a>
+        {% endif %}
       </article>
     {% else %}
       <p class="panel ticket">暂无待处理事项。</p>

@@ -39,6 +39,18 @@ def job_view(row):
     return job
 
 
+def read_todos(db):
+    return db.execute("""
+        SELECT t.id, t.alias_id, t.platform_id, t.label, t.prompt, t.link_text,
+               v.company, v.title, p.name AS platform_name
+        FROM todo AS t
+        LEFT JOIN vacancy_alias AS a ON a.id = t.alias_id
+        LEFT JOIN vacancy AS v ON v.id = a.vacancy_id
+        JOIN platform AS p ON p.id = COALESCE(a.channel, t.platform_id)
+        ORDER BY t.priority, t.id
+    """).fetchall()
+
+
 def create_app(data_dir: Path) -> Flask:
     app = Flask(__name__)
     app.config["TRUSTED_HOSTS"] = ["127.0.0.1", "localhost"]
@@ -73,9 +85,8 @@ def create_app(data_dir: Path) -> Flask:
             job_counts[job["channel"]] += 1
             if job["status"] != "已完成" and job["list_name"] != "简历不匹配":
                 followup_counts[job["channel"]] += 1
-        todo_count = db().execute("SELECT count(*) FROM todo").fetchone()[0]
         return render_template(
-            "home.html", platforms=platforms, todo_count=todo_count,
+            "home.html", platforms=platforms, todo_count=len(read_todos(db())),
             job_counts=job_counts, followup_counts=followup_counts,
         )
 
@@ -101,7 +112,10 @@ def create_app(data_dir: Path) -> Flask:
         for row in rows:
             jobs_by_list[row["list_name"]].append(job_view(row))
         groups = [(entry["name"], jobs_by_list[entry["name"]]) for entry in lists]
-        return render_template("platform.html", platform=platform, groups=groups, count=len(rows))
+        login_todo = next((todo for todo in read_todos(db()) if todo["platform_id"] == channel), None)
+        return render_template(
+            "platform.html", platform=platform, groups=groups, count=len(rows), login_todo=login_todo,
+        )
 
     @app.get("/vacancies/<alias_id>")
     def vacancy(alias_id):
@@ -120,14 +134,6 @@ def create_app(data_dir: Path) -> Flask:
 
     @app.get("/inbox")
     def inbox():
-        todos = db().execute("""
-            SELECT t.alias_id, t.label, t.prompt, v.company, v.title, p.name AS platform_name
-            FROM todo AS t
-            JOIN vacancy_alias AS a ON a.id = t.alias_id
-            JOIN vacancy AS v ON v.id = a.vacancy_id
-            JOIN platform AS p ON p.id = a.channel
-            ORDER BY t.id
-        """).fetchall()
-        return render_template("inbox.html", todos=todos)
+        return render_template("inbox.html", todos=read_todos(db()))
 
     return app

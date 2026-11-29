@@ -3,6 +3,9 @@
 {% block content %}
   <p class="crumb"><a href="{{ url_for('home') }}">工作台</a> ／ {{ platform.name }}</p>
   <h1>{{ platform.name }}</h1>
+  {% if login_todo is not none %}
+    <p><a href="{{ url_for('inbox', _anchor=login_todo.id) }}">查看登录待办</a></p>
+  {% endif %}
   <div class="platform-layout">
     <div class="job-groups">
       <p class="meta">{{ count }} 个岗位</p>
