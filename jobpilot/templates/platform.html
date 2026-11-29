@@ -3,7 +3,6 @@
 {% block content %}
   <p class="crumb"><a href="{{ url_for('home') }}">工作台</a> ／ {{ platform.name }}</p>
   <h1>{{ platform.name }}</h1>
-  <p class="meta">连接示例 · {{ platform.connection_example }}。当前仅浏览本地样本。</p>
   <div class="platform-layout">
     <div class="job-groups">
       <p class="meta">{{ count }} 个岗位</p>
@@ -13,37 +12,56 @@
             <h2>{{ name }}</h2>
             <span class="meta">{{ jobs | length }} 个岗位</span>
           </div>
-          <ul class="job-list">
-            {% for job in jobs %}
-              <li>
-                <a class="job" href="{{ url_for('vacancy', alias_id=job.id) }}">
-                  <div>
-                    <h3>{{ job.title }}</h3>
-                    <p class="meta">{{ job.company }}</p>
-                  </div>
-                  <div class="job-action">
-                    <span class="badge {{ job.tone }}">{{ job.status }}</span>
-                    <p>{{ job.next_step }}</p>
-                    {% if job.evidence_summary %}
-                      <p class="evidence-summary">{{ job.evidence_summary }}</p>
-                    {% endif %}
-                  </div>
-                  <span class="row-arrow" aria-hidden="true">↗</span>
-                </a>
-              </li>
-            {% endfor %}
-          </ul>
+          {% if jobs %}
+            <ul class="job-list">
+              {% for job in jobs %}
+                <li>
+                  <a class="job" href="{{ url_for('vacancy', alias_id=job.id) }}">
+                    <div>
+                      <h3>{{ job.title }}</h3>
+                      <p class="meta">{{ job.company }}</p>
+                    </div>
+                    <div class="job-action">
+                      <span class="badge {{ job.tone }}">{{ job.status }}</span>
+                      <p>{{ job.next_step }}</p>
+                      {% if job.evidence_summary %}
+                        <p class="evidence-summary">{{ job.evidence_summary }}</p>
+                      {% endif %}
+                    </div>
+                    <span class="row-arrow" aria-hidden="true">↗</span>
+                  </a>
+                </li>
+              {% endfor %}
+            </ul>
+          {% elif platform.id == 'boss' and name == '已发送简历' %}
+            <p class="meta job-empty">还没有发送简历的样本。双方互相打过招呼后才能发送简历。</p>
+          {% elif name == '简历不匹配' %}
+            <p class="meta job-empty">暂无本机预筛不匹配样本。</p>
+          {% else %}
+            <p class="meta job-empty">暂无此类岗位样本。</p>
+          {% endif %}
         </section>
       {% else %}
         <p>暂无示例岗位。</p>
       {% endfor %}
     </div>
-    <aside class="panel settings">
-      <h2>平台设置</h2>
+    <aside class="panel settings" aria-labelledby="settings-heading">
+      <h2 id="settings-heading">平台设置</h2>
+      <p class="meta">未接入，仅浏览本地样本。</p>
       <dl>
         <dt>连接示例</dt><dd>{{ platform.connection_example }}</dd>
+        <dt>允许动作</dt><dd>{{ platform.supported_actions }}</dd>
+        <dt>限制</dt><dd>{{ platform.restricted_actions }}</dd>
+        <dt>预算（示例）</dt><dd>{{ platform.budget_example }}</dd>
         <dt>简历版本</dt><dd>{{ platform.resume_name }}</dd>
+        <dt>AI 预筛</dt><dd>开（示例，只读）</dd>
+        <dt>AI 自动投递</dt><dd>{{ platform.automatic_application }}</dd>
       </dl>
+      <p class="meta settings-note">预筛结果为预置样本，预算数字仅供展示。</p>
     </aside>
   </div>
+  <footer class="return">
+    <a href="{{ url_for('home') }}">← 返回工作台</a>
+    <a href="{{ url_for('inbox') }}">去待处理 →</a>
+  </footer>
 {% endblock %}

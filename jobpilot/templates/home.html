@@ -2,7 +2,7 @@
 {% set title = "工作台" %}
 {% block content %}
   <h1>求职工作台</h1>
-  <p class="meta">先选一个平台，进去看它自己的岗位。</p>
+  <p class="meta">三平台均未接入，仅浏览本地样本。</p>
   {% if todo_count %}
     <aside class="reminder">
       <p>有 {{ todo_count }} 件事等你处理</p>
@@ -15,9 +15,18 @@
         <a class="panel platform-card" href="{{ url_for('platform', channel=platform.id) }}">
           <h2>{{ platform.name }}</h2>
           <p class="meta">连接示例 · {{ platform.connection_example }}</p>
-          <p>{{ platform.job_count }} 个岗位</p>
+          <p>{{ platform.supported_actions }}</p>
+          <p class="meta">{{ platform.restricted_actions }}</p>
+          <p class="platform-stats">{{ job_counts[platform.id] }} 个岗位 · {{ followup_counts[platform.id] }} 个待跟进</p>
         </a>
       </li>
     {% endfor %}
+    <li>
+      <article class="panel platform-card platform-card-disabled">
+        <h2>官网</h2>
+        <p>未配置</p>
+        <p class="platform-stats">0 个岗位</p>
+      </article>
+    </li>
   </ul>
 {% endblock %}

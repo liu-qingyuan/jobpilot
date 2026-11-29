@@ -1,4 +1,4 @@
-from itertools import groupby
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from flask import Flask, abort, g, render_template
@@ -25,7 +25,12 @@ def job_view(row):
     if job["has_reservation"] and not job["has_matching_receipt"]:
         job.update(status="结果不明别重试", tone="violet", next_step=job["verification_step"])
     elif job["completion_evidence"]:
-        next_step = job["verification_step"] or f"已完成「{job['current_goal']}」。"
+        goal = job["current_goal"]
+        if goal == "完成预筛":
+            completion_step = f"当前目标「{goal}」已完成。{job['completion_evidence']}"
+        else:
+            completion_step = f"已完成「{goal}」。"
+        next_step = job["verification_step"] or completion_step
         job.update(status="已完成", tone="done", next_step=next_step)
     elif job["blocked_step"]:
         job.update(status="卡住需处理", tone="blocked", next_step=job["blocked_step"])
@@ -60,15 +65,19 @@ def create_app(data_dir: Path) -> Flask:
 
     @app.get("/")
     def home():
-        platforms = db().execute("""
-            SELECT p.*, count(v.id) AS job_count
-            FROM platform AS p
-            LEFT JOIN vacancy_alias AS v ON v.channel = p.id
-            GROUP BY p.id
-            ORDER BY p.id
-        """).fetchall()
+        platforms = db().execute("SELECT * FROM platform ORDER BY id").fetchall()
+        job_counts = Counter()
+        followup_counts = Counter()
+        for row in db().execute(JOB_ROWS):
+            job = job_view(row)
+            job_counts[job["channel"]] += 1
+            if job["status"] != "已完成" and job["list_name"] != "简历不匹配":
+                followup_counts[job["channel"]] += 1
         todo_count = db().execute("SELECT count(*) FROM todo").fetchone()[0]
-        return render_template("home.html", platforms=platforms, todo_count=todo_count)
+        return render_template(
+            "home.html", platforms=platforms, todo_count=todo_count,
+            job_counts=job_counts, followup_counts=followup_counts,
+        )
 
     @app.get("/platforms/<channel>")
     def platform(channel):
@@ -80,13 +89,18 @@ def create_app(data_dir: Path) -> Flask:
         """, (channel,)).fetchone()
         if platform is None:
             abort(404)
+        lists = db().execute("""
+            SELECT name FROM platform_list
+            WHERE channel = ? AND display_order IS NOT NULL
+            ORDER BY display_order
+        """, (channel,))
         rows = db().execute(
-            JOB_ROWS + "WHERE a.channel = ? ORDER BY a.list_name, a.id", (channel,)
+            JOB_ROWS + "WHERE a.channel = ? ORDER BY a.id", (channel,)
         ).fetchall()
-        groups = [
-            (name, [job_view(row) for row in group])
-            for name, group in groupby(rows, key=lambda row: row["list_name"])
-        ]
+        jobs_by_list = defaultdict(list)
+        for row in rows:
+            jobs_by_list[row["list_name"]].append(job_view(row))
+        groups = [(entry["name"], jobs_by_list[entry["name"]]) for entry in lists]
         return render_template("platform.html", platform=platform, groups=groups, count=len(rows))
 
     @app.get("/vacancies/<alias_id>")
