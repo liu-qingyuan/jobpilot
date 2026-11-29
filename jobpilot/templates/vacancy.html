@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% set title = job.title %}
+{% block scripts %}
+  <script src="{{ url_for('static', filename='vacancy.js') }}" defer></script>
+{% endblock %}
+{% block content %}
+  {% set source = url_for('platform', channel=job.channel) %}
+  <div class="detail-heading">
+    <div>
+      <p class="meta">{{ job.company }} · <a class="source-platform" href="{{ source }}">{{ job.platform_name }}</a></p>
+      <h1>{{ job.title }}</h1>
+      <p class="meta">{{ job.region }}</p>
+    </div>
+    <span class="badge {{ job.tone }}">{{ job.status }}</span>
+  </div>
+  <section class="panel job-summary" aria-label="岗位说明（示例摘要）">
+    <h2>岗位说明（示例摘要）</h2>
+    <p>{{ job.summary }}</p>
+  </section>
+  <div class="detail-layout">
+    <section class="panel timeline">
+      <div class="panel-head"><h2>岗位时间线</h2></div>
+      <ol>
+        {% for step in steps %}
+          <li class="{{ step.tone }}">
+            <div class="step-heading">
+              <strong>{{ labels[step.position - 1] }}</strong>
+              <small>{{ step.progress }}</small>
+            </div>
+            <p class="meta">{{ step.note }}</p>
+          </li>
+        {% endfor %}
+      </ol>
+    </section>
+    <div class="detail-side">
+      <aside class="panel next-step">
+        <h2>下一步</h2>
+        <p>{{ job.next_step }}</p>
+        <a id="advanced-link" href="#job-facts">查看岗位细节 ↓</a>
+      </aside>
+      <details class="panel more" id="advanced">
+        <summary>高级 · 岗位细节</summary>
+        <dl id="job-facts">
+          <dt>来源</dt><dd>{{ job.platform_name }} · {{ job.company }}</dd>
+          <dt>平台状态示例</dt><dd>{{ job.connection_example }}</dd>
+          <dt>所属列表</dt><dd>{{ job.list_name }}</dd>
+          <dt>AI 匹配判断</dt><dd>{{ job.match_assessment }}</dd>
+          <dt>简历版本</dt><dd>{{ job.resume_name }}</dd>
+          <dt>材料</dt><dd>{{ job.material_status }}</dd>
+          <dt>核对线索</dt><dd>{{ job.verification_hint }}</dd>
+          {% if job.completion_evidence %}
+            <dt>完成依据</dt><dd>{{ job.completion_evidence }}</dd>
+          {% endif %}
+        </dl>
+      </details>
+    </div>
+  </div>
+  <footer class="return"><a href="{{ source }}">← 返回 {{ job.platform_name }}</a></footer>
+{% endblock %}

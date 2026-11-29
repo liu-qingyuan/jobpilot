@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% set title = "工作台" %}
+{% block content %}
+  <h1>求职工作台</h1>
+  <p class="meta">先选一个平台，进去看它自己的岗位。</p>
+  {% if todo_count %}
+    <aside class="reminder">
+      <p>有 {{ todo_count }} 件事等你处理</p>
+      <a href="{{ url_for('inbox') }}">去待处理</a>
+    </aside>
+  {% endif %}
+  <ul class="platform-cards">
+    {% for platform in platforms %}
+      <li>
+        <a class="panel platform-card" href="{{ url_for('platform', channel=platform.id) }}">
+          <h2>{{ platform.name }}</h2>
+          <p class="meta">连接示例 · {{ platform.connection_example }}</p>
+          <p>{{ platform.job_count }} 个岗位</p>
+        </a>
+      </li>
+    {% endfor %}
+  </ul>
+{% endblock %}

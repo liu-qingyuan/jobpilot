@@ -1,0 +1,56 @@
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from time import monotonic, sleep
+
+
+def connect(path: Path, *, read_only: bool = False) -> sqlite3.Connection:
+    uri = path.as_uri()
+    if read_only:
+        uri += "?mode=ro"
+    db = sqlite3.connect(uri, uri=True, autocommit=True)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys = ON")
+    return db
+
+
+def enable_wal(db: sqlite3.Connection) -> None:
+    deadline = monotonic() + 5
+    while True:
+        try:
+            mode = db.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+        except sqlite3.OperationalError as error:
+            # SQLite can report BUSY immediately when two starters switch journal mode.
+            if error.sqlite_errorcode != sqlite3.SQLITE_BUSY or monotonic() >= deadline:
+                raise
+            sleep(0.05)
+            continue
+        if mode != "wal":
+            raise RuntimeError("JobPilot requires SQLite WAL mode.")
+        return
+
+
+def initialize(data_dir: Path) -> Path:
+    if sqlite3.sqlite_version_info < (3, 38):
+        raise RuntimeError("JobPilot requires SQLite 3.38 or newer.")
+
+    data_dir = data_dir.expanduser().resolve()
+    data_dir.mkdir(parents=True, exist_ok=True)
+    path = data_dir / "jobpilot.sqlite3"
+    initial_data = Path(__file__).with_name("initial.sql").read_text(encoding="utf-8")
+    with closing(connect(path)) as db:
+        try:
+            db.execute("SELECT json_valid('[]')").fetchone()
+        except sqlite3.OperationalError as error:
+            raise RuntimeError("JobPilot requires SQLite JSON functions.") from error
+        enable_wal(db)
+        # Read the version under the same write lock as the migration and seed.
+        db.execute("BEGIN IMMEDIATE")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version == 0:
+            db.executescript(initial_data)
+            db.execute("PRAGMA user_version = 1")
+        elif version != 1:
+            raise RuntimeError(f"Unsupported JobPilot database version: {version}")
+        db.execute("COMMIT")
+    return path

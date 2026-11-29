@@ -1,0 +1,28 @@
+# 工作流与仓库约定
+
+2026-11-30：本页记录当日的仓库、任务发布和实施约定；产品范围见[产品决策](product-decisions.md)，交流及授权偏好见[用户偏好](user-preferences.md)。
+
+## 仓库与任务发布
+
+- 2026-11-30：建立公开仓库 [liu-qingyuan/jobpilot](https://github.com/liu-qingyuan/jobpilot)，分支为 `main`，首次提交为 [`7f36cb9`](https://github.com/liu-qingyuan/jobpilot/commit/7f36cb9)，内容为 Phase 0 原型与规格。
+- 2026-11-30：规划由 `to-spec-lqy` 产出父规格 [#1《Spec: 本地只读工作台（M1）》](https://github.com/liu-qingyuan/jobpilot/issues/1)，由 `to-tickets-lqy` 产出任务单 [#3](https://github.com/liu-qingyuan/jobpilot/issues/3) 至 [#6](https://github.com/liu-qingyuan/jobpilot/issues/6)；两类产物均由 publisher 发布，带 `ready-for-agent` 标签。
+
+| 日期 | 任务单 | 依赖 |
+| --- | --- | --- |
+| 2026-11-30 | [#3 冷启动后走通两岗与材料待办](https://github.com/liu-qingyuan/jobpilot/issues/3) | 无 |
+| 2026-11-30 | [#4 核对首联与申请证据，统一岗位状态](https://github.com/liu-qingyuan/jobpilot/issues/4) | [#3](https://github.com/liu-qingyuan/jobpilot/issues/3) |
+| 2026-11-30 | [#5 按平台浏览岗位分类和只读设置](https://github.com/liu-qingyuan/jobpilot/issues/5) | [#3](https://github.com/liu-qingyuan/jobpilot/issues/3) |
+| 2026-11-30 | [#6 从工作台定位四条待办并走查完整样本](https://github.com/liu-qingyuan/jobpilot/issues/6) | [#4](https://github.com/liu-qingyuan/jobpilot/issues/4) 与 [#5](https://github.com/liu-qingyuan/jobpilot/issues/5) |
+
+## 实施、门禁与测试
+
+- 2026-11-30：实施流程约定使用 `implement-spec-subagent-lqy`，主线程为唯一整合者；这是流程约定，不表示当日已启动实施。实施须有用户明确授权，规划确认不等于实施授权。参见[用户偏好](user-preferences.md)。
+- 2026-11-30：Feature 记录门禁判定为「暂缓」，原因是当时没有真实能力与通过的测试；不得报告为已安装。门禁规则来源：[Feature 记录约定](../docs/agents/feature-docs.md)。
+- 2026-11-30：用户确认测试接缝为页面层，使用 Flask 测试客户端；这是测试方案约定，不表示测试已通过。
+
+## 项目约定
+
+- 2026-11-30：GitHub Issues 为唯一任务入口，PR 不进入 triage 或 Ralph。来源：[任务入口约定](../docs/agents/issue-tracker.md)。
+- 2026-11-30：triage 标签限定为 `needs-triage`、`needs-info`、`ready-for-agent`、`ready-for-human`、`wontfix`。来源：[标签约定](../docs/agents/triage-labels.md)。
+- 2026-11-30：领域文档采用单 context，约定根目录 `GLOSSARY.md` 与 `docs/adr/` 为领域术语及决策记录位置。来源：[领域文档约定](../docs/agents/domain.md)。
+- 2026-11-30：项目文档使用中文。参见[用户偏好](user-preferences.md)。

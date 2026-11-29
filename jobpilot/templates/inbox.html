@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% set title = "待处理" %}
+{% block content %}
+  <h1>待处理</h1>
+  <div class="tickets">
+    {% for todo in todos %}
+      <article class="panel ticket">
+        <div class="ticket-heading">
+          <div>
+            <p class="meta">{{ todo.company }} · {{ todo.platform_name }}</p>
+            <h2>{{ todo.title }}</h2>
+          </div>
+          <span class="badge blocked">{{ todo.label }}</span>
+        </div>
+        <p>{{ todo.prompt }}</p>
+        <a href="{{ url_for('vacancy', alias_id=todo.alias_id) }}">查看材料</a>
+      </article>
+    {% else %}
+      <p class="panel ticket">暂无待处理事项。</p>
+    {% endfor %}
+  </div>
+{% endblock %}

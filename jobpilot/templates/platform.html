@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% set title = platform.name %}
+{% block content %}
+  <p class="crumb"><a href="{{ url_for('home') }}">工作台</a> ／ {{ platform.name }}</p>
+  <h1>{{ platform.name }}</h1>
+  <p class="meta">连接示例 · {{ platform.connection_example }}。当前仅浏览本地样本。</p>
+  <div class="platform-layout">
+    <div class="job-groups">
+      <p class="meta">{{ count }} 个岗位</p>
+      {% for name, jobs in groups %}
+        <section class="panel" aria-label="{{ name }}">
+          <div class="panel-head">
+            <h2>{{ name }}</h2>
+            <span class="meta">{{ jobs | length }} 个岗位</span>
+          </div>
+          <ul class="job-list">
+            {% for job in jobs %}
+              <li>
+                <a class="job" href="{{ url_for('vacancy', alias_id=job.id) }}">
+                  <div>
+                    <h3>{{ job.title }}</h3>
+                    <p class="meta">{{ job.company }}</p>
+                  </div>
+                  <div class="job-action">
+                    <span class="badge {{ job.tone }}">{{ job.status }}</span>
+                    <p>{{ job.next_step }}</p>
+                  </div>
+                  <span class="row-arrow" aria-hidden="true">↗</span>
+                </a>
+              </li>
+            {% endfor %}
+          </ul>
+        </section>
+      {% else %}
+        <p>暂无示例岗位。</p>
+      {% endfor %}
+    </div>
+    <aside class="panel settings">
+      <h2>平台设置</h2>
+      <dl>
+        <dt>连接示例</dt><dd>{{ platform.connection_example }}</dd>
+        <dt>简历版本</dt><dd>{{ platform.resume_name }}</dd>
+      </dl>
+    </aside>
+  </div>
+{% endblock %}

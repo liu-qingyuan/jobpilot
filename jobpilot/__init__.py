@@ -1,0 +1,114 @@
+from itertools import groupby
+from pathlib import Path
+
+from flask import Flask, abort, g, render_template
+
+from . import storage
+
+
+JOB_ROWS = """
+    SELECT a.*, v.company, v.title, v.region, p.name AS platform_name,
+           p.connection_example, p.contact_label, r.name AS resume_name,
+           c.evidence AS completion_evidence
+    FROM vacancy_alias AS a
+    JOIN vacancy AS v ON v.id = a.vacancy_id
+    JOIN platform AS p ON p.id = a.channel
+    JOIN resume AS r ON r.id = a.resume_id
+    LEFT JOIN vacancy_completion AS c ON c.alias_id = a.id AND c.goal = a.current_goal
+"""
+
+
+def job_view(row):
+    job = dict(row)
+    if job["completion_evidence"]:
+        job.update(status="已完成", tone="done", next_step=f"已完成「{job['current_goal']}」。")
+    elif job["blocked_step"]:
+        job.update(status="卡住需处理", tone="blocked", next_step=job["blocked_step"])
+    else:
+        job.update(status="还没开始", tone="waiting", next_step=job["waiting_step"])
+    return job
+
+
+def create_app(data_dir: Path) -> Flask:
+    app = Flask(__name__)
+    app.config["TRUSTED_HOSTS"] = ["127.0.0.1", "localhost"]
+    database = storage.initialize(data_dir)
+
+    def db():
+        if "ledger" not in g:
+            g.ledger = storage.connect(database, read_only=True)
+        return g.ledger
+
+    @app.teardown_appcontext
+    def close_db(_error):
+        ledger = g.pop("ledger", None)
+        if ledger is not None:
+            ledger.close()
+
+    @app.after_request
+    def restrict_page_resources(response):
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; "
+            "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+        )
+        return response
+
+    @app.get("/")
+    def home():
+        platforms = db().execute("""
+            SELECT p.*, count(v.id) AS job_count
+            FROM platform AS p
+            LEFT JOIN vacancy_alias AS v ON v.channel = p.id
+            GROUP BY p.id
+            ORDER BY p.id
+        """).fetchall()
+        todo_count = db().execute("SELECT count(*) FROM todo").fetchone()[0]
+        return render_template("home.html", platforms=platforms, todo_count=todo_count)
+
+    @app.get("/platforms/<channel>")
+    def platform(channel):
+        platform = db().execute("""
+            SELECT p.*, r.name AS resume_name
+            FROM platform AS p
+            JOIN resume AS r ON r.id = p.resume_id
+            WHERE p.id = ?
+        """, (channel,)).fetchone()
+        if platform is None:
+            abort(404)
+        rows = db().execute(
+            JOB_ROWS + "WHERE a.channel = ? ORDER BY a.list_name, a.id", (channel,)
+        ).fetchall()
+        groups = [
+            (name, [job_view(row) for row in group])
+            for name, group in groupby(rows, key=lambda row: row["list_name"])
+        ]
+        return render_template("platform.html", platform=platform, groups=groups, count=len(rows))
+
+    @app.get("/vacancies/<alias_id>")
+    def vacancy(alias_id):
+        row = db().execute(JOB_ROWS + "WHERE a.id = ?", (alias_id,)).fetchone()
+        if row is None:
+            abort(404)
+        job = job_view(row)
+        steps = db().execute("""
+            SELECT position, progress, note, tone
+            FROM vacancy_step
+            WHERE alias_id = ?
+            ORDER BY position
+        """, (alias_id,)).fetchall()
+        labels = ("发现", "匹配", "备料", job["contact_label"], "回执")
+        return render_template("vacancy.html", job=job, steps=steps, labels=labels)
+
+    @app.get("/inbox")
+    def inbox():
+        todos = db().execute("""
+            SELECT t.alias_id, t.label, t.prompt, v.company, v.title, p.name AS platform_name
+            FROM todo AS t
+            JOIN vacancy_alias AS a ON a.id = t.alias_id
+            JOIN vacancy AS v ON v.id = a.vacancy_id
+            JOIN platform AS p ON p.id = a.channel
+            ORDER BY t.id
+        """).fetchall()
+        return render_template("inbox.html", todos=todos)
+
+    return app
