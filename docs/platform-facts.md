@@ -117,3 +117,21 @@
 现场版本在等待新 radio 时超时返回 `ERROR`，未进入 `judge_upload`，也没有调用 `record_evidence`。SQLite 回显为「上传结果未明 / 尚未申请 / 未送达」。仅有 upload 占位，无证据。两项授权均通过 `ledger.set_authorization` 设置，上限各 1，到期为 2026-12-07 00:01:07 UTC。upload 已用 1、apply 已用 0。选文档页截图在本机 `/tmp/jobpilot-live/evidence/delivery-96135071-stop.png`。
 
 交付版本通过简历旁的 Upload 按钮取得文件选择器，再核对其输入元素。30 秒未见新增会复读当前选项，交给判定函数返回未明。该改动仅作离线验证，保留原占位与原标签，未二次上传。
+
+### 96186090 第二岗实测（2026-11-30，UTC+8）
+
+专用直连 Chrome 的 JobsDB 列表显示账号控件 `account name`。英文岗位 **96186090 · SRE/ DevOps Lead- Financial Services** 的 `Quick apply` 链接和申请页主文档均在 `hk.jobsdb.com/job/96186090/apply`，未遇外部 ATS。页面依次列出 `Choose documents`、`Update Jobsdb Profile`、`Review and submit`。选文档页无 `questionnaire.*` 控件，导航无雇主问卷步骤，CLI 使用空答案。
+
+| 观察点 | 实测结果 |
+| --- | --- |
+| 文件选择器 | 08:17:59 点击可访问名为 `Upload` 的按钮一次。原生选择器关联 `input[type=file]#resume-fileFile`。该 input 的 `multiple=false`、`hidden=false`、CSS 为 `display:none`。完整 `accept` 为 `.doc,application/msword,.docx,application/pdf,application/rtf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain`。交付 FilePayload 后读回一份 71,104 字节的英文 PDF。 |
+| 上传请求 | 选文件后，`hk.jobsdb.com` 的 `POST /graphql` 返回 200，随后浏览器向文档存储主机 `fes-ca-graphql-prod-doc-uploads-ap-southeast-2.s3.ap-southeast-2.amazonaws.com` 发起 `POST /`。浏览器记录耗时 75.0 秒，控制台对该主机报告 `net::ERR_CONNECTION_TIMED_OUT`，未收到 HTTP 状态码。其余控制台错误包含资源连接重置和 `unload` 权限策略提示。 |
+| 文档编号与判定 | 上传前后及存储请求超时后，`document-select-_r_7_` 组均有 10 个不同的 value，原有的一个选中值保持不变。30 秒观察窗口结束时 `judge_upload` 返回空证据及「没有新增选项」。CLI 返回 `UNKNOWN`（退出码 1），账本为 `claims=["upload"]`、`evidence={}`。存储请求超时是本次未出现新编号的直接线索。 |
+| 停止位置 | 同岗选文档页，未进入复核页，文件名出现次数和复核页选中值均未取得。点击记录只有 `Upload`，无 apply 占位。选文档页截图在本机 `/tmp/jobpilot-live/evidence/retry-96186090-stop.png`。本轮只操作这一个新岗位。 |
+
+管理台使用回环 HTTP、会话 cookie、表单 CSRF token 和同源 Origin。两次 `POST /platforms/jobsdb/authorization` 分别保存 upload 和 apply，均返回 303，Location 均为 `/platforms/jobsdb`。重新 GET 返回 200，以下四项均与 `ledger.status` 一致。
+
+| 动作 | 上限 | 续授权后已用 / 有效余量 | 本岗停止后已用 / 有效余量 | 到期（UTC） |
+| --- | ---: | ---: | ---: | --- |
+| upload | 3 | 1 / 2 | 2 / 1 | 2026-12-07 23:59:59 |
+| apply | 3 | 0 / 3 | 0 / 3 | 2026-12-07 23:59:59 |
