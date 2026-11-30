@@ -77,6 +77,13 @@
             <dt>完成依据</dt><dd>{{ job.completion_evidence }}</dd>
           {% endif %}
         </dl>
+        {% if job.ledger_status %}
+          {% set upload = job.ledger_status.evidence.get('upload') %}
+          <dl aria-label="平台文档">
+            <dt>本岗使用的平台文档</dt>
+            <dd>{% if upload %}{% if upload.filename %}{{ upload.filename }} · {% endif %}{{ upload.platform_ref }}{% else %}尚无取证的上传{% endif %}</dd>
+          </dl>
+        {% endif %}
       </details>
     </div>
   </div>

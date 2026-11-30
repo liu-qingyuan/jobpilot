@@ -49,11 +49,11 @@ def test_v6_upgrade_preserves_display_rows_value_for_value(tmp_path):
         assert all(before.values())
     assert storage.initialize(tmp_path) == path
     with closing(storage.connect(path)) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 8
         assert snapshot(db, PRESERVED) == before
         tables = {row["name"]: row["strict"] for row in db.execute("PRAGMA table_list")
                   if row["schema"] == "main" and not row["name"].startswith("sqlite_")}
-        assert set(tables) == set(PRESERVED + V7_LEDGER)
+        assert set(tables) == set(PRESERVED + V7_LEDGER + ("jobsdb_description", "jobsdb_document"))
         assert all(tables[name] == 1 for name in V7_LEDGER)
         assert snapshot(db, V7_LEDGER) == {table: [] for table in V7_LEDGER}
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
@@ -63,7 +63,7 @@ def test_v6_upgrade_preserves_display_rows_value_for_value(tmp_path):
         ledger = snapshot(db, V7_LEDGER)
     assert storage.initialize(tmp_path) == path
     with closing(storage.connect(path, read_only=True)) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 8
         assert snapshot(db, V7_LEDGER) == ledger
         assert snapshot(db, PRESERVED) == before
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
@@ -84,15 +84,65 @@ def test_v7_migration_failure_restores_v6_schema_data_and_version(tmp_path):
         db.execute("DROP INDEX claim_platform_ref")
     storage.initialize(tmp_path)
     with closing(storage.connect(path, read_only=True)) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 8
 
 
 def test_unknown_version_is_rejected(tmp_path):
     path = v6_database(tmp_path)
     with closing(storage.connect(path)) as db:
-        db.execute("PRAGMA user_version = 8")
-    with pytest.raises(RuntimeError, match="Unsupported JobPilot database version: 8"):
+        db.execute("PRAGMA user_version = 9")
+    with pytest.raises(RuntimeError, match="Unsupported JobPilot database version: 9"):
         storage.initialize(tmp_path)
     with closing(storage.connect(path, read_only=True)) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 9
         assert db.execute("SELECT platform_ref FROM receipt").fetchone()[0] == "test-ref"
+
+
+@pytest.mark.parametrize("has_legacy_jd", [False, True])
+def test_v8_preserves_v7_snapshot_across_reopen(tmp_path, has_legacy_jd):
+    path = v7_database(tmp_path)
+    with closing(storage.connect(path)) as db:
+        if has_legacy_jd:
+            db.executescript("""
+                CREATE TABLE jobsdb_description (
+                    alias_id TEXT PRIMARY KEY REFERENCES vacancy_alias(id), jd TEXT NOT NULL
+                ) STRICT;
+                INSERT INTO jobsdb_description VALUES ('jobsdb-cedar', '已有全文');
+            """)
+        tables = tuple(row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'"))
+        before = snapshot(db, tables)
+    for _ in range(2):
+        storage.initialize(tmp_path)
+        with closing(storage.connect(path, read_only=True)) as db:
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 8
+            assert snapshot(db, tables) == before
+            assert db.execute("SELECT count(*) FROM jobsdb_description").fetchone()[0] == int(has_legacy_jd)
+            assert not db.execute("SELECT * FROM jobsdb_document").fetchall()
+            assert not db.execute("PRAGMA foreign_key_check").fetchall()
+
+
+def v7_database(tmp_path):
+    path = v6_database(tmp_path)
+    with closing(storage.connect(path)) as db:
+        db.executescript(Path(storage.__file__).with_name("ledger_v7.sql").read_text())
+        db.executescript("""
+            PRAGMA user_version = 7;
+            INSERT INTO authorization VALUES ('jobsdb', 'upload', 5, 1, 100);
+            INSERT INTO attempt VALUES ('jobsdb', 'sample', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 10);
+            INSERT INTO claim VALUES ('jobsdb', 'sample', 'upload', '{"platform_ref":"doc"}', 11);
+        """)
+    return path
+
+
+def test_v8_failure_rolls_back_schema_rows_and_version(tmp_path):
+    path = v7_database(tmp_path)
+    with closing(storage.connect(path)) as db:
+        db.execute("CREATE VIEW jobsdb_document AS SELECT id FROM fact")
+        tables = tuple(row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'"))
+        before = snapshot(db, (*tables, "sqlite_schema"))
+    with pytest.raises(sqlite3.OperationalError, match="jobsdb_document"):
+        storage.initialize(tmp_path)
+    with closing(storage.connect(path, read_only=True)) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert snapshot(db, (*tables, "sqlite_schema")) == before
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()

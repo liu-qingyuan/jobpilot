@@ -1,12 +1,14 @@
-# 本地账本 · SQLite v7
+# 本地账本 · SQLite v8
 
-账本使用 SQLite STRICT 表和外键。时间按 UTC Unix 秒保存，次数为非负整数。平台页与岗位详情通过别名上的 `channel` 和 `platform_job_id` 定位同一岗位。完整约束见[迁移 SQL](../jobpilot/ledger_v7.sql)。
+账本使用 SQLite STRICT 表和外键。本机时间按 UTC Unix 秒保存，次数为非负整数。平台页与岗位详情通过别名上的 `channel` 和 `platform_job_id` 定位同一岗位。动作账本的约束见[迁移 SQL](../jobpilot/ledger_v7.sql)。
 
 | 表 | 主键 | 保存的事实 |
 | --- | --- | --- |
 | `authorization` | `platform, action` | `max_outbound` 为该动作的次数上限，`used_outbound` 为累计已用次数，`expires_at` 为到期时间。 |
 | `attempt` | `platform, platform_job_id` | `material_sha256` 为第一次占位时提供的 64 位十六进制材料指纹，`created_at` 记录该次占位时间。 |
 | `claim` | `platform, platform_job_id, step` | 前两列引用同岗尝试。`step` 取 `upload` 或 `apply`，`claimed_at` 记录首次占位时间，`evidence_json` 保存确认该步骤的平台证据。 |
+| `jobsdb_description` | `alias_id` | 引用 `vacancy_alias.id`。`jd` 保存已读取的岗位全文，复读同一岗位时更新。 |
+| `jobsdb_document` | `id` | 账户文档 UUID。`name` 为原文件名，`is_default` 和 `is_public` 分别记录默认徽标与对雇主可见的提示。`updated_at` 原样保存平台显示的时间，`fetched_at` 为本次抓取的 UTC Unix 秒。 |
 
 ## 授权与占位
 
@@ -36,3 +38,7 @@
 ## v6 升级
 
 新库与旧库沿同一条迁移链路到达 v7。升级在写事务内删除旧回放账本并建立三张空表，保留 `fact`、`resume`、`vacancy`、`vacancy_alias`、`todo`、`vacancy_step`、`vacancy_completion`、`vacancy_evidence`、`platform` 和 `platform_list` 中的全部行。迁移成功才提交版本号，失败后可从原版本重试。
+
+## v7 升级
+
+v8 在同一写事务内建立两张 STRICT 表并推进版本号。已运行过岗位读取器的 v7 库保留原有 JD 表和全部全文。其他 v7 库从空 JD 表开始。简历库初始为空，首次成功同步后，按 UUID 更新文档并删除平台已移除的条目。已有授权、占位和证据继续保留。新库依次经过 v7 和 v8。[v8 迁移 SQL](../jobpilot/ledger_v8.sql)

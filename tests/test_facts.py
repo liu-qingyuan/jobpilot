@@ -31,7 +31,7 @@ def legacy_database(tmp_path, version):
 def test_migration_adds_fact_table(tmp_path, version):
     legacy_database(tmp_path, version)
     with closing(storage.connect(storage.initialize(tmp_path))) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
         assert [row["name"] for row in conn.execute("PRAGMA table_info(fact)")] == [
             "id", "grp", "label", "value", "updated_at",
         ]
@@ -45,14 +45,14 @@ def test_reopen_v6_preserves_facts(tmp_path):
         import_facts(conn, SAMPLE)
         before = conn.execute("SELECT * FROM fact ORDER BY id").fetchall()
     with closing(storage.connect(storage.initialize(tmp_path))) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
         assert conn.execute("SELECT * FROM fact ORDER BY id").fetchall() == before
 
 
 def test_migration_rejects_unknown_version(tmp_path):
     with closing(storage.connect(storage.initialize(tmp_path))) as conn:
-        conn.execute("PRAGMA user_version = 8")
-    with pytest.raises(RuntimeError, match="Unsupported JobPilot database version: 8"):
+        conn.execute("PRAGMA user_version = 9")
+    with pytest.raises(RuntimeError, match="Unsupported JobPilot database version: 9"):
         storage.initialize(tmp_path)
 
 

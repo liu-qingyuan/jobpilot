@@ -190,3 +190,16 @@
 前 60 秒未自动放行，随后提示人工验证，每 5 秒只读观察原标签。共记录 45 次采样，其中 44 次读到标题 `Just a moment...`，均无岗位详情，39 次看到验证帧。第 220 秒未能读取页面，第 225 秒检测到原标签已关闭，CDP 中也已无页面。人工等待实际约 165 秒，因关页提前结束。未重开标签，关页前未保存本轮截图。
 
 投递 CLI 未启动，没有新增文档 UUID，也没有复核页、`review_source` 或 `judge_upload` 结果。关页后与访问前的只读账本快照一致，该岗 `claims=[]`、`evidence={}`。平台 upload 已用 2/3，apply 已用 0/3，两项均于 2026-12-07 23:59:59 UTC 到期。原始观察、主文档响应及前后快照在本机 `/tmp/jobpilot-live/evidence/96183421-cooldown-4SFMny/`。
+
+### 账户简历库
+
+2026-11-30 20:12（UTC+8），通过既有专用 Chrome 读取 `https://hk.jobsdb.com/profile/me/resume`。主文档返回 HTTP 200，未带 `cf-mitigated` 验证头。初始页面外壳先出现，资料卡和管理窗口随后加载。此次只导航一次。
+
+| 读取项 | 现场 DOM 依据 |
+| --- | --- |
+| 清单与数量 | `[data-automation="resume-form-drawer"]` 下的 `resume-item-list` 包含 10 个 `li`。资料卡 `resume-card` 的 `resume-edit-link` 同时显示 `Add or manage resumés (10)`。管理标题旁有 `Saving` 和 `Saved` 两段状态文字，仅凭这些文字不能确认清单已加载。 |
+| UUID 与文件名 | 每个列表项内有一个 `data-automation="resume-item-<UUID>"`。可见文件名与条目按钮 `aria-label="Options for <原文件名>"` 一致。资料卡还显示一份默认简历，UUID 与管理列表中的同一条相同。 |
+| 默认与可见性 | 默认条目内有 `resume-is-default-<UUID>` 徽标，显示 `Default`。资料卡中的对应 UUID 旁有完整提示 `This resumé is visible to employers.`，其中链接指向 `/profile-privacy/`。此次只有这一份得到对雇主可见的标记。 |
+| 平台时间 | 每份简历的名称下方有独立的 `Added …` 文本。本轮出现 `Added about 12 hours ago`、`Added 4 days ago` 等相对时间，按原文保存。 |
+
+本次同步的 10 条写入本机，在 JobsDB 平台页经 HTTP GET 逐条核对。账户清单的文件名、完整 UUID 和截图保存在本机数据目录。实站空账户的页面结构尚待观察。

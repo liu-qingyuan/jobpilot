@@ -184,9 +184,13 @@ def create_app(data_dir: Path) -> Flask:
         groups = [(entry["name"], jobs_by_list[entry["name"]]) for entry in lists]
         login_todo = next((todo for todo in read_todos(db()) if todo["platform_id"] == channel), None)
         settings = ledger.status(db(), platform=channel, platform_job_id=None)
+        documents = db().execute("""
+            SELECT id, name, is_default, is_public, updated_at FROM jobsdb_document
+            ORDER BY is_default DESC, name, id
+        """).fetchall() if channel == "jobsdb" else []
         return render_template(
             "platform.html", platform=platform, groups=groups, count=len(rows), login_todo=login_todo,
-            authorizations=settings["authorizations"],
+            authorizations=settings["authorizations"], documents=documents,
         )
 
     @app.post("/platforms/<channel>/authorization")

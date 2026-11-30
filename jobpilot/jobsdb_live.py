@@ -3,7 +3,7 @@
 import asyncio
 import re
 from collections import defaultdict
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass
 from datetime import datetime
 from html.parser import HTMLParser
@@ -43,6 +43,7 @@ class Page(HTMLParser):
 
     def __init__(self, url, html, status=200, *, challenge=False):
         super().__init__()
+        self.html = html
         self.url = url
         self.status = status
         self.ids = []
@@ -174,9 +175,6 @@ def save_job(db, job):
             ])
         else:
             db.execute("UPDATE vacancy_alias SET summary=? WHERE id=?", (job.jd[:200], alias))
-        db.execute("""CREATE TABLE IF NOT EXISTS jobsdb_description (
-            alias_id TEXT PRIMARY KEY REFERENCES vacancy_alias(id), jd TEXT NOT NULL
-        ) STRICT""")
         db.execute("""INSERT INTO jobsdb_description VALUES (?,?)
                       ON CONFLICT(alias_id) DO UPDATE SET jd=excluded.jd""", (alias, job.jd))
         db.execute("COMMIT")
@@ -347,11 +345,11 @@ class BrowserPages:
             await self.capture()
         return page
 
-    async def wait_for_user(self, target, reason, seconds):
+    async def wait_for_user(self, target, reason, seconds, *, destination=None, until=None):
         from playwright.async_api import Error
 
         number = platform_job_id(target)
-        destination = "原岗位详情页" if number else "岗位列表页"
+        destination = destination or ("原岗位详情页" if number else "岗位列表页")
         if reason == CHALLENGE and self.challenge_resolved:
             raise StopRead("恢复后再次出现 JobsDB 安全验证，已停止读取并保留窗口。", keep_window=True)
         action = "JobsDB 的安全验证" if reason == CHALLENGE else "JobsDB 登录"
@@ -369,6 +367,10 @@ class BrowserPages:
                 if "navigating" in str(exc) or "Execution context was destroyed" in str(exc):
                     continue
                 raise
+            if until is not None:
+                if until(page):
+                    return page
+                continue
             reason = page.stop_reason()
             if reason and reason not in (LOGIN, CHALLENGE):
                 return page
@@ -388,7 +390,8 @@ class BrowserPages:
                 return page
 
 
-async def run_browser(data_dir, url, limit, seconds, *, wait_seconds=DEFAULT_WAIT, attach=None):
+@asynccontextmanager
+async def chrome_tab(data_dir, attach=None):
     try:
         from playwright.async_api import async_playwright
     except ImportError:
@@ -400,7 +403,11 @@ async def run_browser(data_dir, url, limit, seconds, *, wait_seconds=DEFAULT_WAI
         # 新版 Playwright 可保留现有 context 的显示与下载设置。
         options = {"no_defaults": True} if "no_defaults" in signature(connect).parameters else {}
         browser = await connect(ws_url, **options)
-        page = await browser.contexts[0].new_page()
+        yield await browser.contexts[0].new_page()
+
+
+async def run_browser(data_dir, url, limit, seconds, *, wait_seconds=DEFAULT_WAIT, attach=None):
+    async with chrome_tab(data_dir, attach) as page:
         keep = False
         try:
             path = storage.initialize(data_dir)

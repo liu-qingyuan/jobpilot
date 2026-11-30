@@ -1094,3 +1094,35 @@ def test_missing_answers_visible_on_vacancy(client, data_dir, materials, monkeyp
     html = post_delivery(client).get_data(as_text=True)
     assert "缺少可用的问卷选值" in html and "测试问题" in html and "甲 / 乙" in html
     assert not materials.actions()
+
+
+def test_jobsdb_document_library_is_read_only(client, sample_data):
+    listing = page(client, "/platforms/jobsdb")
+    section = ".//section[@aria-label='平台简历库']"
+    assert "尚未同步（运行 python -m jobpilot.jobsdb_documents_cli）" in "".join(listing.find(section).itertext())
+    assert page(client, "/platforms/boss").find(section) is None
+    sample_data.executemany("INSERT INTO jobsdb_document VALUES (?,?,?,?,?,?)", [
+        ("11111111-abcd", "<新>.pdf", 1, 1, "Added today", 3),
+        ("22222222-abcd", "旧.docx", 0, 0, "Added yesterday", 3),
+    ])
+    listing = page(client, "/platforms/jobsdb")
+    library = listing.find(section)
+    assert [visible_text(row) for row in library.findall("./ul/li")] == [
+        "<新>.pdf 默认 对雇主可见 Added today · 11111111", "旧.docx Added yesterday · 22222222",
+    ]
+    assert not any(node.tag in {"form", "input", "button", "a", "script"} for node in library.iter())
+    assert [form.get("action") for form in listing.iter("form")] == ["/platforms/jobsdb/authorization"]
+
+
+def test_advanced_document_comes_from_this_jobs_upload(client, sample_data):
+    def documents(alias):
+        detail = page(client, f"/vacancies/{alias}")
+        return definition_values(detail.find('.//details/dl[@aria-label="平台文档"]'))
+
+    label = "本岗使用的平台文档"
+    assert documents("jobsdb-cedar")[label] == "尚无取证的上传"
+    sample_data.execute("INSERT INTO attempt VALUES ('jobsdb','cedar-001',?,1)", ("ab" * 32,))
+    sample_data.execute("INSERT INTO claim VALUES ('jobsdb','cedar-001','upload',?,1)",
+                        (json.dumps(dict(platform_ref="doc-123", filename="历史文件.pdf")),))
+    assert documents("jobsdb-cedar")[label] == "历史文件.pdf · doc-123"
+    assert documents("jobsdb-field")[label] == "尚无取证的上传"

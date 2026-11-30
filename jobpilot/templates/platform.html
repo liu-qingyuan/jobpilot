@@ -83,6 +83,23 @@
           <p><label>到期日期（UTC，当日 23:59:59） <input type="date" name="expires_at" required></label></p>
           <button type="submit">保存授权</button>
         </form>
+        <section class="document-library" aria-label="平台简历库">
+          <h2>平台简历库</h2>
+          {% if documents %}
+            <ul>
+              {% for doc in documents %}
+                <li>
+                  <strong>{{ doc.name }}</strong>
+                  {% if doc.is_default %}<span class="badge done">默认</span>{% endif %}
+                  {% if doc.is_public %}<span class="badge waiting">对雇主可见</span>{% endif %}
+                  <p class="meta">{{ doc.updated_at }} · <code>{{ doc.id[:8] }}</code></p>
+                </li>
+              {% endfor %}
+            </ul>
+          {% else %}
+            <p class="meta">尚未同步（运行 <code>python -m jobpilot.jobsdb_documents_cli</code>）</p>
+          {% endif %}
+        </section>
       {% endif %}
     </aside>
   </div>
