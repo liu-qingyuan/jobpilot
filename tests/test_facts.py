@@ -3,12 +3,13 @@ import subprocess
 import sys
 from contextlib import closing
 from pathlib import Path
+from urllib.parse import unquote
 
 import pytest
 
 from jobpilot import create_app, storage
 from jobpilot.facts import grouped_facts, import_facts
-from test_pages import page, visible_text
+from test_pages import page, token, visible_text
 
 
 SAMPLE = Path(__file__).parent / "fixtures" / "profile_sample.json"
@@ -102,17 +103,16 @@ def test_invalid_second_row_rolls_back_import(tmp_path, invalid, reason):
         assert not conn.in_transaction
 
 
-@pytest.mark.parametrize("path", ["/", "/profile"])
-def test_public_facts_render_as_label_and_value_only(tmp_path, path):
+def test_home_public_facts_render_as_label_and_value_only(tmp_path):
     client = create_app(tmp_path).test_client()
-    empty_page = page(client, path)
+    empty_page = page(client, "/")
     section = empty_page.find(".//section[@class='profile-facts']")
-    assert [item.tag for item in section] == (["p"] if path == "/" else ["h2", "p"])
+    assert [item.tag for item in section] == ["p"]
     assert visible_text(section.find("p")) == EMPTY_MESSAGE
 
     with closing(storage.connect(tmp_path / "jobpilot.sqlite3")) as conn:
         import_facts(conn, SAMPLE)
-    document = page(client, path)
+    document = page(client, "/")
     section = document.find(".//section[@class='profile-facts']")
     assert visible_text(section.find("h2")) == "公共资料"
     cards = section.findall(".//article")
@@ -130,6 +130,121 @@ def test_public_facts_render_as_label_and_value_only(tmp_path, path):
     ))
     assert all(node.tag not in {"a", "form", "input", "button", "iframe", "base"} for node in section.iter())
     assert [link.get("href") for link in document.iter("a")] == [link.get("href") for link in empty_page.iter("a")]
+
+
+def test_profile_facts_editor_renders_saved_rows_and_all_add_forms(tmp_path):
+    client = create_app(tmp_path).test_client()
+    with closing(storage.connect(tmp_path / "jobpilot.sqlite3")) as conn:
+        import_facts(conn, SAMPLE)
+    section = page(client, "/profile").find(".//section[@id='public-facts']")
+    assert visible_text(section.find("h2")) == "公共资料"
+    cards = section.findall(".//article")
+    assert [visible_text(card.find("h3")) for card in cards] == TITLES
+    sample_rows = json.loads(SAMPLE.read_text(encoding="utf-8"))["facts"]
+    for group, card in zip(SAMPLE_COUNTS, cards, strict=True):
+        rows = [row for row in sample_rows if row["group"] == group]
+        saves = card.findall(".//form[@action='/profile/facts']")
+        assert len(saves) == len(rows) + 1
+        for form, row in zip(saves[:-1], rows, strict=True):
+            assert form.find("label/input[@name='label']").get("value") == row["label"]
+            assert unquote(form.find("input[@name='original_label']").get("value")) == row["label"]
+            assert visible_text(form.find("label/textarea[@name='value']")) == row["value"]
+            assert visible_text(form.find("button")) == "保存"
+        assert saves[-1].find("input[@name='original_label']").get("value") == ""
+        assert saves[-1].find("input[@name='group']").get("value") == group
+        assert visible_text(saves[-1].find("button")) == "新增"
+        assert [unquote(field.get("value")) for field in card.findall(
+            ".//form[@action='/profile/facts/delete']/input[@name='label']"
+        )] == [row["label"] for row in rows]
+    for field in ("grp", "updated_at"):
+        assert field not in visible_text(section)
+        assert section.find(f".//input[@name='{field}']") is None
+
+
+def test_profile_fact_forms_keep_identity_for_legacy_names(tmp_path):
+    client = create_app(tmp_path).test_client()
+    legacy = "旧名称\r含换行\0和百分号%0A"
+    with closing(storage.connect(tmp_path / "jobpilot.sqlite3")) as conn:
+        conn.execute("INSERT INTO fact VALUES (1,'identity',?,'旧内容',1)", (legacy,))
+
+        def submit(action, **fields):
+            form = page(client, "/profile").find(f".//form[@action='{action}']")
+            payload = {field.get("name"): field.get("value") for field in form.findall("input[@type='hidden']")}
+            assert not set("\r\n\0") & set("".join(payload.values()))
+            assert client.post(action, data=payload | fields).status_code == 303
+
+        submit("/profile/facts", label="新名称", value="新内容")
+        assert [tuple(row) for row in conn.execute("SELECT id, label, value FROM fact")] == [
+            (1, "新名称", "新内容"),
+        ]
+        conn.execute("UPDATE fact SET label = ? WHERE id = 1", (legacy,))
+        submit("/profile/facts/delete")
+        assert conn.execute("SELECT count(*) FROM fact").fetchone()[0] == 0
+
+
+def test_profile_fact_lifecycle(tmp_path):
+    client = create_app(tmp_path).test_client()
+    csrf = token(client, "/profile")
+
+    def post(suffix="", **fields):
+        response = client.post("/profile/facts" + suffix, data={
+            "csrf_token": csrf, "group": "identity", **fields,
+        })
+        assert response.status_code == 303
+        assert response.location == "/profile#public-facts"
+
+    with closing(storage.connect(tmp_path / "jobpilot.sqlite3")) as conn:
+        post(original_label="", label="  姓名 ", value=" 示例张三 ")
+        original = conn.execute("SELECT id, label, value FROM fact").fetchone()
+        assert tuple(original)[1:] == ("姓名", "示例张三")
+        post(original_label="姓名", label="姓名", value="示例李四")
+        assert conn.execute("SELECT value FROM fact").fetchone()[0] == "示例李四"
+        post(original_label="姓名", label="姓名示例", value="示例李四")
+        assert tuple(conn.execute("SELECT id, label, value FROM fact").fetchone()) == (
+            original["id"], "姓名示例", "示例李四",
+        )
+        post("/delete", label="姓名示例")
+        assert conn.execute("SELECT count(*) FROM fact").fetchone()[0] == 0
+        post(original_label="不存在的原标签", label="姓名", value="示例张三")
+        assert "示例张三" in visible_text(page(client, "/"))
+        post("/delete", label="姓名")
+        assert "示例张三" not in visible_text(page(client, "/"))
+
+
+@pytest.mark.parametrize("fields", [
+    {"group": "unknown"}, {"label": " \t"}, {"value": "\n"}, {"label": "名" * 201}, {"value": "值" * 2001},
+])
+def test_profile_rejects_invalid_facts(tmp_path, fields):
+    client = create_app(tmp_path).test_client()
+    payload = {"group": "identity", "label": "名称", "value": "内容", "csrf_token": token(client, "/profile")}
+    assert client.post("/profile/facts", data=payload | fields).status_code == 400
+    with closing(storage.connect(tmp_path / "jobpilot.sqlite3")) as conn:
+        assert conn.execute("SELECT count(*) FROM fact").fetchone()[0] == 0
+
+
+def test_profile_fact_conflicts_and_transaction_failures_leave_rows_unchanged(tmp_path):
+    client = create_app(tmp_path).test_client()
+    csrf = token(client, "/profile")
+    with closing(storage.connect(tmp_path / "jobpilot.sqlite3")) as conn:
+        import_facts(conn, SAMPLE)
+        before = conn.execute("SELECT * FROM fact ORDER BY id").fetchall()
+        conn.execute("""
+            CREATE TRIGGER reject_example AFTER UPDATE ON fact WHEN NEW.label = '无法保存'
+            BEGIN SELECT RAISE(FAIL, 'test failure'); END
+        """)
+        payload = {"csrf_token": csrf, "group": "identity", "original_label": "姓名", "value": "新内容"}
+        for fields in (
+            {"label": " 香港身份证号码 "},
+            {"original_label": "", "label": "姓名"},
+            {"label": "无法保存"},
+        ):
+            assert client.post("/profile/facts", data=payload | fields).status_code == 400
+            assert conn.execute("SELECT * FROM fact ORDER BY id").fetchall() == before
+
+        assert client.post("/profile/facts/delete", data={
+            "csrf_token": csrf, "group": "identity", "label": "不存在",
+        }).status_code == 400
+        assert conn.execute("SELECT * FROM fact ORDER BY id").fetchall() == before
 
 
 def run_import(path, data_dir):

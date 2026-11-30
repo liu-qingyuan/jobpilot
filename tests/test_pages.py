@@ -2,10 +2,13 @@ import json
 import os
 import re
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime
 from html.parser import HTMLParser
+from io import BytesIO
 from pathlib import Path
+from threading import Barrier
 from urllib.parse import urlsplit
 from xml.etree.ElementTree import TreeBuilder
 
@@ -110,21 +113,26 @@ def detail_facts(detail):
     return definition_values(detail.find(".//details/dl"))
 
 
-def test_profile_shows_a_read_only_summary(client, app):
+def test_profile_shows_local_management_and_platform_summary(client, app):
     profile = page(client, "/profile")
     assert visible_text(profile.find(".//h1")) == "公共简历"
     assert [visible_text(heading) for heading in profile.findall(".//h2")] == [
-        "公共资料", "本机简历", "平台简历库", "当前投递材料",
+        "公共资料", "本机简历", "平台简历", "当前投递材料",
     ]
     assert [(visible_text(link), link.get("href"), link.get("aria-current"))
             for link in profile.findall(".//nav/a")] == [
         ("工作台", "/", None), ("公共简历", "/profile", "page"), ("待处理", "/inbox", None),
     ]
     assert profile.find(".//footer/a[@href='/'][.='返回工作台']") is not None
-    assert all(node.tag not in {"form", "input", "button", "textarea", "select", "script"}
-               and "action" not in node.attrib for node in profile.iter())
-    assert {rule.rule for rule in app.url_map.iter_rules() if "POST" in rule.methods} == {
-        "/vacancies/<alias_id>/deliver", "/platforms/<channel>/authorization",
+    assert profile.find(".//script") is None
+    assert {rule.endpoint: rule.rule for rule in app.url_map.iter_rules() if "POST" in rule.methods} == {
+        "deliver": "/vacancies/<alias_id>/deliver",
+        "authorization": "/platforms/<channel>/authorization",
+        "save_fact": "/profile/facts",
+        "delete_fact": "/profile/facts/delete",
+        "upload_resume": "/profile/resumes",
+        "delete_resume": "/profile/resumes/delete",
+        "set_delivery": "/profile/delivery",
     }
 
 
@@ -144,9 +152,261 @@ def test_profile_lists_only_regular_local_resume_metadata(client, data_dir):
     os.mkfifo(resumes / "named-pipe")
 
     section = page(client, "/profile").find(selector)
-    assert [visible_text(row) for row in section.findall("./ul/li")] == ["示例.pdf 69.4 KiB · 2025-02-03 14:25"]
+    assert [visible_text(row.find("div")) for row in section.findall("./ul/li")] == [
+        "示例.pdf 69.4 KiB · 2025-02-03 14:25",
+    ]
     assert not section.findall(".//a")
     assert "private resume bytes" not in visible_text(section)
+
+
+def test_profile_uploads_local_resume(client, data_dir):
+    name = "示例 简历.pdf"
+    payload = b"private CV content"
+    response = client.post("/profile/resumes", data={
+        "csrf_token": token(client, "/profile"), "file": (BytesIO(payload), name),
+    })
+    assert response.status_code == 303
+    assert response.location == "/profile#local-resumes"
+    folder = data_dir / "resumes"
+    assert folder.stat().st_mode & 0o777 == 0o700
+    resume = folder / name
+    assert resume.read_bytes() == payload
+    row = visible_text(page(client, "/profile").find(".//section[@id='local-resumes']/ul/li"))
+    modified = datetime.fromtimestamp(resume.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+    assert name in row and f"{len(payload)} B · {modified}" in row
+    assert payload.decode() not in row
+    upload = page(client, "/profile").find(".//form[@action='/profile/resumes']")
+    assert upload.get("enctype") == "multipart/form-data"
+    assert upload.find("label/input[@type='file']").get("accept") == ".pdf,.doc,.docx,.txt,.rtf"
+
+
+def post_profile(client, suffix, **fields):
+    return client.post("/profile/" + suffix, data={"csrf_token": token(client, "/profile"), **fields})
+
+
+def test_profile_resume_upload_does_not_overwrite(client, data_dir):
+    name = "example.PDF"
+    assert post_profile(client, "resumes", file=(BytesIO(b"old"), name)).status_code == 303
+    response = post_profile(client, "resumes", file=(BytesIO(b"new"), name))
+    assert response.status_code == 400
+    assert "同名" in response.get_data(as_text=True)
+    assert (data_dir / "resumes" / name).read_bytes() == b"old"
+
+
+@pytest.mark.parametrize("name", [
+    "", ".", "..", ".hidden.pdf", "example.exe", "../example.pdf", "child/example.pdf",
+    r"child\example.pdf", "nul\0.pdf", "control\x7f.pdf", "browser%0D%0A.pdf", "名" * 117 + ".pdf",
+])
+def test_profile_rejects_unsafe_upload_names(client, data_dir, name):
+    response = post_profile(client, "resumes", file=(BytesIO(b"sample"), name))
+    assert response.status_code == 400
+    assert not (data_dir / "resumes").exists()
+    assert not (data_dir / "example.pdf").exists()
+
+
+def test_profile_rejects_folded_multipart_filename(client, data_dir):
+    csrf = token(client, "/profile").encode()
+    body = (
+        b'preamble--test-boundary\r\nContent-Disposition: form-data; name="file"; filename="A\r\n B.pdf"'
+        b'\r\nContent-Type: application/pdf\r\n\r\nsample\r\n'
+        b'--test-boundary\r\nContent-Disposition: form-data; name="csrf_token"\r\n\r\n'
+        + csrf + b'\r\n--test-boundary--\r\n'
+    )
+    response = client.post("/profile/resumes", data=body, content_type="multipart/form-data; boundary=test-boundary")
+    assert response.status_code == 400
+    assert "反斜杠或换行" in response.get_data(as_text=True)
+    assert not (data_dir / "resumes").exists()
+
+
+@pytest.mark.parametrize("size, status", [
+    (5 * 1024 * 1024, 303), (5 * 1024 * 1024 + 1, 400), (6 * 1024 * 1024, 413),
+])
+def test_profile_resume_upload_limits(client, data_dir, size, status):
+    response = post_profile(client, "resumes", file=(BytesIO(b"x" * size), "sample.txt"))
+    assert response.status_code == status
+    resume = data_dir / "resumes" / "sample.txt"
+    if status == 303:
+        assert resume.stat().st_size == size
+    else:
+        assert not resume.exists()
+        assert response.get_data(as_text=True)
+
+
+def test_profile_resume_actions_reject_linked_directories_and_files(client, data_dir, tmp_path):
+    original = tmp_path / "original"
+    original.mkdir()
+    outside = original / "outside.pdf"
+    outside.write_bytes(b"keep")
+    folder = data_dir / "resumes"
+    folder.symlink_to(original, target_is_directory=True)
+    assert post_profile(client, "resumes", file=(BytesIO(b"sample"), "inside.pdf")).status_code == 400
+    assert post_profile(client, "resumes/delete", name=outside.name, confirm="1").status_code == 400
+    assert post_profile(client, "delivery", name=outside.name).status_code == 400
+    assert list(original.iterdir()) == [outside]
+
+    folder.unlink()
+    folder.mkdir()
+    link = folder / "linked.pdf"
+    link.symlink_to(outside)
+    dangling = folder / "dangling.pdf"
+    dangling.symlink_to(original / "missing.pdf")
+    for entry in (link, dangling):
+        assert post_profile(client, "resumes", file=(BytesIO(b"sample"), entry.name)).status_code == 400
+        assert post_profile(client, "resumes/delete", name=entry.name, confirm="1").status_code == 400
+        assert post_profile(client, "delivery", name=entry.name).status_code == 400
+        assert entry.is_symlink()
+    assert outside.read_bytes() == b"keep"
+    assert not dangling.exists() and not (data_dir / "delivery.json").exists()
+
+
+def test_profile_delete_requires_confirmation_and_local_nondelivery_file(client, data_dir):
+    folder = data_dir / "resumes"
+    folder.mkdir()
+    outside = data_dir / "outside.pdf"
+    outside.write_bytes(b"keep")
+    directory = folder / "directory.pdf"
+    directory.mkdir()
+    active = folder / "active.pdf"
+    active.write_bytes(b"active")
+    old = folder / "old.pdf"
+    old.write_bytes(b"delete")
+    config = data_dir / "delivery.json"
+    config.write_text(json.dumps({"resume": str(active), "answers": {}}))
+    for fields in (
+        {"name": old.name}, {"name": old.name, "confirm": "0"},
+        {"name": "../outside.pdf", "confirm": "1"}, {"name": str(outside), "confirm": "1"},
+        {"name": directory.name, "confirm": "1"}, {"name": "missing.pdf", "confirm": "1"},
+    ):
+        assert post_profile(client, "resumes/delete", **fields).status_code == 400
+    response = post_profile(client, "resumes/delete", name=active.name, confirm="1")
+    assert response.status_code == 400 and "先更换投递简历" in response.get_data(as_text=True)
+    assert post_profile(client, "resumes/delete", name=old.name, confirm="1").location == "/profile#local-resumes"
+    assert outside.is_file() and directory.is_dir() and active.is_file() and not old.exists()
+    assert json.loads(config.read_text())["resume"] == str(active)
+
+
+def test_profile_setting_delivery_preserves_answers_and_metadata_atomically(client, data_dir, monkeypatch):
+    name = "本机简历.docx"
+    assert post_profile(client, "resumes", file=(BytesIO(b"sample"), name)).status_code == 303
+    resume = data_dir / "resumes" / name
+    config = data_dir / "delivery.json"
+    original = {
+        "resume": str(data_dir / "previous.pdf"), "document": "00000000-1111-2222-3333-444444444444",
+        "answers": {"测试单选": "甲", "测试多选": ["甲", "乙"]}, "extension": {"keep": True},
+    }
+    config.write_text(json.dumps(original))
+    expected = {key: value for key, value in original.items() if key != "document"} | {"resume": str(resume)}
+    replace = os.replace
+    calls = []
+
+    def check_replace(source, target):
+        assert target == config and source.parent == config.parent and source != config
+        assert json.loads(source.read_text()) == expected
+        assert json.loads(target.read_text()) == original
+        calls.append(source)
+        if len(calls) == 1:
+            raise OSError("test replace failure")
+        replace(source, target)
+
+    monkeypatch.setattr(os, "replace", check_replace)
+    failed = post_profile(client, "delivery", name=name)
+    assert failed.status_code == 400 and json.loads(config.read_text()) == original
+    assert not calls[0].exists()
+    response = post_profile(client, "delivery", name=name)
+    assert response.status_code == 303 and response.location == "/profile#local-resumes"
+    assert json.loads(config.read_text()) == expected and len(calls) == 2 and not calls[1].exists()
+    document = page(client, "/profile")
+    row = document.find(".//section[@id='local-resumes']/ul/li")
+    assert visible_text(row.find("./div/span[@class='badge done']")) == "当前投递"
+    delete = row.find(".//form[@action='/profile/resumes/delete']")
+    assert delete.find("label/input[@name='confirm']").attrib.keys() >= {"required", "disabled"}
+    summary = document.find(".//section[@aria-labelledby='delivery-materials-heading']/dl")
+    assert definition_values(summary)["问卷答案"] == "2 条"
+
+
+@pytest.mark.parametrize("contents", [None, "{", '{"resume":"/old.pdf","answers":{"q":[]}}'])
+def test_profile_can_replace_missing_or_invalid_delivery_settings(client, data_dir, contents):
+    name = "sample.rtf"
+    config = data_dir / "delivery.json"
+    if contents is not None:
+        config.write_text(contents)
+    assert post_profile(client, "resumes", file=(BytesIO(b"sample"), name)).status_code == 303
+    response = post_profile(client, "delivery", name=name)
+    assert response.status_code == 303
+    notice = page(client, "/profile").find(".//section[@id='local-resumes']/p[@role='status']")
+    if contents is not None:
+        assert "原 delivery.json 无效" in visible_text(notice)
+    else:
+        assert notice is None
+    assert json.loads(config.read_text()) == {"resume": str(data_dir / "resumes" / name), "answers": {}}
+
+
+def test_profile_resume_actions_refuse_a_linked_delivery_config(client, data_dir):
+    name = "sample.pdf"
+    assert post_profile(client, "resumes", file=(BytesIO(b"sample"), name)).status_code == 303
+    original = data_dir / "original.json"
+    original.write_text("{}")
+    config = data_dir / "delivery.json"
+    config.symlink_to(original)
+    assert post_profile(client, "delivery", name=name).status_code == 400
+    assert post_profile(client, "resumes/delete", name=name, confirm="1").status_code == 400
+    assert config.is_symlink() and original.read_text() == "{}"
+    assert (data_dir / "resumes" / name).is_file()
+
+
+def test_profile_cannot_delete_a_resume_concurrently_selected_for_delivery(app, client, data_dir):
+    name = "sample.pdf"
+    resume = data_dir / "resumes" / name
+    config = data_dir / "delivery.json"
+    assert post_profile(client, "resumes", file=(BytesIO(b"sample"), name)).status_code == 303
+    start = Barrier(2, timeout=5)
+
+    def write(suffix):
+        with app.test_client() as writer:
+            csrf = token(writer, "/profile")
+            start.wait()
+            return writer.post("/profile/" + suffix, data={
+                "csrf_token": csrf, "name": name, "confirm": "1",
+            }).status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        setting = pool.submit(write, "delivery")
+        deleting = pool.submit(write, "resumes/delete")
+        results = setting.result(), deleting.result()
+    assert results in ((303, 400), (400, 303))
+    assert config.exists() == resume.exists() == (results[0] == 303)
+
+
+def test_profile_does_not_delete_previous_resume_while_delivery_is_running(client, data_dir):
+    for name in ("old.pdf", "new.pdf"):
+        assert post_profile(client, "resumes", file=(BytesIO(b"sample"), name)).status_code == 303
+    assert post_profile(client, "delivery", name="old.pdf").status_code == 303
+    previous = data_dir / "resumes" / "old.pdf"
+    with jobsdb_apply.run_lock(data_dir):
+        assert post_profile(client, "delivery", name="new.pdf").status_code == 303
+        response = post_profile(client, "resumes/delete", name=previous.name, confirm="1")
+        assert response.status_code == 409 and previous.exists()
+    assert post_profile(client, "resumes/delete", name=previous.name, confirm="1").status_code == 303
+    assert not previous.exists()
+
+
+def test_profile_delete_locks_out_first_cli_delivery_before_unlink(client, data_dir, monkeypatch):
+    name = "sample.pdf"
+    assert post_profile(client, "resumes", file=(BytesIO(b"sample"), name)).status_code == 303
+    unlink = os.unlink
+    checked = False
+
+    def check_unlink(path, *, dir_fd=None):
+        nonlocal checked
+        if path == name and dir_fd is not None:
+            with pytest.raises(jobsdb_apply.RunLocked), jobsdb_apply.run_lock(data_dir):
+                pytest.fail("CLI acquired the lock while a resume was being deleted")
+            checked = True
+        unlink(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "unlink", check_unlink)
+    assert post_profile(client, "resumes/delete", name=name, confirm="1").status_code == 303
+    assert checked and not (data_dir / "resumes" / name).exists()
 
 
 def test_profile_summarizes_delivery_materials(client, data_dir, sample_data, monkeypatch):
@@ -169,7 +429,7 @@ def test_profile_summarizes_delivery_materials(client, data_dir, sample_data, mo
     profile = page(client, "/profile")
     fields = definition_values(profile.find(selector + "/dl"))
     assert str(resume) in fields["简历路径"] and "存在，可读取的常规文件" in fields["简历路径"]
-    assert document in fields["平台文档"] and "不在平台简历库中" in fields["平台文档"]
+    assert document in fields["平台文档"] and "未出现在 JobsDB 简历库快照中" in fields["平台文档"]
     assert fields["问卷答案"] == "2 条"
     assert all(secret not in visible_text(profile) for secret in (
         "private resume content", "private question", "private answer", "choices", "first", "second",
@@ -352,7 +612,7 @@ def test_jobsdb_settings_show_real_capabilities_and_no_sample_settings(client):
     }
     assert listing.find(".//a[.='查看登录待办']") is None
     assert panel.find(".//form[@action='/platforms/jobsdb/authorization']") is not None
-    assert panel.find(".//section[@aria-label='平台简历库']") is not None
+    assert panel.find(".//section[@id='resumes']") is not None
 
 
 @pytest.mark.parametrize("channel, list_name, company, title, status, contact_label", [
@@ -972,6 +1232,8 @@ def test_navigation_assets_and_forms_stay_local(client):
         expected = []
         if path == "/platforms/jobsdb":
             expected = [path + "/authorization"]
+        elif path == "/profile":
+            expected = ["/profile/facts"] * 6 + ["/profile/resumes"]
         elif path.startswith("/vacancies/jobsdb-"):
             expected = [path + "/deliver"]
         assert [form.attrib["action"] for form in forms] == expected
@@ -1219,6 +1481,23 @@ def test_writes_require_csrf_and_local_origin(client, app, sample_data, material
     assert snapshot(sample_data) == before and materials.actions() == [] and materials.reads == 0
 
 
+@pytest.mark.parametrize("suffix", ["facts", "facts/delete", "resumes", "resumes/delete", "delivery"])
+@pytest.mark.parametrize("csrf,headers", [
+    ("missing", {}), ("wrong", {}), ("valid", {"Origin": "http://example.invalid"}),
+    ("valid", {"Origin": "http://localhost", "Referer": "http://localhost:5056/profile"}),
+])
+def test_local_profile_writes_require_csrf_and_same_origin(client, data_dir, sample_data, suffix, csrf, headers):
+    csrf_token = token(client, "/profile")
+    fields = {"name": "sample.pdf", "confirm": "1", "group": "identity", "label": "名称", "value": "内容"}
+    if suffix == "resumes":
+        fields["file"] = (BytesIO(b"sample"), "sample.pdf")
+    if csrf != "missing":
+        fields["csrf_token"] = csrf_token if csrf == "valid" else "invalid"
+    assert client.post("/profile/" + suffix, data=fields, headers=headers).status_code == 403
+    assert sample_data.execute("SELECT count(*) FROM fact").fetchone()[0] == 0
+    assert not (data_dir / "resumes").exists() and not (data_dir / "delivery.json").exists()
+
+
 def post_delivery(client):
     return client.post(VACANCY + "/deliver", data={"csrf_token": token(client, VACANCY)},
                        headers={"Origin": "http://localhost"})
@@ -1331,28 +1610,42 @@ def test_missing_answers_visible_on_vacancy(client, data_dir, materials, monkeyp
 
 
 def test_jobsdb_document_library_is_read_only(client, sample_data):
-    paths = ("/platforms/jobsdb", "/profile")
-    section = ".//section[@aria-label='平台简历库']"
-    for path in paths:
-        library = page(client, path).find(section)
-        assert "尚未同步（运行 python -m jobpilot.jobsdb_documents_cli）" in "".join(library.itertext())
-    assert page(client, "/platforms/boss").find(section) is None
+    path = "/platforms/jobsdb"
+    section = ".//section[@id='resumes']"
+    library = page(client, path).find(section)
+    assert library is not None
+    assert visible_text(library.find("h2")) == "JobsDB 简历库"
+    assert "尚未同步（运行 python -m jobpilot.jobsdb_documents_cli）" in "".join(library.itertext())
+    for channel in ("boss", "offertoday"):
+        assert page(client, f"/platforms/{channel}").find(".//section[@class='document-library']") is None
+    profile = page(client, "/profile")
+    assert profile.find(".//section[@class='document-library']") is None
+    assert "平台简历库" not in [visible_text(heading) for heading in profile.iter("h2")]
+    summary = profile.find(".//section[@aria-labelledby='platform-resumes-heading']")
+    assert definition_values(summary.find("dl")) == {
+        "JobsDB": "0 份 · 查看 JobsDB 简历库",
+        "Boss 直聘": "无文件简历库（在线简历/聊天发送未接入）",
+        "OfferToday": "无文件简历库",
+    }
+    assert summary.find(".//a[@href='/platforms/jobsdb#resumes']") is not None
     sample_data.executemany("INSERT INTO jobsdb_document VALUES (?,?,?,?,?,?)", [
         ("33333333-abcd", "a.docx", 0, 0, "Added yesterday", 3),
         ("22222222-abcd", "a.docx", 0, 1, "Added last week", 3),
         ("44444444-abcd", "b.docx", 0, 0, "Added last month", 3),
         ("11111111-abcd", "<默认>.pdf", 1, 1, "Added today", 3),
     ])
-    for path in paths:
-        listing = page(client, path)
-        library = listing.find(section)
-        assert [visible_text(row) for row in library.findall("./ul/li")] == [
-            "<默认>.pdf 默认 对雇主可见 Added today · 11111111", "a.docx 对雇主可见 Added last week · 22222222",
-            "a.docx Added yesterday · 33333333", "b.docx Added last month · 44444444",
-        ]
-        assert not any(node.tag in {"form", "input", "button", "a", "script"} for node in library.iter())
-        expected_forms = ["/platforms/jobsdb/authorization"] if path == "/platforms/jobsdb" else []
-        assert [form.get("action") for form in listing.iter("form")] == expected_forms
+    listing = page(client, path)
+    library = listing.find(section)
+    assert [visible_text(row) for row in library.findall("./ul/li")] == [
+        "<默认>.pdf 默认 对雇主可见 Added today · 11111111", "a.docx 对雇主可见 Added last week · 22222222",
+        "a.docx Added yesterday · 33333333", "b.docx Added last month · 44444444",
+    ]
+    assert not any(node.tag in {"form", "input", "button", "a", "script"} for node in library.iter())
+    assert [form.get("action") for form in listing.iter("form")] == ["/platforms/jobsdb/authorization"]
+    profile = page(client, "/profile")
+    summary = profile.find(".//section[@aria-labelledby='platform-resumes-heading']")
+    assert definition_values(summary.find("dl"))["JobsDB"] == "4 份 · 查看 JobsDB 简历库"
+    assert "<默认>.pdf" not in visible_text(profile)
 
 
 def test_advanced_document_comes_from_this_jobs_upload(client, sample_data):

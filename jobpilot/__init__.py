@@ -4,13 +4,15 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import UTC, date, datetime, time
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
-from flask import Flask, abort, g, redirect, render_template, request, session, url_for
+from flask import Flask, abort, flash, g, redirect, render_template, request, session, url_for
 
-from . import jobsdb_apply, jobsdb_delivery, ledger, storage
-from .facts import grouped_facts
-from .profile import delivery_summary, local_resumes
+from . import facts, jobsdb_apply, jobsdb_delivery, ledger, storage
+from .profile import (
+    RESUME_EXTENSIONS, delete_local_resume, delivery_summary, local_resumes, prepare_delivery_lock,
+    set_local_delivery, upload_local_resume, validate_delivery_config,
+)
 
 
 JOB_ROWS = """
@@ -106,14 +108,8 @@ def delivery_materials(directory):
         config = jobsdb_apply.read_json(directory / "delivery.json")
     except (OSError, ValueError, RecursionError):
         abort(400, "delivery.json 缺失或 JSON 格式无效")
-    if not isinstance(config, dict) or set(config) - {"document"} != {"resume", "answers"}:
-        abort(400, "delivery.json 需要 resume 和 answers 字段")
-    if not isinstance(config["resume"], str) or not Path(config["resume"]).is_absolute():
-        abort(400, "简历必须使用绝对路径")
-    resume = Path(config["resume"])
     try:
-        document = jobsdb_apply.configured_document(config)
-        answers = jobsdb_apply.validate_answers(config["answers"])
+        resume, answers, document = validate_delivery_config(config)
     except ValueError as exc:
         abort(400, str(exc))
     try:
@@ -131,11 +127,36 @@ def origin(url):
     return parts.scheme, parts.hostname, port
 
 
+def folded_multipart_headers(body, boundary):
+    if not boundary:
+        return False
+    newline = rb"(?:\r\n|\r|\n)"
+    delimiter = rb"--%s(--)?[^\S\r\n]*(?:%s|\Z)" % (re.escape(boundary.encode()), newline)
+    next_part = re.compile(newline + delimiter)
+    header_end = re.compile(rb"\r\n\r\n|\r\r|\n\n")
+    part = re.search(delimiter, body)
+    while part and not part.group(1):
+        end = header_end.search(body, part.end())
+        if end is None:
+            break
+        if re.search(newline + rb"[ \t]", body[part.end():end.start()]):
+            return True
+        part = next_part.search(body, end.start())
+    return False
+
+
+def fact_form_label(field):
+    label = request.form.get(field, "")
+    return unquote(label, errors="strict") if request.form.get("label_encoding") == "percent" else label
+
+
 def create_app(data_dir: Path) -> Flask:
     app = Flask(__name__)
     app.config["TRUSTED_HOSTS"] = ["127.0.0.1", "localhost"]
+    app.config["MAX_CONTENT_LENGTH"] = 6 * 1024 * 1024
     app.secret_key = secrets.token_bytes(32)
     database = storage.initialize(data_dir)
+    prepare_delivery_lock(database.parent)
 
     @app.template_global()
     def csrf_token():
@@ -145,12 +166,11 @@ def create_app(data_dir: Path) -> Flask:
 
     @app.before_request
     def protect_write():
-        if request.method != "POST" or request.endpoint not in {"authorization", "deliver"}:
+        if request.method != "POST" or request.endpoint not in {
+            "authorization", "deliver", "save_fact", "delete_fact",
+            "upload_resume", "delete_resume", "set_delivery",
+        }:
             return
-        expected = session.get("csrf_token")
-        submitted = request.form.get("csrf_token", "")
-        if not expected or not secrets.compare_digest(expected.encode(), submitted.encode()):
-            abort(403, "表单校验失败，请刷新页面")
         try:
             local = origin(request.host_url)  # Flask has already checked TRUSTED_HOSTS.
             for header in ("Origin", "Referer"):
@@ -158,6 +178,14 @@ def create_app(data_dir: Path) -> Flask:
                     abort(403, "请求来源必须为本机同源页面")
         except ValueError:
             abort(403, "请求来源无效")
+        expected = session.get("csrf_token")
+        if not expected:
+            abort(403, "表单校验失败，请刷新页面")
+        if request.endpoint == "upload_resume" and request.mimetype == "multipart/form-data":
+            # Keep the original headers for filename checks after multipart parsing.
+            request.get_data()
+        if not secrets.compare_digest(expected.encode(), request.form.get("csrf_token", "").encode()):
+            abort(403, "表单校验失败，请刷新页面")
 
     def db():
         if "ledger" not in g:
@@ -203,16 +231,86 @@ def create_app(data_dir: Path) -> Flask:
         return render_template(
             "home.html", platforms=platforms, todo_count=len(read_todos(db())),
             live_counts=live_counts, sample_counts=sample_counts, followup_counts=followup_counts,
-            profile_facts=grouped_facts(db()),
+            profile_facts=facts.grouped_facts(db()),
         )
 
     @app.get("/profile")
     def profile():
         documents = read_documents(db())
+        delivery = delivery_summary(database.parent, documents)
         return render_template(
-            "profile.html", profile_facts=grouped_facts(db()), documents=documents,
-            resumes=local_resumes(database.parent), delivery=delivery_summary(database.parent, documents),
+            "profile.html", profile_facts=facts.grouped_facts(db()), jobsdb_resume_count=len(documents),
+            resume_extensions=RESUME_EXTENSIONS, resumes=local_resumes(database.parent, delivery.get("resume")),
+            delivery=delivery,
         )
+
+    @app.post("/profile/facts")
+    def save_fact():
+        try:
+            with closing(storage.connect(database)) as writer:
+                facts.save_fact(
+                    writer, group=request.form.get("group"), original_label=fact_form_label("original_label"),
+                    label=request.form.get("label", ""), value=request.form.get("value", ""),
+                )
+        except ValueError as error:
+            abort(400, str(error))
+        return redirect(url_for("profile", _anchor="public-facts"), code=303)
+
+    @app.post("/profile/facts/delete")
+    def delete_fact():
+        try:
+            with closing(storage.connect(database)) as writer:
+                facts.delete_fact(writer, group=request.form.get("group"), label=fact_form_label("label"))
+        except ValueError as error:
+            abort(400, str(error))
+        return redirect(url_for("profile", _anchor="public-facts"), code=303)
+
+    @app.post("/profile/resumes")
+    def upload_resume():
+        file = request.files.get("file")
+        if file is None:
+            abort(400, "请选择要上传的简历文件")
+        disposition = file.headers.get("Content-Disposition", "")
+        # Werkzeug can remove backslashes and fold line breaks before decoding.
+        if (
+            "\\" in disposition
+            or re.search(r"%0[ad]", disposition, re.IGNORECASE)
+            or folded_multipart_headers(request.get_data(), request.mimetype_params.get("boundary"))
+        ):
+            abort(400, "简历文件名不能包含反斜杠或换行")
+        try:
+            upload_local_resume(database.parent, file.filename or "", file.stream)
+        except ValueError as error:
+            abort(400, str(error))
+        except OSError:
+            abort(400, "无法写入本机简历，请检查文件名和简历目录")
+        return redirect(url_for("profile", _anchor="local-resumes"), code=303)
+
+    @app.post("/profile/resumes/delete")
+    def delete_resume():
+        if request.form.get("confirm") != "1":
+            abort(400, "请确认删除简历")
+        try:
+            delete_local_resume(database.parent, request.form.get("name", ""))
+        except jobsdb_apply.RunLocked as error:
+            abort(409, str(error))
+        except ValueError as error:
+            abort(400, str(error))
+        except OSError:
+            abort(400, "无法删除本机简历，请检查文件、简历目录与投递配置")
+        return redirect(url_for("profile", _anchor="local-resumes"), code=303)
+
+    @app.post("/profile/delivery")
+    def set_delivery():
+        try:
+            warning = set_local_delivery(database.parent, request.form.get("name", ""))
+        except ValueError as error:
+            abort(400, str(error))
+        except OSError:
+            abort(400, "无法设置投递简历，请检查本机简历和 delivery.json 是否可用")
+        if warning:
+            flash(warning)
+        return redirect(url_for("profile", _anchor="local-resumes"), code=303)
 
     @app.get("/platforms/<channel>")
     def platform(channel):

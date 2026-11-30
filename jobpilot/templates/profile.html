@@ -2,17 +2,76 @@
 {% set title = "公共简历" %}
 {% block content %}
   <h1>{{ title }}</h1>
-  {% with show_empty_heading=true %}
-    {% include "profile_facts.html" %}
-  {% endwith %}
-  <section class="profile-resumes" aria-labelledby="local-resumes-heading">
+  {% macro fact_form(group, row=none) %}
+    <form class="fact-form" method="post" action="{{ url_for('save_fact') }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <input type="hidden" name="group" value="{{ group.key }}">
+      <input type="hidden" name="label_encoding" value="percent">
+      <input type="hidden" name="original_label" value="{{ row.label | urlencode if row else '' }}">
+      <label>名称 <input name="label" value="{{ row.label if row else '' }}" required></label>
+      <label>内容 <textarea name="value" rows="2" required>
+{{ row.value if row else '' }}</textarea></label>
+      <button type="submit">{{ "保存" if row else "新增" }}</button>
+    </form>
+  {% endmacro %}
+  <section class="profile-facts" id="public-facts" aria-labelledby="public-facts-heading">
+    <h2 id="public-facts-heading">公共资料</h2>
+    <div class="profile-fact-grid">
+      {% for group in profile_facts %}
+        <article class="panel profile-fact-card">
+          <h3>{{ group.title }}</h3>
+          {% for row in group.rows %}
+            <div class="fact-editor-row">
+              {{ fact_form(group, row) }}
+              <form method="post" action="{{ url_for('delete_fact') }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="group" value="{{ group.key }}">
+                <input type="hidden" name="label_encoding" value="percent">
+                <input type="hidden" name="label" value="{{ row.label | urlencode }}">
+                <button type="submit" aria-label="删除资料 {{ row.label }}">删除</button>
+              </form>
+            </div>
+          {% endfor %}
+          <div class="fact-editor-row">{{ fact_form(group) }}</div>
+        </article>
+      {% endfor %}
+    </div>
+  </section>
+  <section class="profile-resumes" id="local-resumes" aria-labelledby="local-resumes-heading">
     <h2 id="local-resumes-heading">本机简历</h2>
+    <p class="meta">文件存放在本机 <code>resumes/</code>，投递选择保存在 <code>delivery.json</code>。这里的操作不会自动上传到任何平台。</p>
+    {% for message in get_flashed_messages() %}
+      <p class="resume-notice" role="status">{{ message }}</p>
+    {% endfor %}
+    <form class="resume-upload" method="post" action="{{ url_for('upload_resume') }}" enctype="multipart/form-data">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <label>选择简历 <input type="file" name="file" accept="{{ resume_extensions | join(',') }}" required></label>
+      <button type="submit">上传</button>
+      <small class="meta">PDF、DOC、DOCX、TXT、RTF，单份最多 5 MiB</small>
+    </form>
     {% if resumes %}
       <ul>
         {% for resume in resumes %}
           <li>
-            <strong>{{ resume.name }}</strong>
-            <p class="meta">{{ resume.size }} · {{ resume.modified_at }}</p>
+            <div>
+              <strong>{{ resume.name }}</strong>
+              {% if resume.current %}<span class="badge done">当前投递</span>{% endif %}
+              <p class="meta">{{ resume.size }} · {{ resume.modified_at }}</p>
+            </div>
+            <div class="resume-actions">
+              <form method="post" action="{{ url_for('set_delivery') }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="name" value="{{ resume.name }}">
+                <button type="submit" aria-label="设为投递 {{ resume.name }}">设为投递</button>
+              </form>
+              <form method="post" action="{{ url_for('delete_resume') }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="name" value="{{ resume.name }}">
+                <label><input type="checkbox" name="confirm" value="1" required{% if resume.current %} disabled{% endif %}> 确认删除</label>
+                <button type="submit" aria-label="删除简历 {{ resume.name }}"{% if resume.current %} disabled{% endif %}>删除</button>
+                {% if resume.current %}<small class="meta">先更换投递简历</small>{% endif %}
+              </form>
+            </div>
           </li>
         {% endfor %}
       </ul>
@@ -20,7 +79,17 @@
       <p class="meta">还没有本机简历</p>
     {% endif %}
   </section>
-  {% include "_document_library.html" %}
+  <section class="platform-resumes" aria-labelledby="platform-resumes-heading">
+    <h2 id="platform-resumes-heading">平台简历</h2>
+    <dl>
+      <dt>JobsDB</dt>
+      <dd>{{ jobsdb_resume_count }} 份 · <a href="{{ url_for('platform', channel='jobsdb', _anchor='resumes') }}">查看 JobsDB 简历库</a></dd>
+      <dt>Boss 直聘</dt>
+      <dd>无文件简历库（在线简历/聊天发送未接入）</dd>
+      <dt>OfferToday</dt>
+      <dd>无文件简历库</dd>
+    </dl>
+  </section>
   <section class="delivery-summary" aria-labelledby="delivery-materials-heading">
     <h2 id="delivery-materials-heading">当前投递材料</h2>
     {% if delivery.error %}
@@ -33,7 +102,7 @@
         <dd>
           {% if delivery.document %}
             <code>{{ delivery.document }}</code>
-            {% if delivery.document_missing %} · 此 UUID 不在平台简历库中{% endif %}
+            {% if delivery.document_missing %} · 此 UUID 未出现在 JobsDB 简历库快照中{% endif %}
           {% else %}
             未指定（将上传新文件）
           {% endif %}
