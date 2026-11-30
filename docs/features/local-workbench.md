@@ -10,7 +10,7 @@
     "requirements.txt",
     "tests/fixtures/profile_sample.json"
   ],
-  "fingerprint": "sha256:e4f1e6ac138c9aa9c5efa105a57ac4ff3fc02514a2be6bb12b8b538d88f6e11e"
+  "fingerprint": "sha256:d9a34f28d9f37a67d53ca968638aa64519530b1938d741e22161019baa891f90"
 }
 ---
 
