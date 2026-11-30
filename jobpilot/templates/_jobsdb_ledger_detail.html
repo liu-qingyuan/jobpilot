@@ -1,0 +1,14 @@
+{% macro authorization_amount(auth) -%}
+  上限 {{ auth.max_outbound }} 次 · 已用 {{ auth.used_outbound }} 次 · 有效余量 {{ auth.remaining }} 次 · 到期 {{ auth.expires_utc or auth.expires_at }} UTC
+{%- endmacro %}
+
+{% macro ledger_detail(status) %}
+  <dl aria-label="内部账目">
+    <dt>简历</dt><dd>{{ status.resume }}</dd>
+    <dt>申请</dt><dd>{{ status.application }}</dd>
+    {% for action, label in [('upload', '上传'), ('apply', '提交')] %}
+      {% set auth = status.authorizations.get(action) %}
+      <dt>{{ label }}</dt><dd>{{ authorization_amount(auth) if auth else '待授权' }}</dd>
+    {% endfor %}
+  </dl>
+{% endmacro %}

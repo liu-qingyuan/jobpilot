@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_jobsdb_ledger_detail.html" import authorization_amount, ledger_detail %}
 {% set title = platform.name %}
 {% block content %}
   <p class="crumb"><a href="{{ url_for('home') }}">工作台</a> ／ {{ platform.name }}</p>
@@ -33,7 +34,10 @@
                   {% if job.ledger_status %}
                     <div class="job-empty">
                       {% include "jobsdb_read_status.html" %}
-                      {% if job.ledger_status.needs_verification %}<p>请到 JobsDB 核对，避免重复投递。</p>{% endif %}
+                      <details>
+                        <summary>高级 · 岗位细节</summary>
+                        {{ ledger_detail(job.ledger_status) }}
+                      </details>
                     </div>
                   {% endif %}
                 </li>
@@ -72,22 +76,27 @@
       {% if platform.id != 'jobsdb' %}
         <p class="meta settings-note">预筛结果为预置样本，预算数字仅供展示。</p>
       {% endif %}
-      <dl class="authorization">
-        {% for action, auth in authorizations.items() %}
-          <dt>{{ {'upload': '上传', 'apply': '提交'}.get(action, action) }}</dt>
-          <dd>上限 {{ auth.max_outbound }} 次 · 已用 {{ auth.used_outbound }} 次 · 有效余量 {{ auth.remaining }} 次 · 到期 {{ auth.expires_utc or auth.expires_at }} UTC</dd>
-        {% else %}
-          <dt>动作授权</dt><dd>待授权</dd>
-        {% endfor %}
-      </dl>
+      <details>
+        <summary>内部限额</summary>
+        <dl class="authorization">
+          {% for action, auth in authorizations.items() %}
+            <dt>{{ {'upload': '上传', 'apply': '提交'}.get(action, action) }}</dt>
+            <dd>{{ authorization_amount(auth) }}</dd>
+          {% else %}
+            <dt>动作授权</dt><dd>待授权</dd>
+          {% endfor %}
+        </dl>
+        {% if platform.id == 'jobsdb' %}
+          <form method="post" action="{{ url_for('authorization', channel=platform.id) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <p><label>授权动作 <select name="action"><option value="upload">上传</option><option value="apply">提交</option></select></label></p>
+            <p><label>次数上限 <input type="number" name="max_outbound" min="0" required></label></p>
+            <p><label>到期日期（UTC，当日 23:59:59） <input type="date" name="expires_at" required></label></p>
+            <button type="submit">保存授权</button>
+          </form>
+        {% endif %}
+      </details>
       {% if platform.id == 'jobsdb' %}
-        <form method="post" action="{{ url_for('authorization', channel=platform.id) }}">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-          <p><label>授权动作 <select name="action"><option value="upload">上传</option><option value="apply">提交</option></select></label></p>
-          <p><label>次数上限 <input type="number" name="max_outbound" min="0" required></label></p>
-          <p><label>到期日期（UTC，当日 23:59:59） <input type="date" name="expires_at" required></label></p>
-          <button type="submit">保存授权</button>
-        </form>
         {% include "_document_library.html" %}
       {% endif %}
     </aside>

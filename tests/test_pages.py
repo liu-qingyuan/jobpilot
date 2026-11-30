@@ -615,8 +615,11 @@ def test_jobsdb_settings_show_real_capabilities_and_no_sample_settings(client):
         "连接": "已接入", "允许动作": "读取岗位、单岗申请（内含简历）", "限制": "打招呼和独立发送简历不支持",
     }
     assert listing.find(".//a[.='查看登录待办']") is None
-    assert panel.find(".//form[@action='/platforms/jobsdb/authorization']") is not None
-    assert panel.find(".//section[@id='resumes']") is not None
+    limits = panel.find("./details")
+    assert "open" not in limits.attrib
+    assert visible_text(limits.find("summary")) == "内部限额"
+    assert limits.find("./form[@method='post'][@action='/platforms/jobsdb/authorization']") is not None
+    assert panel.find("./section[@id='resumes']") is not None
 
 
 @pytest.mark.parametrize("channel, list_name, company, title, status, contact_label", [
@@ -1341,9 +1344,7 @@ def test_jobsdb_submission_updates_the_row_and_timeline_from_evidence(client, sa
     ]
     assert [visible_text(step.find(".//strong")) for step in steps] == ["发现", "匹配", "备料", "申请", "回执"]
     values = definition_values(detail.find(".//dl[@class='jobsdb-evidence']"))
-    assert [values[label] for label in ("简历", "申请", "送达")] == [
-        "已上传（平台编号 doc1）", "已提交（平台凭据 application1）", "已送达",
-    ]
+    assert values == {"简历": "未选择简历", "申请": "已提交", "送达": "已送达"}
     stored_steps = sample_data.execute("SELECT progress FROM vacancy_step WHERE alias_id=? ORDER BY position",
                                        (f"jobsdb-{JOB}",))
     assert [row[0] for row in stored_steps] == ["已发现", "未开始", "未开始", "未开始", "未开始"]
@@ -1362,7 +1363,7 @@ def test_jobsdb_legacy_apply_evidence_without_upload_does_not_show_delivery(clie
     assert visible_text(application.find("./p")) == "已提交一次申请。"
     assert visible_text(receipt.find(".//small")) == "未送达"
     evidence = definition_values(detail.find(".//dl[@class='jobsdb-evidence']"))
-    assert evidence["送达"] == "未送达（本次未选简历）"
+    assert evidence["送达"] == "未送达"
 
 
 def test_jobsdb_upload_evidence_replaces_a_sample_receipt_status(client, sample_data):

@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_jobsdb_ledger_detail.html" import ledger_detail %}
 {% set title = job.title %}
 {% block scripts %}
   <script src="{{ url_for('static', filename='vacancy.js') }}" defer></script>
@@ -45,7 +46,6 @@
       {% if job.ledger_status %}
         <section class="panel settings" aria-label="JobsDB 岗位状态">
           {% include "jobsdb_read_status.html" %}
-          {% if job.ledger_status.needs_verification %}<p>请到 JobsDB 核对，避免重复投递。</p>{% endif %}
           <form method="post" action="{{ url_for('deliver', alias_id=job.id) }}">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <button type="submit">投递</button>
@@ -83,6 +83,7 @@
           {% endif %}
         </dl>
         {% if job.ledger_status %}
+          {{ ledger_detail(job.ledger_status) }}
           {% set upload = job.ledger_status.evidence.get('upload') %}
           <dl aria-label="平台文档">
             <dt>本岗使用的平台文档</dt>

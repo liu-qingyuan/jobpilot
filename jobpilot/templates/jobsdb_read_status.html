@@ -1,12 +1,10 @@
+{% set status = job.ledger_status %}
+{% set upload = status.evidence.get('upload') %}
+{% set uncertain = '结果未明，请到 JobsDB 核对' %}
 <dl class="jobsdb-evidence">
-  <dt>简历</dt><dd>{{ job.ledger_status.resume }}</dd>
-  <dt>申请</dt><dd>{{ job.ledger_status.application }}</dd>
-  <dt>送达</dt><dd>{{ job.ledger_status.delivery }}</dd>
-  <dt>有效余量</dt>
-  <dd>
-    {% for action, label in [('upload', '上传'), ('apply', '提交')] %}
-      {% set auth = job.ledger_status.authorizations.get(action) %}
-      <p>{{ label }} {% if auth %}剩余 {{ auth.remaining }}／{{ auth.max_outbound }} 次（已用 {{ auth.used_outbound }}）{% else %}待授权{% endif %}</p>
-    {% endfor %}
-  </dd>
+  <dt>简历</dt>
+  <dd>{% if upload and upload.filename %}{{ upload.filename }}{% elif 'upload' in status.claims and 'upload' not in status.evidence %}{{ uncertain }}{% else %}未选择简历{% endif %}</dd>
+  <dt>申请</dt>
+  <dd>{% if 'apply' in status.evidence %}已提交{% elif 'apply' in status.claims %}{{ uncertain }}{% else %}尚未申请{% endif %}</dd>
+  <dt>送达</dt><dd>{{ '已送达' if status.delivery == '已送达' else '未送达' }}</dd>
 </dl>
