@@ -162,3 +162,17 @@ def test_old_direct_profile_is_not_reused(tmp_path, monkeypatch):
            "--no-proxy-server --proxy-bypass-list=* about:blank")
     monkeypatch.setattr(chrome.subprocess, "run", lambda *a, **kw: Mock(stdout=cmd))
     assert chrome._profile_owner(tmp_path, (SERVER, BYPASS)) == (3141, None)
+
+
+def test_playwright_proxy_uses_same_split_as_launch_flags():
+    assert chrome.proxy() == {
+        "server": "http://127.0.0.1:7897",
+        "bypass": "hk.jobsdb.com;*.jobsdb.com;*.seek.com;*.seekcdn.com",
+    }
+
+
+def test_playwright_proxy_defers_to_system_pac(monkeypatch):
+    monkeypatch.setattr(chrome.subprocess, "check_output",
+                        lambda *args, **kwargs: SYSTEM.replace("HTTPEnable : 1", "HTTPEnable : 1\n  ProxyAutoConfigEnable : 1"))
+    assert chrome._proxy_flags() == ()
+    assert chrome.proxy() is None

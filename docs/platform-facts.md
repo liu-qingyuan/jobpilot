@@ -213,3 +213,38 @@
 2026-11-30 20:23:46（UTC+8），专用 Chrome 首次打开岗位 96183421 的详情页，主文档返回 HTTP 403，响应头为 `cf-mitigated: challenge`。20:26:11 原标签再收到同样的验证响应。20:28:17 浏览器报告原页已关闭，人工等待提前结束。稍后 CDP 页面列表为空。第一次连接因 Chrome 拒绝下载设置而结束，未进入页面；随后以既有只读入口使用的 CDP 兼容选项连接，以上记录均来自这一次现场导航。
 
 本轮提交调用与点击均为 0。该岗前后无占位或证据，未进入复核页，未运行 `judge_submit`，平台申请时间无法核对。通过回环 HTTP GET 核对岗位详情和平台列表，两页均返回 200，目标行均为「尚未上传／尚未申请／未送达」。截图位于本机 `/tmp/jobpilot-live/evidence/96183421-library-1EXhQs/verification.png`，同目录的 `events.jsonl`、`result.json` 和 `local-check.json` 保存响应时间、退出原因及账本和两页的核对结果。
+
+## 2026-11-30 真实投递 96183421
+
+三次 Cloudflare 拦截后的处理见 [ADR 0002](adr/0002-jobsdb-scrapling-delivery.md)。投递命令现在用 Scrapling 0.4.15 + Patchright 1.63.0 启动可见真实 Chrome，复用 `/tmp/jobpilot-live/profile/chrome`，JobsDB 直连、S3 文档存储走本机代理。求解只在提交点击前调用。
+
+### 第一次到复核页与占位
+
+22:51:53 启动，详情页主文档 200，无 `cf-mitigated`；标题为 **Senior Java SA - Leading Fintech Firm - HKD$50K - HKD$54K per month + bonus**，雇主 DJRecruit Asia，正文 2,167 字符。22:51:57 申请页 200。22:52:07 选中账户简历库的默认英文 PDF。这是已有文档路径，不新上传文件，消耗一次 upload 授权（已用 2→3）。文档 UUID 与文件名只保存在本机账本与账户简历库。
+
+22:52:20 页面已到 `/job/96183421/apply/profile`，但更新资料页的导航仍高亮 `Choose documents`。旧的步骤判定只看导航高亮，把这次切换当作未加载，12 秒后命令以 `UNKNOWN` 退出。此时 upload 已有占位、无证据；没有新文件上传，也没有提交。关页前截图 `last-page.png`。
+
+### 用复核页补齐 upload 证据
+
+步骤判定改为以申请地址为准，并把步骤切换等待上限提高到 30 秒。22:53:54 只读重开申请，22:54:00 读到 11 个文档选项，指定 UUID 的唯一标签与文件名一致；选中后 22:54:01 到复核页，目标文件名恰好出现一次，其他文件名 0 个。判定返回 `platform_ref` UUID、`filename` 与 `source: platform_library`，由 `record_evidence` 记入原占位；没有新占额度、没有上传文件、没有提交。截图 `review.png`。
+
+### 提交一次
+
+22:54:15 的一次启动在写结果文件时因同名文件已存在而退出，未启动浏览器、未执行页面动作。22:54:21 重新启动，`delivery.json` 仍指定同一 UUID。详情与申请页均 200，22:54:30 选中同一文档，22:54:32 到复核页，22:54:34 调用提交并点击一次。22:54:37 主文档到 `https://hk.jobsdb.com/job/96183421/apply/success`，标题为 `Application sent | Jobsdb`，可见文本为 `Your application has been sent to DJRecruit Asia`。`judge_submit` 以同岗成功页 URL 记 apply 证据。提交点击后没有再导航申请表，也没有再求解验证。
+
+| 账本项 | 现场值 |
+| --- | --- |
+| attempt 指纹 | `24435f15154597cd1d3ceef00015045fe34ae8fc052507a8ca17d5dd58c17476` |
+| upload 占位 22:52:03 / 证据 22:54:02 | 平台文档 UUID、默认英文 PDF 文件名、`platform_library`（具体值见本机账本） |
+| apply 占位 22:54:30 / 证据 22:54:37 | `https://hk.jobsdb.com/job/96183421/apply/success` |
+| 授权 | upload 3/3 已用尽，apply 1/3，均到期 2026-12-07 23:59:59 UTC |
+| 22:55:47 重跑 `--submit` | `SKIPPED`「已提交」，退出 0，账本快照逐字节相同，未启动浏览器 |
+
+### 平台与本机页面
+
+- 22:57 同岗详情 `https://hk.jobsdb.com/job/96183421` 返回 200，无验证头，显示 `You applied on 30 Nov 2026`，`Quick apply` 链接 0 个，账号仍登录。截图 `platform-job-applied.png`。
+- 22:57 账户申请历史 `/my-activity/applied-jobs` 返回 200，标题 `Jobsdb - Applied jobs`，列表第一行为本岗（DJRecruit Asia、Hong Kong Island、$50,000–$54,000 每月），`Applied on Jobsdb 30 Nov 2026`。截图 `platform-applied-jobs.png`。
+- 22:55 用回环 HTTP GET 本机 `/vacancies/jobsdb-96183421` 与 `/platforms/jobsdb`，均 200。岗位页和平台页的目标条目都显示「已上传（平台编号 …）」「已提交（平台凭据 https://hk.jobsdb.com/job/96183421/apply/success）」「已送达」；有效余量分别为上传 0/3、提交 2/3。截图 `local-vacancy.png`、`local-platform-target.png`。
+- 提交后的第一次只读读取在 3 秒时看到匿名外壳（`Sign in`、无申请行），同一 profile 稍后等 8 秒即恢复账号标识与 `You applied on`。页面头部晚于主文档水合，只读核对要等账号标识出现；`platform-job-transient-shell.png` 是前者，`platform-job-applied.png` 是后者。
+
+现场文件在 `/tmp/jobpilot-live/evidence/96183421-delivery-2251/`：`events.jsonl`、`submit-result.json`、`submit-receipt-text.txt`、`recovery.json`、`platform-verify.json`、`repeat-result.json`、`local_*.html` 与各截图。本机岗位页的五步时间线仍在「发现」阶段，三行状态来自账本；两者分离是现有实现，本次未改。

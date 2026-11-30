@@ -12,27 +12,45 @@ from time import monotonic
 from urllib.parse import urlsplit
 
 CHROME = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
-BYPASS = "--proxy-bypass-list=hk.jobsdb.com;*.jobsdb.com;*.seek.com;*.seekcdn.com"
+BYPASS_DOMAINS = "hk.jobsdb.com;*.jobsdb.com;*.seek.com;*.seekcdn.com"
+BYPASS = "--proxy-bypass-list=" + BYPASS_DOMAINS
 
 
-def _proxy_flags():
-    # JobsDB 页面走直连，S3 简历上传需要系统 HTTP 代理。Chrome 只有显式指定
-    # proxy-server 才会应用命令行 bypass 列表。PAC 或其他代理配置交给系统处理。
+def _endpoints():
+    # JobsDB 页面走直连，S3 简历上传需要系统 HTTP 代理。PAC 或其他代理配置交给系统处理。
     output = subprocess.check_output(["/usr/sbin/scutil", "--proxy"], text=True)
     settings = dict(re.findall(r"^  (\w+) : (\S+)$", output, re.MULTILINE))
     if any(settings.get(key) == "1" for key in ("ProxyAutoConfigEnable", "ProxyAutoDiscoveryEnable")):
-        return ()
-    servers = []
+        return None
+    endpoints = []
     for scheme in ("http", "https"):
         prefix = scheme.upper()
         host = settings.get(prefix + "Proxy", "")
         port = settings.get(prefix + "Port", "")
         if settings.get(prefix + "Enable") != "1" or not host or not port.isdecimal():
-            return ()
+            return None
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"
-        servers.append(f"{scheme}={host}:{port}")
-    return "--proxy-server=" + ";".join(servers), BYPASS
+        endpoints.append((host, port))
+    return endpoints
+
+
+def _proxy_flags():
+    endpoints = _endpoints()
+    if endpoints is None:
+        return ()
+    # Chrome 只有显式指定 proxy-server 才会应用命令行 bypass 列表。
+    return ("--proxy-server=" + ";".join(f"{scheme}={host}:{port}" for scheme, (host, port)
+                                        in zip(("http", "https"), endpoints)), BYPASS)
+
+
+def proxy():
+    """Playwright 启动参数使用的代理设置。两端点不一致时交给系统设置。"""
+    endpoints = _endpoints()
+    if not endpoints or endpoints[0] != endpoints[1]:
+        return None
+    host, port = endpoints[0]
+    return {"server": f"http://{host}:{port}", "bypass": BYPASS_DOMAINS}
 
 
 def _version(port):

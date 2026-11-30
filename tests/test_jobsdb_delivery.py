@@ -135,8 +135,29 @@ class Form:
             raise BrowserTimeout('no change')
 
 
-def deliver(tmp_path, form, answers=None):
-    with live.JobsDBSource(JOB, tmp_path) as source:
+class Solver:
+    """按需把验证页替换为正常页面；记录求解次数，不做任何页面动作。"""
+
+    def __init__(self, form, clears=True):
+        self.form = form
+        self.clears = clears
+        self.normal = form.content
+        self.calls = 0
+
+    def start(self):
+        return self.form
+
+    def solve(self, page):
+        self.calls += 1
+        if self.clears:
+            self.form.content = self.normal
+
+    def stop(self):
+        pass
+
+
+def deliver(tmp_path, form, answers=None, browser=None):
+    with live.JobsDBSource(JOB, tmp_path, browser=browser) as source:
         source.page = form
         with closing(ledger.connect_writer(storage.initialize(tmp_path))) as db:
             for step in ('upload', 'apply'):
@@ -321,3 +342,48 @@ def test_review_for_selected_library_radio_without_upload(tmp_path):
     assert result["review"]["review_selected"] == document
     assert result["evidence"]["upload"] == {"platform_ref": document, "filename": CV, "source": "platform_library"}
     assert form.actions == ["Continue", "Continue"] and form.payload is None
+
+
+def test_challenge_is_solved_before_documents(tmp_path):
+    form = Form()
+    solver = Solver(form)
+    form.content = lambda: '<h1>Just a moment...</h1>'
+    result = deliver(tmp_path, form, browser=solver)
+    assert result['status'] == 'STOPPED' and result['reason'] == '已到复核页，等待提交批准'
+    assert result['evidence']['upload']['platform_ref'] == 'new' and solver.calls == 1
+
+
+def test_unresolved_challenge_stops_before_claim(tmp_path):
+    form = Form()
+    solver = Solver(form, clears=False)
+    form.content = lambda: '<h1>Just a moment...</h1>'
+    result = deliver(tmp_path, form, browser=solver)
+    assert result['status'] == 'STOPPED' and live.CHALLENGE in result['reason']
+    assert result['claims'] == [] and solver.calls == live.MAX_SOLVES
+
+
+def test_challenge_after_submit_click_is_not_solved(tmp_path):
+    form = Form()
+    solver = Solver(form)
+    form.content = lambda: '<h1>Just a moment...</h1>'
+    with live.JobsDBSource(JOB, tmp_path, browser=solver) as source:
+        source.page = form
+        form.url = URL + '/apply'
+        source._clicked = True
+        with pytest.raises(live.DeliveryStopped, match='安全验证'):
+            source._guard()
+    assert solver.calls == 0
+
+
+@pytest.mark.parametrize('suffix,expected', [
+    ('/profile', live.PROFILE),
+    ('/review', live.REVIEW),
+    ('/role-requirements', 'Role requirements'),
+])
+def test_step_uses_application_url_when_nav_is_stale(tmp_path, suffix, expected):
+    form = Form()
+    form.url = URL + '/apply' + suffix
+    form.step = live.DOCUMENTS
+    with live.JobsDBSource(JOB, tmp_path) as source:
+        source.page = form
+        assert source._step() == expected

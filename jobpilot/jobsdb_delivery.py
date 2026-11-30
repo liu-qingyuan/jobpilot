@@ -1,22 +1,22 @@
 """可见 Chrome 的单岗申请表。只在当前岗位的已识别步骤上操作。"""
 
-import asyncio
 import hashlib
 import json
 import mimetypes
 import re
-from inspect import signature
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import monotonic
 from urllib.parse import urljoin, urlsplit
 
-from playwright.sync_api import TimeoutError as BrowserTimeout, sync_playwright
+from playwright.sync_api import TimeoutError as BrowserTimeout
 
-from . import jobsdb_chrome
 from .jobsdb_apply import DeliveryStopped, Facts, Review, job_id, read_resume
-from .jobsdb_live import LOGIN, Page
+from .jobsdb_live import CHALLENGE, LOGIN, Page
+from .jobsdb_stealth import Browser
 
+MAX_SOLVES = 2
+WAIT_FORM_SECONDS = 30
 DOC = 'input[type="radio"]:is([name="document-select"],[name^="document-select-"])'
 FILE = 'input[type="file"]#resume-fileFile'
 QUESTIONS = '[name^="questionnaire."]'
@@ -72,12 +72,13 @@ def _schema(page):
 
 
 class JobsDBSource:
-    def __init__(self, platform_job_id, data_dir, *, allow_submit=False):
+    def __init__(self, platform_job_id, data_dir, *, allow_submit=False, browser=None):
         self.number = platform_job_id
         self.detail = f'https://hk.jobsdb.com/job/{platform_job_id}'
         self.data_dir = Path(data_dir)
         self.allow_submit = allow_submit
-        self._driver = self.page = None
+        self._browser = browser
+        self.page = None
         self._clicked = False
         self._response = None
         self._schema = {}
@@ -86,22 +87,19 @@ class JobsDBSource:
         self._observed_documents = []
         self._document_selection = ''
         self._jd = ''
+        self._solves = 0
 
     def __enter__(self):
         return self
 
     def __exit__(self, *_):
-        if self._driver:
-            self._driver.stop()  # 断开 CDP，保留专用 Chrome 和现场标签。
+        if self._browser:
+            self._browser.stop()  # 关闭本次启动的可见窗口，账本与证据已落盘。
 
     def _open(self):
-        ws = asyncio.run(jobsdb_chrome.endpoint(self.data_dir))
-        self._driver = sync_playwright().start()
-        connect = self._driver.chromium.connect_over_cdp
-        options = {"no_defaults": True} if "no_defaults" in signature(connect).parameters else {}
-        context = connect(ws, **options).contexts[0]
-        matches = [p for p in context.pages if job_id(p.url) == self.number]
-        self.page = matches[-1] if matches else context.new_page()
+        if self._browser is None:
+            self._browser = Browser(self.data_dir)
+        self.page = self._browser.start()
         self.page.on("response", self._navigation_response)
         self.page.set_default_timeout(10000)
         self.page.bring_to_front()
@@ -112,26 +110,34 @@ class JobsDBSource:
             self._response = response
 
     def _guard(self, *, application=True):
-        url = self.page.url
-        parts = urlsplit(url)
-        if parts.hostname in {'login.seek.com', 'auth.seek.com', 'id.seek.com'}:
-            raise DeliveryStopped(LOGIN)
-        if parts.hostname != 'hk.jobsdb.com':
-            raise DeliveryStopped('外部 ATS：' + str(parts.hostname))
-        response = self._response
-        page = Page(url, self.page.content(), response.status if response else 200,
-                    challenge=bool(response and response.headers.get("cf-mitigated") == "challenge"))
-        reason = page.stop_reason()
-        if reason:
-            raise DeliveryStopped(reason)
-        if job_id(url) != self.number:
-            raise DeliveryStopped('页面不属于该岗位')
-        applied = self.page.get_by_text(re.compile(r"^(?:Already applied|You have already applied(?: for this job)?)[.!]?$", re.I))
-        if self.page.locator('[data-automation="applied-badge"]:visible').count() or applied.count():
-            raise DeliveryStopped('岗位已申请')
-        if application and not re.fullmatch(r'/job/' + self.number + r'/apply(?:/[^/]+)?/?', parts.path):
-            raise DeliveryStopped('未进入同岗申请页')
-        return page
+        while True:
+            url = self.page.url
+            parts = urlsplit(url)
+            if parts.hostname in {'login.seek.com', 'auth.seek.com', 'id.seek.com'}:
+                raise DeliveryStopped(LOGIN)
+            if parts.hostname != 'hk.jobsdb.com':
+                raise DeliveryStopped('外部 ATS：' + str(parts.hostname))
+            response = self._response
+            page = Page(url, self.page.content(), response.status if response else 200,
+                        challenge=bool(response and response.headers.get("cf-mitigated") == "challenge"))
+            reason = page.stop_reason()
+            if reason == CHALLENGE and self._browser and not self._clicked and self._solves < MAX_SOLVES:
+                # 验证只在新导航和页面步骤之间处理；提交点击后出现验证即停止，不重放申请。
+                self._solves += 1
+                self._response = None  # 求解后以当前 DOM 为准，旧的 403 响应不再代表页面。
+                print(f"遇到 JobsDB 安全验证，自动处理第 {self._solves} 次。", flush=True)
+                self._browser.solve(self.page)
+                continue
+            if reason:
+                raise DeliveryStopped(reason)
+            if job_id(url) != self.number:
+                raise DeliveryStopped('页面不属于该岗位')
+            applied = self.page.get_by_text(re.compile(r"^(?:Already applied|You have already applied(?: for this job)?)[.!]?$", re.I))
+            if self.page.locator('[data-automation="applied-badge"]:visible').count() or applied.count():
+                raise DeliveryStopped('岗位已申请')
+            if application and not re.fullmatch(r'/job/' + self.number + r'/apply(?:/[^/]+)?/?', parts.path):
+                raise DeliveryStopped('未进入同岗申请页')
+            return page
 
     def _final(self):
         return self.page.get_by_role('button', name=FINAL)
@@ -178,7 +184,7 @@ class JobsDBSource:
         self._jd = job.jd
 
     def _wait_form(self, previous=None):
-        deadline = monotonic() + 12
+        deadline = monotonic() + WAIT_FORM_SECONDS
         while True:
             self._guard()
             step = self._step()
@@ -189,6 +195,12 @@ class JobsDBSource:
             self.page.wait_for_timeout(200)
 
     def _step(self):
+        # 更新个人资料步骤的导航仍标着上一步，地址是唯一可靠的步骤标识。
+        path = urlsplit(self.page.url).path.rstrip('/')
+        for suffix, name in (('/profile', PROFILE), ('/review', REVIEW),
+                             ('/role-requirements', 'Role requirements')):
+            if path == f'/job/{self.number}/apply{suffix}':
+                return name
         step = self.page.locator(STEPS + ' [aria-current="step"]')
         return step.inner_text().strip() if step.count() == 1 else ''
 
