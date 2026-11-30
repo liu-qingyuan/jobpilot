@@ -209,3 +209,74 @@ def test_changed_question_meaning_blocks_progress(tmp_path, db, change_after):
     result = deliver(db, source)
     assert result["claims"] == ["upload"] and not result["evidence"]
     assert source.actions() == (["upload"] if change_after == "upload" else [])
+
+
+LIBRARY_ID = "12345678-1234-4321-8765-123456789abc"
+
+
+class LibrarySource(Source):
+    def observe(self):
+        return replace(super().observe(), options=[{"name": FILE, "value": LIBRARY_ID}])
+
+
+def test_library_document_submits_once(tmp_path, db):
+    source = LibrarySource(tmp_path)
+    result = deliver(db, source, existing_document=LIBRARY_ID)
+    assert result["status"] == "SUBMITTED"
+    assert result["evidence"]["upload"] == {
+        "platform_ref": LIBRARY_ID, "filename": FILE, "source": "platform_library"}
+    assert result["review"]["review_source"] == "review_radio"
+    assert result["evidence"]["apply"] == result["submit"]["judge_submit"]
+    assert deliver(db, source, existing_document=LIBRARY_ID)["status"] == "SKIPPED"
+    assert usage(db) == {"upload": 1, "apply": 1}
+    assert source.actions() == ["apply"]
+
+
+def test_absent_library_document_never_claims_or_uploads(tmp_path, db):
+    source = LibrarySource(tmp_path)
+    result = deliver(db, source, existing_document="00000000-1111-2222-3333-444444444444")
+    assert result["status"] == "STOPPED" and result["claims"] == []
+    assert usage(db) == {"upload": 0, "apply": 0} and source.actions() == []
+
+
+@pytest.mark.parametrize("occurrences", [0, 2])
+def test_library_document_ambiguous_review_stays_unknown(tmp_path, db, occurrences):
+    class Ambiguous(LibrarySource):
+        def review(self, filename):
+            return replace(super().review(filename), filename_count=occurrences)
+
+    source = Ambiguous(tmp_path)
+    result = deliver(db, source, existing_document=LIBRARY_ID)
+    assert result["status"] == "UNKNOWN" and result["claims"] == ["upload"]
+    assert not result["evidence"] and source.actions() == []
+
+
+def test_library_document_owned_by_another_claim_preserves_quota(tmp_path, db):
+    source = LibrarySource(tmp_path)
+    assert deliver(db, source, existing_document=LIBRARY_ID)["status"] == "SUBMITTED"
+    class OtherJob(LibrarySource):
+        def observe(self):
+            return replace(super().observe(), url=URL + "0")
+
+    other = OtherJob(tmp_path)
+    result = run_delivery(db, platform="jobsdb", platform_job_id=JOB + "0", filename=FILE, resume_bytes=b"sample",
+                          answers=ANSWERS, source=other, existing_document=LIBRARY_ID)
+    assert result["status"] == "STOPPED" and result["claims"] == []
+    assert usage(db) == {"upload": 1, "apply": 1} and other.actions() == ["apply"]
+
+
+@pytest.mark.parametrize("options", [[], [{"name": "renamed.pdf", "value": LIBRARY_ID}]])
+def test_resume_library_delivery_rechecks_current_options(tmp_path, db, options):
+    source = LibrarySource(tmp_path)
+    source.allow_submit = False
+    assert deliver(db, source, existing_document=LIBRARY_ID)["claims"] == ["upload"]
+
+    class ChangedLibrary(LibrarySource):
+        def observe(self):
+            return replace(super().observe(), options=options)
+
+    source = ChangedLibrary(tmp_path)
+    result = deliver(db, source, existing_document=LIBRARY_ID)
+    assert result["status"] == "STOPPED" and result["claims"] == ["upload"]
+    assert source.selected == "" and source.actions() == []
+    assert usage(db) == {"upload": 1, "apply": 0}

@@ -5,6 +5,7 @@ import hashlib
 import json
 import mimetypes
 import re
+from inspect import signature
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import monotonic
@@ -96,7 +97,9 @@ class JobsDBSource:
     def _open(self):
         ws = asyncio.run(jobsdb_chrome.endpoint(self.data_dir))
         self._driver = sync_playwright().start()
-        context = self._driver.chromium.connect_over_cdp(ws).contexts[0]
+        connect = self._driver.chromium.connect_over_cdp
+        options = {"no_defaults": True} if "no_defaults" in signature(connect).parameters else {}
+        context = connect(ws, **options).contexts[0]
         matches = [p for p in context.pages if job_id(p.url) == self.number]
         self.page = matches[-1] if matches else context.new_page()
         self.page.on("response", self._navigation_response)

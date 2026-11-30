@@ -1058,7 +1058,7 @@ def test_cli_and_button_use_same_entry(client, data_dir, tmp_path, materials, mo
     answers = cli_dir / "answers.json"
     answers.write_text(json.dumps(ANSWERS))
     cli_source = Source(cli_dir)
-    monkeypatch.setattr(jobsdb_apply_cli, "JobsDBSource", lambda *_: cli_source)
+    monkeypatch.setattr(jobsdb_apply_cli, "JobsDBSource", lambda *args, **kwargs: cli_source)
     monkeypatch.setattr(jobsdb_apply_cli, "run_delivery", entry)
     assert jobsdb_apply_cli.main(["--data-dir", str(cli_dir), "--job", JOB, "--resume", str(data_dir / FILE),
                                   "--answers", str(answers)]) == 0
@@ -1126,3 +1126,14 @@ def test_advanced_document_comes_from_this_jobs_upload(client, sample_data):
                         (json.dumps(dict(platform_ref="doc-123", filename="历史文件.pdf")),))
     assert documents("jobsdb-cedar")[label] == "历史文件.pdf · doc-123"
     assert documents("jobsdb-field")[label] == "尚无取证的上传"
+
+
+def test_configured_document_missing_on_platform_stops_page_delivery(client, data_dir, materials, monkeypatch):
+    path = data_dir / "delivery.json"
+    config = json.loads(path.read_text())
+    config["document"] = "00000000-1111-2222-3333-444444444444"
+    path.write_text(json.dumps(config))
+    monkeypatch.setattr(jobsdb_delivery, "JobsDBSource", lambda *_: materials)
+    response = post_delivery(client)
+    assert response.status_code == 200 and "选文档页缺少" in response.get_data(as_text=True)
+    assert materials.actions() == []

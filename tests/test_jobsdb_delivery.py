@@ -296,3 +296,28 @@ def test_changed_question_before_answer_leaves_controls_untouched(tmp_path):
         with pytest.raises(live.DeliveryStopped, match='答题前问卷已变化'):
             source.answer({Q: 'Yes'})
     assert not form.answer and not form.actions
+
+
+def test_review_for_selected_library_radio_without_upload(tmp_path):
+    document = "12345678-1234-4321-8765-123456789abc"
+    form = Form(review_id=None)
+    form.docs.append({"name": CV, "value": document})
+    locator = form.locator
+
+    def controls(selector):
+        if selector == live.DOC + f'[value="{document}"]':
+            radio = Mock()
+            radio.check.side_effect = lambda: setattr(form, "selected", document)
+            return radio
+        return locator(selector)
+
+    form.locator = controls
+    with live.JobsDBSource(JOB, tmp_path) as source, closing(ledger.connect_writer(storage.initialize(tmp_path))) as db:
+        source.page = form
+        ledger.set_authorization(db, platform="jobsdb", action="upload", max_outbound=1, expires_at=4102444800)
+        result = run_delivery(db, platform="jobsdb", platform_job_id=JOB, source=source, existing_document=document,
+                              filename=CV, resume_bytes=b"checked bytes", answers={})
+    assert result["review"]["review_source"] == "choose_documents"
+    assert result["review"]["review_selected"] == document
+    assert result["evidence"]["upload"] == {"platform_ref": document, "filename": CV, "source": "platform_library"}
+    assert form.actions == ["Continue", "Continue"] and form.payload is None

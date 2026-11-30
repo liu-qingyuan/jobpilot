@@ -9,7 +9,7 @@ from pathlib import Path
 
 from . import ledger, storage
 from .jobsdb_delivery import JobsDBSource
-from .jobsdb_apply import (RunLocked, job_id, read_json, read_resume,
+from .jobsdb_apply import (RunLocked, configured_document, job_id, read_json, read_resume,
                            run_delivery, run_lock, validate_answers)
 
 
@@ -31,11 +31,14 @@ def main(argv=None):
             raise ValueError("需要 JobsDB 岗位 URL 或编号")
         db = storage.initialize(args.data_dir)
         with run_lock(db.parent), closing(ledger.connect_writer(db)) as conn:
+            config = db.parent / "delivery.json"
+            document = configured_document(read_json(config)) if config.exists() else None
             read_resume(args.resume)
             with JobsDBSource(target, db.parent) as source, redirect_stdout(sys.stderr):
                 result = run_delivery(conn, platform="jobsdb", platform_job_id=target,
                                       filename=args.resume.name, resume_bytes=lambda: read_resume(args.resume),
-                                      answers=validate_answers(read_json(args.answers)), source=source)
+                                      answers=validate_answers(read_json(args.answers)), source=source,
+                                      existing_document=document)
         code = 0 if result["status"] in ("SUBMITTED", "SKIPPED") else 1
     except Exception as exc:
         code = 2 if isinstance(exc, RunLocked) else 1

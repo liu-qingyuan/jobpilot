@@ -64,3 +64,15 @@ def test_unavailable_browser(args, capsys, monkeypatch):
 def test_invalid_arguments(args, last, capsys):
     assert cli.main(args[:-1] + last) == 1
     assert json.loads(capsys.readouterr().out)["status"] == "ERROR"
+
+
+def test_configured_library_document_reaches_delivery(args, tmp_path, monkeypatch):
+    doc = "12345678-1234-4321-8765-123456789abc"
+    (tmp_path / "delivery.json").write_text(json.dumps({"document": doc}))
+    seen = []
+    def capture(conn, **kwargs):
+        seen.append((kwargs["existing_document"], kwargs["source"].allow_submit))
+        return {"status": "STOPPED"}
+    monkeypatch.setattr(cli, "run_delivery", capture)
+    assert cli.main(args) == 1
+    assert seen == [(doc, False)]

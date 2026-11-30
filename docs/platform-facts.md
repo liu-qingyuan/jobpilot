@@ -203,3 +203,13 @@
 | 平台时间 | 每份简历的名称下方有独立的 `Added …` 文本。本轮出现 `Added about 12 hours ago`、`Added 4 days ago` 等相对时间，按原文保存。 |
 
 本次同步的 10 条写入本机，在 JobsDB 平台页经 HTTP GET 逐条核对。账户清单的文件名、完整 UUID 和截图保存在本机数据目录。实站空账户的页面结构尚待观察。
+
+### 使用平台已有简历投递
+
+账户简历库与选文档页用同一平台 UUID 标识文档。选用资料库文档时，先将明确指定的 UUID 与当前选项及其文件名核对，再占用一次 upload 额度并读取实际选中值。复核页须恰好出现一次目标文件名，其他文件名会使结果保持未明。`review_source` 指明确认值取自选文档页还是复核页。确认后 upload 的 `platform_ref` 保存已有 UUID，`source` 保存 `platform_library`。提交证据另取同岗成功页和可见成功文案。
+
+本轮使用数据目录里的 `delivery.json` 指定默认英文 PDF 和文档 UUID。CLI 保持默认停在复核页。现场启动脚本一次调用 `jobsdb_apply_cli.main`，仅在本次进程为指定岗位构造 `JobsDBSource(..., allow_submit=True)`。原始观察和截图保存在本机数据目录。
+
+2026-11-30 20:23:46（UTC+8），专用 Chrome 首次打开岗位 96183421 的详情页，主文档返回 HTTP 403，响应头为 `cf-mitigated: challenge`。20:26:11 原标签再收到同样的验证响应。20:28:17 浏览器报告原页已关闭，人工等待提前结束。稍后 CDP 页面列表为空。第一次连接因 Chrome 拒绝下载设置而结束，未进入页面；随后以既有只读入口使用的 CDP 兼容选项连接，以上记录均来自这一次现场导航。
+
+本轮提交调用与点击均为 0。该岗前后无占位或证据，未进入复核页，未运行 `judge_submit`，平台申请时间无法核对。通过回环 HTTP GET 核对岗位详情和平台列表，两页均返回 200，目标行均为「尚未上传／尚未申请／未送达」。截图位于本机 `/tmp/jobpilot-live/evidence/96183421-library-1EXhQs/verification.png`，同目录的 `events.jsonl`、`result.json` 和 `local-check.json` 保存响应时间、退出原因及账本和两页的核对结果。

@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 from urllib.parse import urlsplit
+from uuid import UUID
 
 from . import ledger
 from .jobsdb_url import platform_job_id as parse_job_id
@@ -40,6 +41,24 @@ def validate_answers(obj):
                 or len(set(labels)) != len(labels)):
             raise ValueError("问题名或答案选值无效")
     return obj
+
+
+def _valid_document_id(value):
+    try:
+        return isinstance(value, str) and str(UUID(value)) == value.lower()
+    except ValueError:
+        return False
+
+
+def configured_document(config):
+    if not isinstance(config, dict):
+        raise ValueError("delivery.json 需要 JSON 对象")
+    if "document" not in config:
+        return None
+    value = config["document"]
+    if not _valid_document_id(value):
+        raise ValueError("document 需要平台文档 UUID")
+    return value
 
 
 def read_resume(path):
@@ -132,20 +151,35 @@ def _new_document(before, after, filename):
     return value, ""
 
 
+def _library_document(options, filename, value):
+    if not _valid_document_id(value) or value == filename:
+        return None, "文档编号需要独立的平台 UUID"
+    matches = [opt["name"] for opt in options if opt["value"] == value]
+    if matches != [filename]:
+        return None, "选文档页缺少与指定编号和文件名一致的唯一选项"
+    return value, ""
+
+
 def _review_matches(count, confirmed, expected, other_filenames):
     return count == 1 and confirmed == expected and not other_filenames
 
 
 def judge_upload(before_options, after_options, expected_filename, selected_value,
-                 review_filename_occurrences, review_selected_value, other_filenames=()):
-    value, reason = _new_document(before_options, after_options, expected_filename)
+                 review_filename_occurrences, review_selected_value, other_filenames=(), *, existing_document=None):
+    if existing_document is None:
+        value, reason = _new_document(before_options, after_options, expected_filename)
+    else:
+        value, reason = _library_document(before_options, expected_filename, existing_document)
     if reason:
         return None, reason
     if value != selected_value:
-        return None, "未选中新上传的文档"
+        return None, "未选中新上传的文档" if existing_document is None else "未选中指定的已有文档"
     if not _review_matches(review_filename_occurrences, review_selected_value, value, other_filenames):
         return None, "复核页文件不匹配"
-    return {"platform_ref": value, "filename": expected_filename}, ""
+    evidence = {"platform_ref": value, "filename": expected_filename}
+    if existing_document is not None:
+        evidence["source"] = "platform_library"
+    return evidence, ""
 
 
 _SUCCESS = re.compile(r"(?:Your application has been (?:submitted|sent)(?: to [^\r\n]+)?"
@@ -191,8 +225,8 @@ def _check_page(facts, expected):
 
 
 def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, source: DeliverySource,
-                 filename, now=None):
-    """resume_bytes 接受字节或读取当前常规文件的函数。上传使用核对过的同一份字节。"""
+                 filename, now=None, existing_document=None):
+    """显式指定 existing_document 时选用平台 UUID。两种路径都用当前简历字节计算材料指纹。"""
     key = dict(platform=platform, platform_job_id=platform_job_id)
 
     def snapshot():
@@ -270,29 +304,45 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
 
         details = {}
         upload = state["evidence"].get("upload")
+        if existing_document is not None:
+            _, reason = _library_document(first.options, filename, existing_document)
+            if reason:
+                raise _Stopped(reason)
+            if upload is None and ledger.has_evidence_ref(conn, platform, existing_document):
+                raise _Stopped("该文档编号已有其他占位取证")
         if upload is None:
             current, data = claim_and_verify("upload")
             before = [dict(option) for option in current.options]
-            source.upload(filename, data)
-            after_facts = observe()
-            if not same_questions(after_facts) or after_facts.selected_answers != planned:
-                return dict(result("UNKNOWN", "上传后问卷或选值已变化"),
-                            questions=after_facts.question_schema or after_facts.questions)
-            after = after_facts.options
-            value, _ = _new_document(before, after, filename)
+            if existing_document is None:
+                source.upload(filename, data)
+                after_facts = observe()
+                if not same_questions(after_facts) or after_facts.selected_answers != planned:
+                    return dict(result("UNKNOWN", "上传后问卷或选值已变化"),
+                                questions=after_facts.question_schema or after_facts.questions)
+                after = after_facts.options
+                value, _ = _new_document(before, after, filename)
+            else:
+                after = before
+                value, _ = _library_document(before, filename, existing_document)
             selected = source.select_document(value) if value else None
             review = source.review(filename) if value and selected == value else None
             count = review.filename_count if review else None
             confirmed = review.selected if review else None
             other_filenames = review.other_filenames if review else ()
-            upload, reason = judge_upload(before, after, filename, selected, count, confirmed, other_filenames)
-            details["review"] = dict(new_document=value, selected=selected, filename_count=count,
+            upload, reason = judge_upload(before, after, filename, selected, count, confirmed, other_filenames,
+                                          existing_document=existing_document)
+            details["review"] = dict(selected=selected, filename_count=count,
                                      review_selected=confirmed, review_source=review.source if review else None,
                                      other_filenames=other_filenames, judge_upload=upload, reason=reason)
+            document_key = "new_document" if existing_document is None else "existing_document"
+            details["review"][document_key] = value if existing_document is None else existing_document
             if reason:
                 return dict(result("UNKNOWN", reason), **details)
             ledger.record_evidence(conn, **key, step="upload", evidence=upload, now=now)
         else:
+            if existing_document is not None and (existing_document != upload["platform_ref"]
+                                                  or filename != upload.get("filename")):
+                raise _Stopped("指定文档与原上传证据不符")
             if fingerprint != state["material_sha256"]:
                 raise _Stopped("材料与原尝试指纹不符")
             selected = source.select_document(upload["platform_ref"])
@@ -310,10 +360,11 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
         source.submit()
         url, text = source.success_page()
         evidence, reason = judge_submit(url, platform_job_id, text)
+        details["submit"] = dict(url=url, judge_submit=evidence, reason=reason)
         if reason:
-            return result("UNKNOWN", reason)
+            return dict(result("UNKNOWN", reason), **details)
         ledger.record_evidence(conn, **key, step="apply", evidence=evidence, now=now)
-        return result("SUBMITTED")
+        return dict(result("SUBMITTED"), **details)
     except ledger.AlreadyClaimed as exc:
         return result("UNKNOWN", str(exc))
     except (_Stopped, ledger.MaterialMismatch, ledger.AuthorizationUnavailable,

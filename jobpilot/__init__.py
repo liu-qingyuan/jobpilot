@@ -62,12 +62,13 @@ def delivery_materials(directory):
         config = jobsdb_apply.read_json(directory / "delivery.json")
     except (OSError, ValueError, RecursionError):
         abort(400, "delivery.json 缺失或 JSON 格式无效")
-    if not isinstance(config, dict) or set(config) != {"resume", "answers"}:
+    if not isinstance(config, dict) or set(config) - {"document"} != {"resume", "answers"}:
         abort(400, "delivery.json 需要 resume 和 answers 字段")
     if not isinstance(config["resume"], str) or not Path(config["resume"]).is_absolute():
         abort(400, "简历必须使用绝对路径")
     resume = Path(config["resume"])
     try:
+        document = jobsdb_apply.configured_document(config)
         answers = jobsdb_apply.validate_answers(config["answers"])
     except ValueError as exc:
         abort(400, str(exc))
@@ -75,7 +76,7 @@ def delivery_materials(directory):
         jobsdb_apply.read_resume(resume)
     except (OSError, ValueError):
         abort(400, "简历必须是可读取的常规文件，不能使用符号链接")
-    return resume, answers
+    return resume, answers, document
 
 
 def origin(url):
@@ -227,13 +228,13 @@ def create_app(data_dir: Path) -> Flask:
                     abort(404, "岗位不存在")
                 if row["channel"] != "jobsdb":
                     abort(400, "该平台不支持投递")
-                resume, answers = delivery_materials(directory)
+                resume, answers, document = delivery_materials(directory)
                 target = row["platform_job_id"]
                 with jobsdb_delivery.JobsDBSource(target, directory) as source:
                     result = jobsdb_apply.run_delivery(
                         writer, platform=row["channel"], platform_job_id=target,
                         resume_bytes=lambda: jobsdb_apply.read_resume(resume),
-                        answers=answers, filename=resume.name, source=source,
+                        answers=answers, filename=resume.name, source=source, existing_document=document,
                     )
         except jobsdb_apply.RunLocked as exc:
             abort(409, str(exc))
