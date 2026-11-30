@@ -1,4 +1,4 @@
-"""启动 JobsDB 专用直连 Chrome，或接入用户指定的本机 CDP 端口。"""
+"""启动 JobsDB 专用 Chrome，或接入用户指定的本机 CDP 端口。"""
 
 import asyncio
 import errno
@@ -12,7 +12,27 @@ from time import monotonic
 from urllib.parse import urlsplit
 
 CHROME = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
-DIRECT = ("--no-proxy-server", "--proxy-bypass-list=*")
+BYPASS = "--proxy-bypass-list=hk.jobsdb.com;*.jobsdb.com;*.seek.com;*.seekcdn.com"
+
+
+def _proxy_flags():
+    # JobsDB 页面走直连，S3 简历上传需要系统 HTTP 代理。Chrome 只有显式指定
+    # proxy-server 才会应用命令行 bypass 列表。PAC 或其他代理配置交给系统处理。
+    output = subprocess.check_output(["/usr/sbin/scutil", "--proxy"], text=True)
+    settings = dict(re.findall(r"^  (\w+) : (\S+)$", output, re.MULTILINE))
+    if any(settings.get(key) == "1" for key in ("ProxyAutoConfigEnable", "ProxyAutoDiscoveryEnable")):
+        return ()
+    servers = []
+    for scheme in ("http", "https"):
+        prefix = scheme.upper()
+        host = settings.get(prefix + "Proxy", "")
+        port = settings.get(prefix + "Port", "")
+        if settings.get(prefix + "Enable") != "1" or not host or not port.isdecimal():
+            return ()
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        servers.append(f"{scheme}={host}:{port}")
+    return "--proxy-server=" + ";".join(servers), BYPASS
 
 
 def _version(port):
@@ -51,7 +71,7 @@ def _listens(pid, port):
     ).returncode == 0
 
 
-def _profile_owner(profile):
+def _profile_owner(profile, proxy_flags):
     # macOS Chrome 的 SingletonLock 是指向 hostname-pid 的软链接。
     try:
         pid = int((profile / "SingletonLock").readlink().name.rsplit("-", 1)[-1])
@@ -64,9 +84,11 @@ def _profile_owner(profile):
     port = re.search(r" --remote-debugging-port=(\d+)\b", command)
     # /tmp 在 macOS 上等价于 /private/tmp。
     expected_profile = re.search(r" --user-data-dir=(.*?)(?= --|$)", command)
+    actual_flags = {arg for arg in command.split()
+                    if arg.startswith("--proxy-") or arg == "--no-proxy-server"}
     if (command.startswith(str(CHROME) + " ") and expected_profile
             and Path(expected_profile[1]).resolve() == profile.resolve()
-            and port and all(flag in command.split() for flag in DIRECT)):
+            and port and actual_flags == set(proxy_flags)):
         return pid, int(port[1])
     return pid, None
 
@@ -81,7 +103,7 @@ def _unavailable(port):
     return RuntimeError(f"无法连接 http://127.0.0.1:{port}/json/version，请核对 Chrome 的远程调试端口。")
 
 
-def _launch(profile):
+def _launch(profile, proxy_flags):
     for port in range(9222, 65536):
         if _port_free(port):
             break
@@ -92,7 +114,7 @@ def _launch(profile):
         raise RuntimeError("没有可用的本机 CDP 端口。")
     proc = subprocess.Popen(
         [str(CHROME), f"--user-data-dir={profile}", f"--remote-debugging-port={port}",
-         "--no-first-run", "--no-default-browser-check", *DIRECT, "about:blank"],
+         "--no-first-run", "--no-default-browser-check", *proxy_flags, "about:blank"],
         start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     return proc, port
@@ -116,17 +138,18 @@ async def endpoint(data_dir, attach=None):
     profile.mkdir(parents=True, exist_ok=True)
     deadline = monotonic() + 120
     prompted = False
-    owner = _profile_owner(profile)
+    proxy_flags = _proxy_flags()
+    owner = _profile_owner(profile, proxy_flags)
     while True:
         if owner is None:
-            proc, port = _launch(profile)
+            proc, port = _launch(profile, proxy_flags)
             startup = monotonic() + 15
             while proc.poll() is None and monotonic() < startup:
                 if (version := _version(port)) and _listens(proc.pid, port):
                     return _connected(port, version)
                 await asyncio.sleep(0.2)
             # 同时启动时，另一进程可能在检查与 Popen 之间取得专用 profile。
-            owner = _profile_owner(profile)
+            owner = _profile_owner(profile, proxy_flags)
             if proc.poll() is None or owner is None:
                 raise _unavailable(port)
 
@@ -140,4 +163,4 @@ async def endpoint(data_dir, attach=None):
         if monotonic() >= deadline:
             raise RuntimeError("浏览器资料仍被占用，启动重试已满 120 秒。")
         await asyncio.sleep(2)
-        owner = _profile_owner(profile)
+        owner = _profile_owner(profile, proxy_flags)

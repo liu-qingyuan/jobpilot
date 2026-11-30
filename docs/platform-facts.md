@@ -135,3 +135,36 @@
 | --- | ---: | ---: | ---: | --- |
 | upload | 3 | 1 / 2 | 2 / 1 | 2026-12-07 23:59:59 |
 | apply | 3 | 0 / 3 | 0 / 3 | 2026-12-07 23:59:59 |
+
+### 上传网络路径与文档命名
+
+2026-11-30，UTC+8。使用正式 Chrome 158.0.8127.37 和原登录 profile，通过 CDP 新开一个未占用岗位的标签页，只在 Choose documents 选择了一次英文 PDF。账户和页面原始记录保存在本机数据目录的 `upload-route/`。
+
+**系统代理。** `scutil --proxy` 的 `HTTPEnable`、`HTTPSEnable`、`SOCKSEnable` 均为 1，三个端点均为 `127.0.0.1:7897`。`ProxyAutoConfigEnable=0`，`FTPPassive=1`，没有单列 `ExcludeSimpleHostnames`。`ExceptionsList` 含 `127.0.0.1`、`192.168.0.0/16`、`10.0.0.0/8`、`172.16.0.0/12`、`localhost`、`*.local`、`*.crashlytics.com`、`<local>`。现场能使用显式 HTTP 代理。CDP 对端反映浏览器的代理选择，系统 VPN 的下层路由未测。
+
+**Chrome 分流。** 单独传 bypass 列表时，`GET https://hk.jobsdb.com/robots.txt` 返回 200，CDP 对端仍为本机代理。NetLog 显示 Chrome 采用了系统例外列表。专用启动器因此在系统同时启用手动 HTTP 和 HTTPS 代理时读取各自端点，传入下列两个独立参数。自动代理配置继续由系统处理。[Chromium 网络参数说明](https://www.chromium.org/developers/design-documents/network-settings/)
+
+```text
+--proxy-server=http=127.0.0.1:7897;https=127.0.0.1:7897
+--proxy-bypass-list=hk.jobsdb.com;*.jobsdb.com;*.seek.com;*.seekcdn.com
+```
+
+存储主机为 `fes-ca-graphql-prod-doc-uploads-ap-southeast-2.s3.ap-southeast-2.amazonaws.com`。下表耗时取收到 HTTP 响应的时刻，超时项取等待时长。
+
+| 路径 | 请求 | 响应与耗时 |
+| --- | --- | --- |
+| 此前专用 Chrome 全直连 | JobsDB 上传前的 `POST /graphql`，随后 S3 `POST /` | GraphQL 200。S3 等待 75.0 秒后报 `ERR_CONNECTION_TIMED_OUT`，未收到 HTTP 响应。 |
+| 本轮独立连通性对照 | 对同一 S3 主机各发一次无凭证 `HEAD /` | 直连在探针的 8.01 秒限时到期。经本机代理 CONNECT 200，1.14 秒收到存储端 403。 |
+| 分流后的 JobsDB | 同岗详情与申请页主文档 | 均直连 `172.64.148.120:443`，分别在 1.020 秒、0.366 秒返回 200，两次导航均未出现验证页。 |
+| 分流后的上传 | JobsDB `POST /graphql` → S3 `POST /` → JobsDB `POST /graphql` | 上传前置请求 200（0.417 秒）。S3 的 CDP 对端为 `127.0.0.1:7897`，1.522 秒返回 204。随后的 GraphQL 请求 200（1.095 秒）。 |
+
+**页面上的文档。** 选文件后约 3.32 秒，`document-select` 从 10 个 radio 增至 11 个，其中包含不附简历选项。唯一新增的 radio 有独立 UUID，且为唯一选中项。其可访问名和可见标签均与原 PDF 文件名完全相同。既有简历中既有长十六进制串加扩展名，也有普通文件名。上传期间没有新的主文档请求，仍在 Choose documents。
+
+| 位置 | 可核对的字段 |
+| --- | --- |
+| 同岗复核页 `/apply/review` | 两次 Continue 依次进入 Update Jobsdb Profile 和 Review and submit。`Documents included → Resumé` 只有原文件名，全页可见文本中恰好一次。没有文档 radio、可见 UUID 或含该 UUID 的元素属性。 |
+| 账户 Profile → Add or manage resumés，`/profile/me/resume` | 管理窗口显示同一原文件名，条目的 `data-automation="resume-item-<UUID>"` 与选文档页的 value 相符。共有 10 份已存简历，新文件标为 Default。选文档时「Make this my default resumé」已勾选，账户页提示默认简历对雇主可见。 |
+
+**对上传判定的建议。** 用两个字段交叉核对：将选文档页唯一新增且实际选中的非空 `value` 记为 `platform_ref`，将其关联标签与已交付文件的 basename 精确匹配，记为 `filename`。同岗复核页在 Resumé 区精确核对该文件名出现一次。复核页没有可读的选中编号，若存在同名候选则仅凭复核页文件名无法区分，应保持未明。保留「文件名冒充编号」反例：让新增且选中的 value 等于预期文件名，同时令标签和复核文本均匹配，仍须返回「缺少平台文档编号」。该守卫不依赖 UUID 格式。
+
+本轮没有执行投递命令或写入账本，申请停在复核页。原两岗仍各有一条 upload 占位且证据为空。现行 `judge_upload` 和适配器仍要求复核页选中编号，尚待按上述事实调整。真实投递的上传证据、含雇主问卷的流程及最终提交回执仍待验证。

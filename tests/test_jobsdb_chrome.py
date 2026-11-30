@@ -11,6 +11,23 @@ def version(port):
             "webSocketDebuggerUrl": f"ws://127.0.0.1:{port}/devtools/browser/test"}
 
 
+BYPASS = "--proxy-bypass-list=hk.jobsdb.com;*.jobsdb.com;*.seek.com;*.seekcdn.com"
+SERVER = "--proxy-server=http=127.0.0.1:7897;https=127.0.0.1:7897"
+SYSTEM = """<dictionary> {
+  HTTPEnable : 1
+  HTTPProxy : 127.0.0.1
+  HTTPPort : 7897
+  HTTPSEnable : 1
+  HTTPSProxy : 127.0.0.1
+  HTTPSPort : 7897
+}"""
+
+
+@pytest.fixture(autouse=True)
+def system_proxy(monkeypatch):
+    monkeypatch.setattr(chrome.subprocess, "check_output", lambda *args, **kwargs: SYSTEM)
+
+
 @pytest.fixture
 def launcher(tmp_path, monkeypatch):
     monkeypatch.setattr(chrome, "CHROME", tmp_path / "Chrome")
@@ -25,14 +42,14 @@ def launcher(tmp_path, monkeypatch):
     return spawn
 
 
-def test_launch_starts_direct_chrome_in_dedicated_profile(tmp_path, launcher):
+def test_launch_starts_split_proxy_chrome_in_dedicated_profile(tmp_path, launcher):
     assert asyncio.run(chrome.endpoint(tmp_path)) == version(9222)["webSocketDebuggerUrl"]
     command = launcher.call_args.args[0]
     assert command[0] == str(chrome.CHROME)
     assert set(command[1:]) == {
         f"--user-data-dir={tmp_path}/profile/chrome", "--remote-debugging-port=9222",
-        "--no-first-run", "--no-default-browser-check", "--no-proxy-server",
-        "--proxy-bypass-list=*", "about:blank",
+        "--no-first-run", "--no-default-browser-check", SERVER,
+        BYPASS, "about:blank",
     }
 
 
@@ -52,7 +69,7 @@ def test_reuse_verified_running_profile(tmp_path, monkeypatch):
     directory.mkdir(parents=True)
     (directory / "SingletonLock").symlink_to("localhost-3141")
     cmd = (f"{chrome.CHROME} --user-data-dir={directory} --remote-debugging-port=9222"
-           " --no-proxy-server --proxy-bypass-list=* about:blank")
+           f" {SERVER} {BYPASS} about:blank")
     def run(argv, **kwargs):
         if argv[0] == "ps":
             assert "3141" in argv
@@ -76,7 +93,7 @@ def test_profile_in_use_retries_until_released_or_timeout(tmp_path, launcher, mo
         now += seconds
     monkeypatch.setattr(chrome, "monotonic", lambda: now)
     monkeypatch.setattr(chrome.asyncio, "sleep", sleep)
-    monkeypatch.setattr(chrome, "_profile_owner", lambda _: None if now == release_at else (123, None))
+    monkeypatch.setattr(chrome, "_profile_owner", lambda *_: None if now == release_at else (123, None))
     if release_at:
         assert asyncio.run(chrome.endpoint(tmp_path)) == version(9222)["webSocketDebuggerUrl"]
         launcher.assert_called_once()
@@ -124,3 +141,24 @@ def test_profile_acquired_during_launch_reuses_winner(tmp_path, launcher, monkey
     monkeypatch.setattr(chrome, "_profile_owner", owner)
     assert asyncio.run(chrome.endpoint(tmp_path)) == version(9222)["webSocketDebuggerUrl"]
     launcher.assert_called_once()
+
+
+@pytest.mark.parametrize(("config", "expected"), [
+    ("", []),
+    (SYSTEM.replace("HTTPSPort : 7897", "HTTPSPort : 8123"),
+     ["--proxy-server=http=127.0.0.1:7897;https=127.0.0.1:8123", BYPASS]),
+    (SYSTEM.replace("HTTPEnable : 1", "HTTPEnable : 0"), []),
+    (SYSTEM.replace("<dictionary> {", "<dictionary> {\n  ProxyAutoConfigEnable : 1"), []),
+])
+def test_proxy_settings_follow_system_at_launch(tmp_path, launcher, monkeypatch, config, expected):
+    monkeypatch.setattr(chrome.subprocess, "check_output", lambda *args, **kwargs: config)
+    asyncio.run(chrome.endpoint(tmp_path))
+    assert [arg for arg in launcher.call_args.args[0] if arg.startswith("--proxy")] == expected
+
+
+def test_old_direct_profile_is_not_reused(tmp_path, monkeypatch):
+    (tmp_path / "SingletonLock").symlink_to("localhost-3141")
+    cmd = (f"{chrome.CHROME} --user-data-dir={tmp_path} --remote-debugging-port=9222 "
+           "--no-proxy-server --proxy-bypass-list=* about:blank")
+    monkeypatch.setattr(chrome.subprocess, "run", lambda *a, **kw: Mock(stdout=cmd))
+    assert chrome._profile_owner(tmp_path, (SERVER, BYPASS)) == (3141, None)
