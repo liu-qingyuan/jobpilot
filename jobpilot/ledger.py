@@ -160,13 +160,6 @@ def _encode_evidence(evidence):
     return encoded
 
 
-def has_evidence_ref(conn, platform, platform_ref):
-    return conn.execute("""
-        SELECT 1 FROM claim WHERE platform = ? AND evidence_json IS NOT NULL
-            AND json_extract(evidence_json, '$.platform_ref') = ?
-    """, (platform, platform_ref)).fetchone() is not None
-
-
 def record_evidence(conn, *, platform, platform_job_id, step, evidence, now=None):
     """Confirm an existing claim once. Identical evidence returns the original row."""
     key = _claim_key(platform, platform_job_id, step)
@@ -182,17 +175,10 @@ def record_evidence(conn, *, platform, platform_job_id, step, evidence, now=None
                 raise EvidenceConflict("This claim already has different evidence")
             return dict(claim)
 
-        if has_evidence_ref(conn, platform, evidence["platform_ref"]):
-            raise EvidenceConflict("Platform reference already belongs to another claim")
-        try:
-            confirmed = conn.execute("""
-                UPDATE claim SET evidence_json = ? WHERE platform = ? AND platform_job_id = ?
-                    AND step = ? AND evidence_json IS NULL RETURNING *
-            """, (encoded, *key)).fetchone()
-        except sqlite3.IntegrityError as error:
-            if error.sqlite_errorcode != sqlite3.SQLITE_CONSTRAINT_UNIQUE:
-                raise
-            raise EvidenceConflict("Platform reference already belongs to another claim") from error
+        confirmed = conn.execute("""
+            UPDATE claim SET evidence_json = ? WHERE platform = ? AND platform_job_id = ?
+                AND step = ? AND evidence_json IS NULL RETURNING *
+        """, (encoded, *key)).fetchone()
     return dict(confirmed)
 
 

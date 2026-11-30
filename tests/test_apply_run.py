@@ -252,21 +252,26 @@ def test_library_document_ambiguous_review_reconciles(tmp_path, db, occurrences)
     assert not result["evidence"] and source.actions() == []
 
 
-def test_library_document_owned_by_another_claim_preserves_quota(tmp_path, db):
+def test_library_document_already_evidenced_by_another_job_reaches_claim(tmp_path, db):
     source = LibrarySource(tmp_path)
-    assert deliver(db, source, existing_document=LIBRARY_ID)["status"] == "SUBMITTED"
-    class OtherJob(LibrarySource):
-        def reconcile(self, filename, platform_ref):
-            return dict(applied=False, material=True, url=URL + "0")
+    first = deliver(db, source, existing_document=LIBRARY_ID)
+    assert first["status"] == "SUBMITTED"
 
+    class OtherJob(LibrarySource):
         def observe(self):
             return replace(super().observe(), url=URL + "0")
 
-    other = OtherJob(tmp_path)
+        def success_page(self):
+            return URL + "0/apply", "Application submitted"
+
+    other_dir = tmp_path / "other-job"
+    other_dir.mkdir()
+    other = OtherJob(other_dir)
     result = run_delivery(db, platform="jobsdb", platform_job_id=JOB + "0", filename=FILE, resume_bytes=b"sample",
                           answers=ANSWERS, source=other, existing_document=LIBRARY_ID)
-    assert result["status"] == "STOPPED" and result["claims"] == []
-    assert usage(db) == {"upload": 1, "apply": 1} and other.actions() == ["apply"]
+    assert result["status"] == "SUBMITTED" and set(result["claims"]) == {"upload", "apply"}
+    assert result["evidence"]["upload"] == first["evidence"]["upload"]
+    assert usage(db) == {"upload": 2, "apply": 2} and other.actions() == ["apply"]
 
 
 @pytest.mark.parametrize("options", [[], [{"name": "renamed.pdf", "value": LIBRARY_ID}]])

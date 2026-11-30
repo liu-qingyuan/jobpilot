@@ -52,8 +52,8 @@ def test_v9_backfill_is_atomic_and_repeatable(tmp_path):
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
 
 
-def test_v9_new_database(db):
-    assert db.execute("PRAGMA user_version").fetchone()[0] == 9
+def test_new_database_has_empty_delivery_attempts(db):
+    assert db.execute("PRAGMA user_version").fetchone()[0] == 10
     assert not ledger.attempt_history(db, **KEY)
     assert db.execute("PRAGMA table_list(delivery_attempt)").fetchone()["strict"]
 

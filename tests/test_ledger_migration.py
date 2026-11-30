@@ -49,7 +49,7 @@ def test_v6_upgrade_preserves_display_rows_value_for_value(tmp_path):
         assert all(before.values())
     assert storage.initialize(tmp_path) == path
     with closing(storage.connect(path)) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 10
         assert snapshot(db, PRESERVED) == before
         tables = {row["name"]: row["strict"] for row in db.execute("PRAGMA table_list")
                   if row["schema"] == "main" and not row["name"].startswith("sqlite_")}
@@ -63,7 +63,7 @@ def test_v6_upgrade_preserves_display_rows_value_for_value(tmp_path):
         ledger = snapshot(db, V7_LEDGER)
     assert storage.initialize(tmp_path) == path
     with closing(storage.connect(path, read_only=True)) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 10
         assert snapshot(db, V7_LEDGER) == ledger
         assert snapshot(db, PRESERVED) == before
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
@@ -84,17 +84,17 @@ def test_v7_migration_failure_restores_v6_schema_data_and_version(tmp_path):
         db.execute("DROP INDEX claim_platform_ref")
     storage.initialize(tmp_path)
     with closing(storage.connect(path, read_only=True)) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 10
 
 
 def test_unknown_version_is_rejected(tmp_path):
     path = v6_database(tmp_path)
     with closing(storage.connect(path)) as db:
-        db.execute("PRAGMA user_version = 10")
-    with pytest.raises(RuntimeError, match="Unsupported JobPilot database version: 10"):
+        db.execute("PRAGMA user_version = 11")
+    with pytest.raises(RuntimeError, match="Unsupported JobPilot database version: 11"):
         storage.initialize(tmp_path)
     with closing(storage.connect(path, read_only=True)) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 11
         assert db.execute("SELECT platform_ref FROM receipt").fetchone()[0] == "test-ref"
 
 
@@ -114,7 +114,7 @@ def test_v8_preserves_v7_snapshot_across_reopen(tmp_path, has_legacy_jd):
     for _ in range(2):
         storage.initialize(tmp_path)
         with closing(storage.connect(path, read_only=True)) as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 9
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 10
             assert snapshot(db, tables) == before
             assert db.execute("SELECT count(*) FROM jobsdb_description").fetchone()[0] == int(has_legacy_jd)
             assert not db.execute("SELECT * FROM jobsdb_document").fetchall()
@@ -146,3 +146,30 @@ def test_v8_failure_rolls_back_schema_rows_and_version(tmp_path):
         assert db.execute("PRAGMA user_version").fetchone()[0] == 7
         assert snapshot(db, (*tables, "sqlite_schema")) == before
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
+
+
+def test_v10_drops_reference_index_and_preserves_v9_ledger_on_reopen(tmp_path):
+    path = v7_database(tmp_path)
+    sql_dir = Path(storage.__file__).parent
+    tables = ("claim", "delivery_attempt", "authorization")
+    index = "SELECT name FROM sqlite_master WHERE type='index' AND name='claim_platform_ref'"
+    with closing(storage.connect(path)) as db:
+        for version in (8, 9):
+            db.executescript((sql_dir / f"ledger_v{version}.sql").read_text(encoding="utf-8"))
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert db.execute(index).fetchone()[0] == "claim_platform_ref"
+        before = snapshot(db, tables)
+        assert all(before.values())
+
+    for _ in range(2):
+        assert storage.initialize(tmp_path) == path
+        with closing(storage.connect(path, read_only=True)) as db:
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 10
+            assert db.execute(index).fetchall() == []
+            assert snapshot(db, tables) == before
+
+    with closing(storage.connect(path)) as db:
+        db.executescript((sql_dir / "ledger_v10.sql").read_text(encoding="utf-8"))
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert db.execute(index).fetchall() == []
+        assert snapshot(db, tables) == before

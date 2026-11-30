@@ -522,8 +522,6 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
             _, reason = _library_document(first.options, filename, existing_document)
             if reason:
                 raise _Stopped(reason)
-            if upload is None and ledger.has_evidence_ref(conn, platform, existing_document):
-                raise _Stopped("该文档编号已有其他占位取证")
         if upload is None:
             current, data = claim_and_verify("upload")
             before = [dict(option) for option in current.options]

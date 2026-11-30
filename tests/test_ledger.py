@@ -1,4 +1,4 @@
-import sqlite3
+import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from threading import Barrier
@@ -88,22 +88,23 @@ def test_evidence_can_only_confirm_once_and_keeps_claim_time(db):
     assert confirmed["claimed_at"] == 100
     assert ledger.record_evidence(db, **JOB, step="upload", now=300,
                                   evidence={"checked": True, "platform_ref": "document-1"}) == confirmed
-    with pytest.raises(ledger.EvidenceConflict):
+    with pytest.raises(ledger.EvidenceConflict, match="This claim already has different evidence"):
         evidence(db, "document-1", checked=1)
     assert dict(db.execute("SELECT * FROM claim").fetchone()) == confirmed
     assert counts(db) == (1, 1, 1)
 
 
-def test_platform_reference_cannot_confirm_another_step(db):
+def test_platform_reference_can_confirm_distinct_steps(db):
     authorize(db)
     authorize(db, "apply")
     claim(db)
     first = evidence(db, "same-ref")
     claim(db, "apply")
-    with pytest.raises(ledger.EvidenceConflict):
-        evidence(db, "same-ref", step="apply")
+    second = evidence(db, "same-ref", step="apply")
     assert dict(db.execute("SELECT * FROM claim WHERE step='upload'").fetchone()) == first
-    assert db.execute("SELECT evidence_json FROM claim WHERE step='apply'").fetchone()[0] is None
+    assert second["evidence_json"] == first["evidence_json"]
+    assert second["step"] == "apply"
+    assert counts(db) == (1, 2, 2)
 
 
 def test_different_platform_can_use_same_job_and_reference(db):
@@ -219,14 +220,13 @@ def test_renewal_preserves_usage_and_caps_remaining_at_zero(db):
     assert ledger.status(db, **JOB)["authorizations"]["upload"]["remaining"] == 2
 
 
-def test_database_index_rejects_reusing_platform_reference(db):
+def test_two_jobs_can_record_upload_evidence_for_the_same_platform_reference(db):
     authorize(db)
-    claim(db)
-    evidence(db, "taken")
     other = JOB | {"platform_job_id": "example-02"}
-    claim(db, job=other)
-    with pytest.raises(sqlite3.IntegrityError, match="UNIQUE constraint"):
-        db.execute("""UPDATE claim SET evidence_json = '{"platform_ref":"taken"}' WHERE platform_job_id = ?""",
-                   (other["platform_job_id"],))
-    assert db.execute("SELECT evidence_json FROM claim WHERE platform_job_id = ?",
-                      (other["platform_job_id"],)).fetchone()[0] is None
+    for job in (JOB, other):
+        claim(db, job=job)
+        recorded = evidence(db, "shared-document", job=job)
+        assert recorded["platform_job_id"] == job["platform_job_id"]
+        assert recorded["step"] == "upload"
+        assert json.loads(recorded["evidence_json"]) == {"platform_ref": "shared-document"}
+    assert counts(db) == (2, 2, 2)
