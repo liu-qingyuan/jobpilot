@@ -3,9 +3,11 @@ import re
 from contextlib import closing
 from datetime import datetime
 from html import escape
+from itertools import count
 from uuid import UUID
 
 import pytest
+from lxml import html
 
 from jobpilot import create_app, jobsdb_apply, jobsdb_resume, storage
 
@@ -13,18 +15,19 @@ FIRST, SECOND, THIRD = (str(UUID(int=index)) for index in range(1, 4))
 NAME = 'My "CV".pdf'
 
 
-def library(entries):
+def library(entries, defaults):
     rows = "".join(
         f'<li><div data-automation="resume-item-{uid}"><span>{escape(name)}</span>'
-        f'<span>Added today</span><button aria-label="Options for {escape(name)}"></button></div></li>'
+        + (f'<span data-automation="resume-is-default-{uid}">Default</span>' if uid in defaults else "")
+        + f'<span>Added today</span><button aria-label="Options for {escape(name)}" aria-expanded="false"></button></div></li>'
         for uid, name in entries
     )
     return (
         '<section data-automation="resume-card">'
         f'<button data-automation="resume-edit-link">Add or manage resumés ({len(entries)})</button></section>'
-        '<div data-automation="resume-form-drawer">'
+        '<div role="dialog" aria-label="Add resumé" id="resume-form-drawer"><div data-automation="resume-form-drawer">'
         '<input type="file" data-automation="resume-upload">'
-        f'<ul data-automation="resume-item-list">{rows}</ul></div>'
+        f'<ul data-automation="resume-item-list">{rows}</ul></div></div>'
     )
 
 
@@ -79,31 +82,25 @@ class FakeBrowser:
 
 
 class FakeLocator:
-    def __init__(self, page, selector):
+    def __init__(self, page, selector, *, first_only=False):
         self.page = page
         self.selector = selector
+        self.first_only = first_only
 
     def locator(self, selector):
         return self.page.locator(f"{self.selector} {selector}")
 
+    @property
+    def first(self):
+        return FakeLocator(self.page, self.selector, first_only=True)
+
+    def matches(self):
+        selector = self.selector.replace(":visible", ":not([hidden])")
+        nodes = html.fromstring(self.page.content()).cssselect(selector)
+        return nodes[:1] if self.first_only else nodes
+
     def count(self):
-        page = self.page
-        selector = self.selector
-        if selector == jobsdb_resume.MENU:
-            return int(page.menu is not None)
-        if selector == jobsdb_resume.CONFIRM_DIALOG:
-            return int(page.dialog is not None)
-        if selector in (jobsdb_resume.UPLOAD, f"{jobsdb_resume.DRAWER}:visible",
-                        f"{jobsdb_resume.DRAWER}:visible {jobsdb_resume.LIST}"):
-            return int(not page.challenge)
-        selected = page.entries
-        for uid, name in page.entries:
-            if f'data-automation="resume-item-{uid}"' in selector:
-                selected = [(uid, name)]
-                break
-        if 'button[aria-label=' in selector:
-            return sum(selector.endswith(option_selector(name)) for uid, name in selected)
-        return len(selected)
+        return len(self.matches())
 
     def set_input_files(self, payload, *, timeout):
         assert self.selector == jobsdb_resume.UPLOAD
@@ -111,104 +108,58 @@ class FakeLocator:
         self.page.entries.extend(self.page.uploaded)
 
     def click(self, *, timeout):
-        assert self.count() == 1
-        uid = self.option_owner()
-        self.page.events.append(("options", uid))
-        self.page.menu = uid
-
-    def option_owner(self):
-        uid, = [uid for uid, name in self.page.entries
-                if f'data-automation="resume-item-{uid}"' in self.selector
-                and self.selector.endswith(option_selector(name))]
-        return uid
+        self.element_handle(timeout=timeout).click(timeout=timeout)
 
     def wait_for(self, *, timeout):
-        assert self.selector == jobsdb_resume.MENU and self.count() == 1
-        if self.page.menu_override is not None:
-            self.page.menu = self.page.menu_override
+        assert self.count() == 1
 
     def element_handle(self, *, timeout):
-        assert self.count() == 1
-        if self.selector == jobsdb_resume.MENU:
-            return FakeElement(self, self.page.menu)
-        if self.selector == jobsdb_resume.CONFIRM_DIALOG:
-            return FakeElement(self, self.page.dialog)
-        return FakeElement(self, self.option_owner())
-
-    def get_by_role(self, role, *, name, exact=False):
-        if self.selector == jobsdb_resume.MENU:
-            assert role == "menuitem" and exact
-            return FakeAction(self.page, name, int(name in ("Download", "Delete")), self.page.menu)
-        assert self.selector == jobsdb_resume.CONFIRM_DIALOG and role == "button"
-        buttons = [button for button in self.page.dialog_buttons if name.search(button)]
-        return FakeAction(self.page, buttons[0] if buttons else "", len(buttons), self.page.dialog)
-
-
-def option_selector(name):
-    label = name.replace('"', r'\22 ').replace("\\\\", r'\5c ')
-    return f'button[aria-label="Options for {label}"]'
+        node, = self.matches()
+        return FakeElement(self.page, node)
 
 
 class FakeElement:
-    def __init__(self, locator, owner):
-        self.locator = locator
-        self.owner = owner
-
-    def click(self, *, timeout):
-        self.locator.click(timeout=timeout)
-
-    def inner_text(self):
-        page = self.locator.page
-        assert self.locator.selector == jobsdb_resume.CONFIRM_DIALOG
-        name = dict(page.entries)[self.owner]
-        return page.dialog_text or f'Are you sure you want to delete "{name}"?'
-
-
-class FakeAction:
-    def __init__(self, page, name, count, owner):
+    def __init__(self, page, node):
         self.page = page
-        self.name = name
-        self.matches = count
-        self.owner = owner
+        self.node = node
 
-    def count(self):
-        return self.matches
-
-    def element_handle(self, *, timeout):
-        assert self.matches == 1
-        return self
+    def get_attribute(self, name):
+        return self.node.get(name)
 
     def inner_text(self):
-        return self.page.button_text or self.name
-
-    def evaluate(self, expression, argument):
-        if "aria-controls" in expression:
-            return (self.page.menu_bound and argument["menu"].owner == argument["trigger"].owner == self.owner)
-        assert "dialog.contains(button)" in expression
-        return argument.owner == self.owner
+        return self.node.text_content()
 
     def click(self, *, timeout):
         page = self.page
-        assert self.matches == 1
-        if self.name == "Download":
+        if self.node.get("aria-label", "").startswith("Options for "):
+            uid = self.node.getparent().get("data-automation").removeprefix("resume-item-")
+            page.events.append(("options", uid))
+            page.menus = page.menu_override if page.menu_override is not None else (uid,)
+            return
+
+        action = self.inner_text()
+        uid = self.node.get("data-automation")[-36:]
+        page.events.append((action, uid))
+        if self.node.get("role") != "menuitem":
+            assert uid == page.dialog
+            page.remove(uid)
+            page.dialog = None
+            return
+
+        page.menus = ()
+        if action == "Download":
             assert page.expecting_download
-            page.events.append(("Download", page.menu))
-            page.menu = None
-        elif page.menu is not None:
-            assert self.name == "Delete"
-            page.events.append(("Delete", page.menu))
+        elif action == "Make default":
+            updates = ({uid},) if page.default_updates is None else page.default_updates
+            page.pending_defaults.extend(updates)
+        else:
+            assert action == "Delete"
             if page.needs_confirmation:
-                page.dialog = page.menu
+                page.dialog = uid
             else:
-                page.remove(page.menu)
-            page.menu = None
+                page.remove(uid)
             if page.challenge_after_delete:
                 page.challenge = True
-        else:
-            assert page.dialog is not None and self.name != "Cancel"
-            page.events.append((self.name, page.dialog))
-            page.remove(page.dialog)
-            page.dialog = None
 
 
 class FakePage:
@@ -218,16 +169,23 @@ class FakePage:
         self.download = download
         self.uploaded = []
         self.events = []
-        self.menu = self.dialog = None
+        self.menus = ()
         self.menu_override = None
-        self.menu_bound = True
+        self.extra_menu_items = ""
+        self.dialog = None
+        self.dialog_id = "deleteConfirmationDialog"
+        self.dialog_label = "Delete resumé"
+        self.confirm_documents = None
+        self.outside_confirmation = ""
+        self.confirmation_tag = "button"
+        self.button_text = "Delete"
         self.expecting_download = False
-        self.needs_confirmation = False
+        self.needs_confirmation = True
         self.remove_target = True
         self.challenge = self.challenge_after_delete = False
-        self.dialog_buttons = ("Cancel", "Confirm")
-        self.dialog_text = None
-        self.button_text = None
+        self.defaults = set()
+        self.default_updates = None
+        self.pending_defaults = []
 
     def goto(self, url, **_):
         assert url == "https://hk.jobsdb.com/profile/me/resume"
@@ -239,14 +197,46 @@ class FakePage:
     def content(self):
         if self.challenge:
             return "<title>Just a moment...</title>"
-        return library(self.entries)
+        menus = "".join(self.menu_html(uid) for uid in self.menus)
+        return f"<main>{library(self.entries, self.defaults)}{menus}{self.dialog_html()}</main>"
+
+    def menu_html(self, uid):
+        make_default = (
+            f'<button role="menuitem" data-automation="resume-make-default-{uid}">Make default</button>'
+            if uid not in self.defaults else ""
+        )
+        return (
+            '<div role="menu">'
+            f'{make_default}<a role="menuitem" data-automation="resume-download-link-menu-{uid}">Download</a>'
+            f'<button role="menuitem" data-automation="delete-resume-button-{uid}">Delete</button>'
+            f'{self.extra_menu_items}</div>'
+        )
+
+    def dialog_html(self):
+        if self.dialog is None:
+            return ""
+        documents = (self.dialog,) if self.confirm_documents is None else self.confirm_documents
+        tag = self.confirmation_tag
+        dialog_id = f' id="{self.dialog_id}"' if self.dialog_id else ""
+        buttons = "".join(
+            f'<{tag} data-automation="confirm-delete-resume-{uid}">{self.button_text}</{tag}>' for uid in documents
+        )
+        return (
+            f'<div role="dialog" aria-label="{self.dialog_label}"{dialog_id}>'
+            f'<div data-automation="delete-confirmation-dialog"><h2>{self.dialog_label}</h2>'
+            '<p>Are you sure you want to delete this?</p>'
+            f'<button>Cancel</button>{buttons}</div></div>{self.outside_confirmation}'
+        )
 
     def wait_for_timeout(self, milliseconds):
         assert milliseconds == 250
+        if self.pending_defaults:
+            self.defaults = self.pending_defaults.pop(0)
 
     def remove(self, uid):
         if self.remove_target:
             self.entries[:] = [(current, name) for current, name in self.entries if current != uid]
+            self.defaults.discard(uid)
 
     def expect_download(self, *, timeout):
         return FakeDownload(self)
@@ -270,17 +260,24 @@ class FakeDownload:
         return self.page.download
 
 
-def seed(database, entries):
+def seed(database, entries, *, default=None):
     with closing(storage.connect(database)) as db:
         db.executemany(
-            "INSERT INTO jobsdb_document VALUES (?, ?, 0, 0, 'Added today', 1)", entries,
+            "INSERT INTO jobsdb_document VALUES (?, ?, ?, 0, 'Added today', 1)",
+            [(uid, name, uid == default) for uid, name in entries],
         )
+
+
+def default_documents(database):
+    with closing(storage.connect(database, read_only=True)) as db:
+        return [row["id"] for row in db.execute("SELECT id FROM jobsdb_document WHERE is_default = 1 ORDER BY id")]
 
 
 @pytest.fixture(autouse=True)
 def short_poll(monkeypatch):
-    # Keep the real poll loop while avoiding real-time waits for failure cases.
-    monkeypatch.setattr(jobsdb_resume, "POLL_SECONDS", 0.002)
+    # Each read advances a fake clock so timeout tests can run without waiting.
+    monkeypatch.setattr(jobsdb_resume, "POLL_SECONDS", 3)
+    monkeypatch.setattr(jobsdb_resume, "monotonic", count().__next__)
 
 
 def test_full_snapshot_stops_before_opening_browser(database):
@@ -395,23 +392,27 @@ def test_backup_refuses_symlinked_destination(database, tmp_path):
 
 
 @pytest.mark.parametrize("action", ["download", "delete"])
-@pytest.mark.parametrize("problem", ["unbound", "replaced"])
-def test_unbound_or_replaced_menu_never_downloads_or_deletes(database, tmp_path, action, problem):
+@pytest.mark.parametrize("problem", ["multiple-menus", "wrong-document", "duplicate-item"])
+def test_ambiguous_or_wrong_menu_never_downloads_or_deletes(database, tmp_path, action, problem):
     entries = [(FIRST, NAME), (SECOND, "other.pdf")]
     seed(database, entries)
     page = FakePage(entries.copy())
-    if problem == "unbound":
-        page.menu_bound = False
+    if problem == "multiple-menus":
+        page.menu_override = (FIRST, SECOND)
+    elif problem == "wrong-document":
+        page.menu_override = (SECOND,)
     else:
-        page.menu_override = SECOND
+        automation = {"download": "resume-download-link-menu", "delete": "delete-resume-button"}[action]
+        page.extra_menu_items = f'<button role="menuitem" data-automation="{automation}-{FIRST}"></button>'
     browser = FakeBrowser(page)
-    with pytest.raises(jobsdb_resume.ResumeActionError, match="无法确认操作菜单属于指定简历"):
+    with pytest.raises(jobsdb_resume.ResumeActionError, match="无法唯一定位.*菜单"):
         if action == "download":
             jobsdb_resume.backup(tmp_path, FIRST, NAME, browser_factory=browser)
         else:
             jobsdb_resume.delete(tmp_path, FIRST, NAME, backup=False, browser_factory=browser)
     assert page.events == [("options", FIRST)]
     assert rows(database) == entries
+    assert jobsdb_resume.recent_actions(tmp_path)[0]["result"] == "failed"
 
 
 @pytest.mark.parametrize("with_backup", [True, False])
@@ -422,7 +423,7 @@ def test_delete_backs_up_first_and_only_removes_target(database, tmp_path, with_
     source.write_bytes(b"backup")
     page = FakePage([(FIRST, NAME), (SECOND, "other.pdf")], source)
     page.needs_confirmation = bool(dialog_button)
-    page.dialog_buttons = ("Cancel", dialog_button) if dialog_button else ()
+    page.button_text = dialog_button or "Delete"
     result = jobsdb_resume.delete(tmp_path, FIRST, NAME, backup=with_backup, browser_factory=FakeBrowser(page))
     assert result["document"] == FIRST
     assert rows(database) == [(SECOND, "other.pdf")]
@@ -449,6 +450,21 @@ def test_delete_last_document_can_replace_snapshot_with_empty_list(database, tmp
     assert result["items"] == [] and rows(database) == []
 
 
+@pytest.mark.parametrize("dialog_id", ["deleteConfirmationDialog", None], ids=["id", "label-only"])
+def test_delete_from_portal_menu_and_generic_confirmation(database, tmp_path, dialog_id):
+    document = "e98bb480-b540-4cbc-85c8-44932e635764"
+    name = "7196d40e-sample.docx"
+    seed(database, [(document, name), (SECOND, "other.pdf")])
+    page = FakePage([(document, name), (SECOND, "other.pdf")])
+    page.dialog_id = dialog_id
+
+    jobsdb_resume.delete(tmp_path, document, name, backup=False, browser_factory=FakeBrowser(page))
+
+    assert page.events == [("options", document), ("Delete", document), ("Delete", document)]
+    assert rows(database) == [(SECOND, "other.pdf")]
+    assert jobsdb_resume.recent_actions(tmp_path)[0]["result"] == "ok"
+
+
 @pytest.mark.parametrize(("entries", "document", "name"), [
     ([(FIRST, NAME), (SECOND, NAME)], FIRST, NAME),
     ([(FIRST, NAME), (SECOND, "other.pdf")], SECOND, NAME),
@@ -468,38 +484,37 @@ def test_delete_requires_unique_uuid_and_matching_name(database, tmp_path, entri
     ("unchanged", "管理列表消失超时"),
     ("challenge", "需要完成安全验证"),
     ("ambiguous-dialog", "无法唯一定位删除确认按钮"),
-    ("unknown-dialog", "管理列表消失超时"),
-    ("other-document-dialog", "无法确认对话框正在删除指定简历"),
-    ("target-is-being-kept-dialog", "无法确认对话框正在删除指定简历"),
-    ("two-delete-targets-dialog", "无法确认对话框正在删除指定简历"),
-    ("unrelated-dialog", "无法确认对话框正在删除指定简历"),
-    ("cancel-button", "删除确认按钮无法核对"),
+    ("missing-button", "无法唯一定位删除确认按钮"),
+    ("wrong-document", "无法唯一定位删除确认按钮"),
+    ("outside-button", "无法唯一定位删除确认按钮"),
+    ("wrong-tag", "无法唯一定位删除确认按钮"),
+    ("unrelated-dialog", "管理列表消失超时"),
 ])
 def test_delete_without_evidence_has_no_retry_and_preserves_snapshot(database, tmp_path, problem, detail):
     seed(database, [(FIRST, NAME), (SECOND, "other.pdf")])
     page = FakePage([(FIRST, NAME), (SECOND, "other.pdf")])
     page.remove_target = False
     page.challenge_after_delete = problem == "challenge"
-    if problem.endswith("dialog") or problem == "cancel-button":
-        page.needs_confirmation = True
     if problem == "ambiguous-dialog":
-        page.dialog_buttons = ("Delete", "Yes", "Cancel")
-    elif problem == "unknown-dialog":
-        page.dialog_buttons = ("Cancel", "Delete later")
-    elif problem == "other-document-dialog":
-        page.dialog_text = 'Are you sure you want to delete "other.pdf"?'
-    elif problem == "target-is-being-kept-dialog":
-        page.dialog_text = f'Delete "other.pdf"? This will keep "{NAME}".'
-    elif problem == "two-delete-targets-dialog":
-        page.dialog_text = f'Delete "{NAME}"? Delete "other.pdf"?'
+        page.confirm_documents = (FIRST, FIRST)
+    elif problem == "wrong-document":
+        page.confirm_documents = (SECOND,)
+    elif problem in ("missing-button", "outside-button"):
+        page.confirm_documents = ()
+        if problem == "outside-button":
+            page.outside_confirmation = f'<button data-automation="confirm-delete-resume-{FIRST}">Delete</button>'
+    elif problem == "wrong-tag":
+        page.confirmation_tag = "div"
     elif problem == "unrelated-dialog":
-        page.dialog_text = "Continue?"
-    elif problem == "cancel-button":
-        page.button_text = "Cancel"
+        page.dialog_id = "unrelated-dialog"
+        page.dialog_label = "Unrelated dialog"
     browser = FakeBrowser(page)
     with pytest.raises(jobsdb_resume.ResumeActionError, match=f"结果未明.*{detail}"):
         jobsdb_resume.delete(tmp_path, FIRST, NAME, backup=False, browser_factory=browser)
-    assert page.events == [("options", FIRST), ("Delete", FIRST)]
+    events = [("options", FIRST), ("Delete", FIRST)]
+    if problem == "unchanged":
+        events.append(("Delete", FIRST))
+    assert page.events == events
     assert rows(database) == [(FIRST, NAME), (SECOND, "other.pdf")]
     assert browser.solves == 0
     assert jobsdb_resume.recent_actions(tmp_path)[0]["result"] == "unknown"
@@ -523,10 +538,58 @@ def test_recent_actions_skips_bad_lines_and_returns_newest_first(database, tmp_p
     assert json.loads(log.read_text(errors="replace").splitlines()[-1])["name"] == "file-11.pdf"
 
 
+def test_make_default_waits_for_target_to_be_the_only_default(database, tmp_path):
+    entries = [(FIRST, NAME), (SECOND, "other.pdf")]
+    seed(database, entries, default=SECOND)
+    page = FakePage(entries)
+    page.defaults = {SECOND}
+    page.default_updates = ({FIRST, SECOND}, {FIRST})
+
+    result = jobsdb_resume.make_default(tmp_path, FIRST, NAME, browser_factory=FakeBrowser(page))
+
+    assert result["document"] == FIRST
+    assert rows(database) == entries and default_documents(database) == [FIRST]
+    assert not page.pending_defaults
+    assert page.events == [("options", FIRST), ("Make default", FIRST)]
+    action, = jobsdb_resume.recent_actions(tmp_path)
+    assert (action["action"], action["document"], action["result"]) == ("default", FIRST, "ok")
+
+
+def test_make_default_reports_missing_menu_item_for_existing_default(database, tmp_path):
+    entries = [(FIRST, NAME), (SECOND, "other.pdf")]
+    seed(database, entries, default=FIRST)
+    page = FakePage(entries)
+    page.defaults = {FIRST}
+
+    with pytest.raises(jobsdb_resume.ResumeActionError, match="平台未提供设为默认"):
+        jobsdb_resume.make_default(tmp_path, FIRST, NAME, browser_factory=FakeBrowser(page))
+
+    assert rows(database) == entries and default_documents(database) == [FIRST]
+    assert page.events == [("options", FIRST)]
+    assert jobsdb_resume.recent_actions(tmp_path)[0]["result"] == "failed"
+
+
+@pytest.mark.parametrize("updates", [(), ({FIRST, SECOND},)], ids=["default-did-not-move", "two-defaults"])
+def test_make_default_without_unique_evidence_preserves_snapshot(database, tmp_path, updates):
+    entries = [(FIRST, NAME), (SECOND, "other.pdf")]
+    seed(database, entries, default=SECOND)
+    page = FakePage(entries)
+    page.defaults = {SECOND}
+    page.default_updates = updates
+
+    with pytest.raises(jobsdb_resume.ResumeActionError, match="设为默认结果未明.*唯一默认简历超时"):
+        jobsdb_resume.make_default(tmp_path, FIRST, NAME, browser_factory=FakeBrowser(page))
+
+    assert rows(database) == entries and default_documents(database) == [SECOND]
+    assert page.events == [("options", FIRST), ("Make default", FIRST)]
+    assert jobsdb_resume.recent_actions(tmp_path)[0]["result"] == "unknown"
+
+
 PLATFORM = "/platforms/jobsdb"
 UPLOAD = PLATFORM + "/resumes/upload"
 DOWNLOAD = PLATFORM + f"/resumes/{FIRST}/download"
 DELETE = PLATFORM + f"/resumes/{FIRST}/delete"
+DEFAULT = PLATFORM + f"/resumes/{FIRST}/default"
 
 
 @pytest.fixture
@@ -542,7 +605,7 @@ def csrf_token(client, path=PLATFORM):
     return re.search(r'name="csrf_token" value="([^"]+)"', client.get(path).get_data(as_text=True))[1]
 
 
-@pytest.mark.parametrize("path", [UPLOAD, DOWNLOAD, DELETE])
+@pytest.mark.parametrize("path", [UPLOAD, DOWNLOAD, DELETE, DEFAULT])
 @pytest.mark.parametrize(("token", "headers"), [
     ("", {}),
     ("invalid", {}),
@@ -558,7 +621,7 @@ def test_routes_require_csrf_and_same_origin(client, database, path, token, head
     assert not jobsdb_resume.recent_actions(database.parent)
 
 
-@pytest.mark.parametrize("path", [UPLOAD, DOWNLOAD, DELETE])
+@pytest.mark.parametrize("path", [UPLOAD, DOWNLOAD, DELETE, DEFAULT])
 def test_write_routes_use_delivery_lock(client, database, path):
     seed(database, [(FIRST, NAME)])
     token = csrf_token(client)
@@ -600,7 +663,7 @@ def test_upload_and_delete_require_confirmation(client, database, path):
     assert client.post(path, data={"csrf_token": csrf_token(client)}).status_code == 400
 
 
-@pytest.mark.parametrize("method,suffix", [("GET", "delete"), ("POST", "delete"), ("POST", "download")])
+@pytest.mark.parametrize("method,suffix", [("GET", "delete"), ("POST", "delete"), ("POST", "download"), ("POST", "default")])
 @pytest.mark.parametrize("document", [FIRST, "bad-uuid"])
 def test_missing_and_malformed_documents_return_404(client, method, suffix, document):
     result = client.open(
@@ -667,6 +730,22 @@ def test_jobsdb_routes_execute_end_to_end_on_fake_page_only(client, database, mo
     assert other_sqlite_data(database) == original_data
 
 
+def test_default_route_flashes_and_redirects_on_success_or_missing_menu_item(client, database, monkeypatch):
+    entries = [(FIRST, NAME), (SECOND, "other.pdf")]
+    seed(database, entries, default=SECOND)
+    page = FakePage(entries)
+    page.defaults = {SECOND}
+    monkeypatch.setattr(jobsdb_resume.jobsdb_stealth, "Browser", FakeBrowser(page))
+    token = csrf_token(client)
+
+    for message in ("已设为默认简历", "平台未提供设为默认"):
+        result = client.post(DEFAULT, data={"csrf_token": token})
+        assert result.status_code == 303 and result.location == PLATFORM + "#resumes"
+        display = client.get(PLATFORM).get_data(as_text=True)
+        assert message in display and "设为默认 · 成功" in display
+        assert default_documents(database) == [FIRST]
+
+
 def test_download_and_delete_errors_flash_and_redirect(client, database, monkeypatch):
     seed(database, [(FIRST, NAME)])
     page = FakePage([(FIRST, NAME)])
@@ -679,7 +758,7 @@ def test_download_and_delete_errors_flash_and_redirect(client, database, monkeyp
     assert not any(action == "Delete" for action, _ in page.events)
 
 
-@pytest.mark.parametrize("path", [UPLOAD, DOWNLOAD, DELETE])
+@pytest.mark.parametrize("path", [UPLOAD, DOWNLOAD, DELETE, DEFAULT])
 @pytest.mark.parametrize(("start_error", "status"), [("浏览器资料正被占用", 409), ("Playwright traceback", 400)])
 def test_browser_start_errors_are_readable_http_errors(client, database, monkeypatch, path, start_error, status):
     class BusyBrowser(FakeBrowser):
@@ -701,6 +780,6 @@ def test_other_platforms_have_no_resume_operations(client, platform):
     path = f"/platforms/{platform}"
     response = client.get(path)
     assert response.status_code == 200 and "JobsDB 简历库" not in response.get_data(as_text=True)
-    for route in (UPLOAD, DOWNLOAD, DELETE):
+    for route in (UPLOAD, DOWNLOAD, DELETE, DEFAULT):
         assert client.post(route.replace(PLATFORM, path)).status_code == 404
     assert client.get(DELETE.replace(PLATFORM, path)).status_code == 404

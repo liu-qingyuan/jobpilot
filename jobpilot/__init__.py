@@ -169,7 +169,7 @@ def create_app(data_dir: Path) -> Flask:
         if request.method != "POST" or request.endpoint not in {
             "authorization", "deliver", "save_fact", "delete_fact",
             "upload_resume", "delete_resume", "set_delivery",
-            "upload_jobsdb_resume", "download_jobsdb_resume", "delete_jobsdb_resume",
+            "upload_jobsdb_resume", "download_jobsdb_resume", "delete_jobsdb_resume", "default_jobsdb_resume",
         }:
             return
         try:
@@ -342,6 +342,7 @@ def create_app(data_dir: Path) -> Flask:
             resume_library = dict(
                 documents=read_documents(db()), resumes=local_resumes(database.parent, None),
                 resume_actions=jobsdb_resume.recent_actions(database.parent), resume_limit=jobsdb_resume.RESUME_LIMIT,
+                resume_action_labels=jobsdb_resume.ACTION_LABELS,
             )
         return render_template(
             "platform.html", platform=platform, groups=groups, count=len(rows), live_count=sum(map(is_live_job, rows)),
@@ -398,6 +399,14 @@ def create_app(data_dir: Path) -> Flask:
         with resume_write():
             path = jobsdb_resume.backup(database.parent, resume["id"], resume["name"])
             flash(f"已保存备份：{path.relative_to(database.parent)}", "jobsdb-resumes")
+        return resume_library_redirect()
+
+    @app.post("/platforms/jobsdb/resumes/<document>/default")
+    def default_jobsdb_resume(document):
+        resume = find_jobsdb_resume(document)
+        with resume_write():
+            jobsdb_resume.make_default(database.parent, resume["id"], resume["name"])
+            flash(f"已设为默认简历：{resume['name']}", "jobsdb-resumes")
         return resume_library_redirect()
 
     @app.get("/platforms/jobsdb/resumes/<document>/delete")

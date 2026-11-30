@@ -25,12 +25,7 @@ LIST = '[data-automation="resume-item-list"]'
 UPLOAD = '[data-automation="resume-upload"]'
 MENU = '[role="menu"]:visible'
 CONFIRM_DIALOG = f'[role="dialog"]:visible:not({DRAWER}):not(:has({DRAWER}))'
-CONFIRM_BUTTON = re.compile(r"^(?:Delete|Yes|Confirm|删除)$", re.IGNORECASE)
-DELETE_PROMPT = (
-    r"(?i:(?:(?:are you sure you want to|do you want to)\s+)?"
-    r"(?:delete|remove)(?:\s+(?:(?:the|this)\s+)?r[eé]sum[eé])?\s+)"
-    r"|(?:确定|確定|确认|確認|要)?(?:删除|刪除)(?:(?:这份|這份|该|該)?简历|(?:這份|該)?簡歷)?\s*"
-)
+DELETE_DIALOG = '[role="dialog"]:is(#deleteConfirmationDialog, [aria-label="Delete resumé"]):visible'
 POLL_SECONDS = 30
 CLICK_TIMEOUT = 5000
 MIME_TYPES = {
@@ -40,7 +35,7 @@ MIME_TYPES = {
     ".txt": "text/plain",
     ".rtf": "application/rtf",
 }
-ACTION_LABELS = {"upload": "上传", "download": "下载备份", "delete": "删除"}
+ACTION_LABELS = {"upload": "上传", "download": "下载备份", "delete": "删除", "default": "设为默认"}
 
 
 class ResumeActionError(Exception):
@@ -233,7 +228,7 @@ def _check_target(items, document, name):
         raise ResumeActionError("JobsDB 简历 UUID 和文件名无法唯一核对")
 
 
-def _menu_item(page, document, name, action):
+def _menu_item(page, document, name, automation):
     _check_target(_snapshot(page), document, name)
     # String values in CSS attribute selectors require escaping quotes, backslashes and newlines.
     safe_label = re.sub(r'[\x00-\x1f\x7f"\\]', lambda match: f"\\{ord(match[0]):x} ", f"Options for {name}")
@@ -242,35 +237,22 @@ def _menu_item(page, document, name, action):
     row = listing.locator(f'[data-automation="resume-item-{document}"]')
     button = row.locator(selector)
     menu = page.locator(MENU)
-    if listing.locator(selector).count() != 1 or row.count() != 1 or button.count() != 1 or menu.count():
+    if row.count() != 1 or button.count() != 1 or menu.count():
         raise ResumeActionError("无法唯一定位该简历的操作菜单")
-    trigger = button.element_handle(timeout=CLICK_TIMEOUT)
-    trigger.click(timeout=CLICK_TIMEOUT)
-    menu.wait_for(timeout=CLICK_TIMEOUT)
-    opened = menu.element_handle(timeout=CLICK_TIMEOUT)
+    button.click(timeout=CLICK_TIMEOUT)
+    menu.first.wait_for(timeout=CLICK_TIMEOUT)
     _check_target(_snapshot(page), document, name)
-    item = menu.get_by_role("menuitem", name=action, exact=True)
-    if menu.count() != 1 or item.count() != 1:
-        raise ResumeActionError(f"无法唯一定位简历菜单的 {action} 操作")
+    if menu.count() != 1:
+        raise ResumeActionError("无法唯一定位该简历的操作菜单")
+    target = f"{automation}-{document}"
+    item = menu.locator(f'[role="menuitem"][data-automation="{target}"]')
+    count = item.count()
+    if count == 0 and automation == "resume-make-default":
+        raise ResumeActionError("平台未提供设为默认")
+    if count != 1:
+        raise ResumeActionError("无法唯一定位指定简历的菜单操作")
     action_button = item.element_handle(timeout=CLICK_TIMEOUT)
-    if not action_button.evaluate(
-        r"""(item, {menu, trigger}) => {
-            if (!trigger.isConnected || !menu.contains(item) || !item.matches('button[role="menuitem"]')) return false;
-            const row = trigger.closest('li');
-            const menuRow = menu.closest('[data-automation="resume-item-list"] li');
-            const controls = (trigger.getAttribute('aria-controls') || '').trim().split(/\s+/);
-            const labels = (menu.getAttribute('aria-labelledby') || '').trim().split(/\s+/);
-            if ((menuRow && menuRow !== row) || trigger.getAttribute('aria-expanded') === 'false') return false;
-            for (const id of labels) {
-                const label = document.getElementById(id);
-                if (label?.matches('button[aria-label^="Options for "]') && label !== trigger) return false;
-            }
-            if (menuRow) return true;
-            if (controls[0]) return Boolean(menu.id && controls.includes(menu.id));
-            return Boolean(trigger.id && labels.includes(trigger.id));
-        }""",
-        {"menu": opened, "trigger": trigger},
-    ):
+    if action_button.get_attribute("data-automation") != target:
         raise ResumeActionError("无法确认操作菜单属于指定简历")
     return action_button
 
@@ -306,7 +288,7 @@ def _download(page, directory, document, name):
     path.mkdir(mode=0o700, exist_ok=True)
     folder = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        item = _menu_item(page, document, name, "Download")
+        item = _menu_item(page, document, name, "resume-download-link-menu")
         with page.expect_download(timeout=30000) as pending:
             item.click(timeout=CLICK_TIMEOUT)
         timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
@@ -326,6 +308,29 @@ def backup(data_dir, document, name, *, browser_factory=None) -> Path:
         return saved
 
 
+def make_default(data_dir, document, name, *, browser_factory=None) -> dict:
+    directory = Path(data_dir).resolve()
+    with _audit(directory, "default", document, name) as record:
+        with _library(directory, browser_factory) as (page, _):
+            item = _menu_item(page, document, name, "resume-make-default")
+            record["result"] = "unknown"
+            item.click(timeout=CLICK_TIMEOUT)
+            items = _default_snapshot(page, document, name)
+        _save_snapshot(directory / "jobpilot.sqlite3", items)
+        return dict(document=document, items=items)
+
+
+def _default_snapshot(page, document, name):
+    for _ in _poll(page):
+        items = _snapshot(page)
+        if items is None:
+            continue
+        defaults = [(doc["id"], doc["name"]) for doc in items if doc["is_default"]]
+        if defaults == [(document, name)]:
+            return items
+    raise ResumeActionError("等待管理列表确认唯一默认简历超时")
+
+
 def delete(data_dir, document, name, *, backup=True, browser_factory=None) -> dict:
     directory = Path(data_dir).resolve()
     with _audit(directory, "delete", document, name) as record:
@@ -335,54 +340,33 @@ def delete(data_dir, document, name, *, backup=True, browser_factory=None) -> di
                 with _audit(directory, "download", document, name) as download_record:
                     saved = _download(page, directory, document, name)
                     record["backup"] = download_record["backup"] = str(saved.relative_to(directory))
-            confirm = page.locator(CONFIRM_DIALOG)
-            if confirm.count():
+            open_dialog = page.locator(CONFIRM_DIALOG)
+            if open_dialog.count():
                 raise ResumeActionError("已有打开的对话框，请先关闭")
-            item = _menu_item(page, document, name, "Delete")
+            item = _menu_item(page, document, name, "delete-resume-button")
             record["result"] = "unknown"
             item.click(timeout=CLICK_TIMEOUT)
-            items = _deleted_snapshot(page, confirm, document, name)
+            items = _deleted_snapshot(page, open_dialog, document, name)
         _save_snapshot(directory / "jobpilot.sqlite3", items)
         return dict(document=document, items=items, backup=record["backup"])
 
 
-def _deleted_snapshot(page, confirm, document, name):
+def _deleted_snapshot(page, open_dialog, document, name):
+    confirm = page.locator(DELETE_DIALOG)
+    button = confirm.locator(f'button[data-automation="confirm-delete-resume-{document}"]')
     clicked = False
     for _ in _poll(page):
         items = _snapshot(page)
-        dialogs = confirm.count()
+        dialogs = open_dialog.count()
         if dialogs > 1:
             raise ResumeActionError("无法唯一定位删除确认对话框")
         if dialogs:
-            if not clicked:
-                button = confirm.get_by_role("button", name=CONFIRM_BUTTON)
-                if button.count() > 1:
+            if not clicked and confirm.count() == 1:
+                if button.count() != 1:
                     raise ResumeActionError("无法唯一定位删除确认按钮")
-                if button.count() == 1:
-                    _check_target(items, document, name)
-                    _click_confirmation(confirm, button, items, document)
-                    clicked = True
+                _check_target(items, document, name)
+                button.click(timeout=CLICK_TIMEOUT)
+                clicked = True
         elif items is not None and not any(doc["id"].lower() == document.lower() for doc in items):
             return items
     raise ResumeActionError("等待目标简历从管理列表消失超时")
-
-
-def _click_confirmation(confirm, button, items, document):
-    dialog = confirm.element_handle(timeout=CLICK_TIMEOUT)
-    control = button.element_handle(timeout=CLICK_TIMEOUT)
-    text = dialog.inner_text()
-    targets = []
-    quotes = (('"', '"'), ("'", "'"), ("“", "”"), ("‘", "’"), ("「", "」"))
-    for item in items:
-        name = item["name"]
-        names = [name, *(f"{start}{name}{end}" for start, end in quotes)]
-        identity = "|".join([*map(re.escape, names), rf"(?i:{re.escape(item['id'])})"])
-        if re.search(rf"(?:^|(?<=[?.!。？！]))\s*(?:{DELETE_PROMPT})[:：]?\s*"
-                     rf"(?:{identity})(?=\s*(?:[?.!。？！](?:\s|$)|$))", text, re.MULTILINE):
-            targets.append(item["id"])
-    if targets != [document]:
-        raise ResumeActionError("无法确认对话框正在删除指定简历")
-    if (not CONFIRM_BUTTON.fullmatch(control.inner_text().strip())
-            or not control.evaluate("(button, dialog) => dialog.contains(button)", dialog)):
-        raise ResumeActionError("删除确认按钮无法核对")
-    control.click(timeout=CLICK_TIMEOUT)

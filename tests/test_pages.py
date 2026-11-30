@@ -136,6 +136,7 @@ def test_profile_shows_local_management_and_platform_summary(client, app):
         "upload_jobsdb_resume": "/platforms/jobsdb/resumes/upload",
         "download_jobsdb_resume": "/platforms/jobsdb/resumes/<document>/download",
         "delete_jobsdb_resume": "/platforms/jobsdb/resumes/<document>/delete",
+        "default_jobsdb_resume": "/platforms/jobsdb/resumes/<document>/default",
     }
 
 
@@ -1641,10 +1642,19 @@ def test_jobsdb_document_library_and_public_profile_summary(client, sample_data)
     library = listing.find(section)
     assert [visible_text(row) for row in library.findall("./ul/li")] == [
         "<默认>.pdf 默认 对雇主可见 Added today · 11111111 下载备份 删除",
-        "a.docx 对雇主可见 Added last week · 22222222 下载备份 删除",
-        "a.docx Added yesterday · 33333333 下载备份 删除", "b.docx Added last month · 44444444 下载备份 删除",
+        "a.docx 对雇主可见 Added last week · 22222222 设为默认 下载备份 删除",
+        "a.docx Added yesterday · 33333333 设为默认 下载备份 删除",
+        "b.docx Added last month · 44444444 设为默认 下载备份 删除",
     ]
-    assert len(library.findall(".//form")) == 5
+    assert len(library.findall(".//form")) == 8
+    default_forms = [form for form in library.findall("./ul/li//form") if form.get("action").endswith("/default")]
+    assert [form.get("action") for form in default_forms] == [
+        f"{path}/resumes/{uid}-abcd-4000-8000-000000000000/default"
+        for uid in ("22222222", "33333333", "44444444")
+    ]
+    for form in default_forms:
+        assert form.get("method") == "post"
+        assert form.find("./input[@name='csrf_token']").get("value")
     assert library.find(".//script") is None
     profile = page(client, "/profile")
     summary = profile.find(".//section[@aria-labelledby='platform-resumes-heading']")

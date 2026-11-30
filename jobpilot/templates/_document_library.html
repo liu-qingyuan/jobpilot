@@ -5,7 +5,7 @@
   {% endfor %}
   {% set full = documents|length >= resume_limit %}
   <p class="meta">{{ documents|length }}/{{ resume_limit }} · 平台最多 {{ resume_limit }} 份</p>
-  <p class="meta">平台不支持重命名或编辑。删除不可逆，请先下载备份。</p>
+  <p class="meta">平台不支持重命名或编辑文件。删除不可逆，请先下载备份。</p>
   <form class="resume-upload" method="post" action="{{ url_for('upload_jobsdb_resume') }}">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
     <label>本机简历
@@ -32,6 +32,12 @@
           {% if doc.is_public %}<span class="badge waiting">对雇主可见</span>{% endif %}
           <p class="meta">{{ doc.updated_at }} · <code>{{ doc.id[:8] }}</code></p>
           <div class="resume-actions">
+            {% if not doc.is_default %}
+              <form method="post" action="{{ url_for('default_jobsdb_resume', document=doc.id) }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button type="submit">设为默认</button>
+              </form>
+            {% endif %}
             <form method="post" action="{{ url_for('download_jobsdb_resume', document=doc.id) }}">
               <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
               <button type="submit">下载备份</button>
@@ -46,14 +52,13 @@
   {% endif %}
   <h3>最近简历操作</h3>
   {% if resume_actions %}
-    {% set actions = {'upload': '上传', 'download': '下载备份', 'delete': '删除'} %}
     {% set results = {'ok': '成功', 'failed': '失败', 'unknown': '结果未明'} %}
     <ul>
       {% for entry in resume_actions %}
         <li>
           <strong>{{ entry.name }}</strong>
           <p class="meta"><time datetime="{{ entry.at }}">{{ entry.at|replace('T', ' ')|replace('+00:00', ' UTC') }}</time>
-            · {{ actions[entry.action] }} · {{ results[entry.result] }}</p>
+            · {{ resume_action_labels[entry.action] }} · {{ results[entry.result] }}</p>
         </li>
       {% endfor %}
     </ul>
