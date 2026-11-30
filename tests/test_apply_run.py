@@ -10,7 +10,7 @@ import pytest
 
 from apply_worker import ANSWERS, FILE, JOB, KEY, URL, Source, deliver
 from jobpilot import ledger, storage
-from jobpilot.jobsdb_apply import JobsDBSource, run_delivery
+from jobpilot.jobsdb_apply import run_delivery
 
 WORKER = Path(__file__).with_name("apply_worker.py")
 ENV = dict(os.environ, PYTHONPATH=str(WORKER.parents[1]))
@@ -170,7 +170,7 @@ def test_final_document_switch_blocks_submit(tmp_path, db):
 def test_reopen_when_source_unavailable(tmp_path, db, mode, expected):
     assert worker(tmp_path, mode).returncode in (81, 83)
     original = usage(db)
-    result = deliver(db, JobsDBSource(JOB))
+    result = deliver(db, object())
     assert result["status"] == expected and original == usage(db)
 
 
@@ -183,3 +183,29 @@ def test_reject_other_platform_authorization(tmp_path, db):
     assert result["status"] == "STOPPED" and source.reads == 0
     assert not source.actions() and not result["claims"]
     assert db.execute("SELECT sum(used_outbound) FROM authorization").fetchone()[0] == 0
+
+
+def test_review_only_stops_before_apply_claim(tmp_path, db):
+    source = Source(tmp_path)
+    source.allow_submit = False
+    result = deliver(db, source)
+    assert result["status"] == "STOPPED"
+    assert result["evidence"]["upload"]["platform_ref"] == "doc1"
+    assert result["claims"] == ["upload"]
+    assert usage(db) == {"upload": 1, "apply": 0}
+    assert source.actions() == ["upload"]
+
+
+@pytest.mark.parametrize("change_after", ["claim", "upload"])
+def test_changed_question_meaning_blocks_progress(tmp_path, db, change_after):
+    class Changed(Source):
+        def observe(self):
+            facts = super().observe()
+            changed = self.actions() if change_after == "upload" else usage(db)["upload"]
+            label = "需要签证担保？" if changed else "已有工作许可？"
+            return replace(facts, question_schema={"测试问题": dict(label=label, type="radio", options=["甲", "乙"])})
+
+    source = Changed(tmp_path)
+    result = deliver(db, source)
+    assert result["claims"] == ["upload"] and not result["evidence"]
+    assert source.actions() == (["upload"] if change_after == "upload" else [])

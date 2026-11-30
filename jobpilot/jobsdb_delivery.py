@@ -1,0 +1,391 @@
+"""可见 Chrome 的单岗申请表。只在当前岗位的已识别步骤上操作。"""
+
+import asyncio
+import hashlib
+import json
+import mimetypes
+import re
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from time import monotonic
+from urllib.parse import urljoin, urlsplit
+
+from playwright.sync_api import TimeoutError as BrowserTimeout, sync_playwright
+
+from . import jobsdb_chrome
+from .jobsdb_apply import DeliveryStopped, Facts, job_id, read_resume
+from .jobsdb_live import LOGIN, Page
+
+DOC = 'input[type="radio"]:is([name="document-select"],[name^="document-select-"])'
+FILE = 'input[type="file"]#resume-fileFile'
+QUESTIONS = '[name^="questionnaire."]'
+STEPS = 'nav[aria-label="Progress bar"]'
+FINAL = re.compile(r'^(?:submit(?: application)?|apply(?: now)?|提交(?:申请|申請)?|确认申请|確認申請)[\s\u2060]*$', re.I)
+DOCUMENTS = 'Choose documents'
+PROFILE = 'Update Jobsdb Profile'
+REVIEW = 'Review and submit'
+EMPLOYER = re.compile(r'^(?:Employer questions|Answer employer questions|Role requirements)$', re.I)
+
+
+def _label(control):
+    return control.evaluate("(e) => e.labels?.[0]?.innerText.trim() || ''")
+
+
+def _schema(page):
+    """Return page question names, exact option labels, and actual selections."""
+    schema, selections = {}, {}
+    controls = page.locator(QUESTIONS)
+    names = controls.evaluate_all('(es) => [...new Set(es.map(e => e.name))]')
+    for name in names:
+        group = page.locator('[name=' + json.dumps(name) + ']')
+        first = group.first
+        kind = first.evaluate("e => e.type")
+        title = first.evaluate("""e => {
+            const legend = e.closest('fieldset')?.querySelector('legend');
+            const labelled = (e.getAttribute('aria-labelledby') || '').split(/\\s+/)
+                .map(id => document.getElementById(id)?.innerText).filter(Boolean).join(' ');
+            if (legend?.innerText || labelled) return (legend?.innerText || labelled).trim();
+            const label = e.labels?.[0]?.cloneNode(true);
+            label?.querySelectorAll('select').forEach(s => s.remove());
+            return e.tagName === 'SELECT' ? label?.textContent.trim() : '';
+        }""")
+        if kind == 'select-one' and group.count() == 1:
+            options = first.locator('option').evaluate_all(
+                '(os) => os.filter(o => o.value).map(o => o.label.trim())')
+            selected = first.evaluate("e => e.value ? e.selectedOptions[0].label.trim() : ''")
+        elif kind in ('checkbox', 'radio'):
+            choices = group.all()
+            if any(c.get_attribute('type') != kind for c in choices):
+                raise DeliveryStopped('问卷控件类型不一致')
+            options = [_label(c) for c in choices]
+            checked = [label for c, label in zip(choices, options) if c.is_checked()]
+            selected = checked if kind == 'checkbox' else next(iter(checked), '')
+        else:
+            raise DeliveryStopped('问卷含未支持的控件：' + name)
+        if not title or not options or not all(options) or len(set(options)) != len(options):
+            raise DeliveryStopped('问卷问题名或选项不完整：' + name)
+        schema[name] = dict(label=title, type=kind, options=options)
+        if selected:
+            selections[name] = selected
+    return schema, selections
+
+
+class JobsDBSource:
+    def __init__(self, platform_job_id, data_dir, *, allow_submit=False):
+        self.number = platform_job_id
+        self.detail = f'https://hk.jobsdb.com/job/{platform_job_id}'
+        self.data_dir = Path(data_dir)
+        self.allow_submit = allow_submit
+        self._driver = self.page = None
+        self._clicked = False
+        self._response = None
+        self._schema = {}
+        self._answers = {}
+        self._inline = False
+        self._observed_documents = []
+        self._jd = ''
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        if self._driver:
+            self._driver.stop()  # 断开 CDP，保留专用 Chrome 和现场标签。
+
+    def _open(self):
+        ws = asyncio.run(jobsdb_chrome.endpoint(self.data_dir))
+        self._driver = sync_playwright().start()
+        context = self._driver.chromium.connect_over_cdp(ws).contexts[0]
+        matches = [p for p in context.pages if job_id(p.url) == self.number]
+        self.page = matches[-1] if matches else context.new_page()
+        self.page.on("response", self._navigation_response)
+        self.page.set_default_timeout(10000)
+        self.page.bring_to_front()
+
+    def _navigation_response(self, response):
+        req = response.request
+        if req.is_navigation_request() and req.frame == self.page.main_frame:
+            self._response = response
+
+    def _guard(self, *, application=True):
+        url = self.page.url
+        parts = urlsplit(url)
+        if parts.hostname in {'login.seek.com', 'auth.seek.com', 'id.seek.com'}:
+            raise DeliveryStopped(LOGIN)
+        if parts.hostname != 'hk.jobsdb.com':
+            raise DeliveryStopped('外部 ATS：' + str(parts.hostname))
+        response = self._response
+        page = Page(url, self.page.content(), response.status if response else 200,
+                    challenge=bool(response and response.headers.get("cf-mitigated") == "challenge"))
+        reason = page.stop_reason()
+        if reason:
+            raise DeliveryStopped(reason)
+        if job_id(url) != self.number:
+            raise DeliveryStopped('页面不属于该岗位')
+        applied = self.page.get_by_text(re.compile(r"^(?:Already applied|You have already applied(?: for this job)?)[.!]?$", re.I))
+        if self.page.locator('[data-automation="applied-badge"]:visible').count() or applied.count():
+            raise DeliveryStopped('岗位已申请')
+        if application and not re.fullmatch(r'/job/' + self.number + r'/apply(?:/[^/]+)?/?', parts.path):
+            raise DeliveryStopped('未进入同岗申请页')
+        return page
+
+    def _final(self):
+        return self.page.get_by_role('button', name=FINAL)
+
+    def _editable(self):
+        self._guard()
+        if self._final().count():
+            raise DeliveryStopped('页面已出现提交按钮，只观察')
+
+    def _start(self):
+        self.page.goto(self.detail, wait_until='domcontentloaded')
+        self._guard(application=False)
+        self.page.locator('[data-automation="jobAdDetails"]').wait_for()
+        detail = self._guard(application=False).job(self.number)
+        if not detail:
+            raise DeliveryStopped('岗位详情不完整或 JD 已截断')
+        self._jd = detail.jd
+        link = self.page.locator('a[data-automation="job-detail-apply"]:visible')
+        if link.count() != 1:
+            raise DeliveryStopped('未识别唯一申请入口')
+        href = link.get_attribute('href')
+        target = urljoin(self.detail, href or '')
+        if urlsplit(target).hostname != 'hk.jobsdb.com':
+            raise DeliveryStopped('外部 ATS：' + str(urlsplit(target).hostname))
+        if (link.inner_text().strip().lower() != 'quick apply' or job_id(target) != self.number
+                or not re.fullmatch(r'/job/' + self.number + r'/apply/?', urlsplit(target).path)):
+            raise DeliveryStopped('未识别同岗 Quick apply 链接')
+        self.page.goto(target, wait_until='domcontentloaded')
+        # 即使先回到 /apply，SPA 也可能随即转至登录。等到表单或人工断点。
+        self._wait_form()
+
+    def _refresh_jd(self):
+        # 在原标签读取同岗详情；保持表单和用户的当前选择。重定向与验证均停下。
+        data = self.page.evaluate("""async url => {
+            const r = await fetch(url, {redirect: 'error', cache: 'no-store',
+                                       signal: AbortSignal.timeout(10000)});
+            return [r.url, await r.text(), r.status, r.headers.get('cf-mitigated')];
+        }""", self.detail)
+        detail = Page(*data[:3], challenge=data[3] == 'challenge')
+        reason = detail.stop_reason()
+        job = detail.job(self.number)
+        if reason or not job:
+            raise DeliveryStopped(reason or '无法复读同岗完整 JD')
+        self._jd = job.jd
+
+    def _wait_form(self, previous=None):
+        deadline = monotonic() + 12
+        while True:
+            self._guard()
+            step = self._step()
+            if step and step != previous:
+                return
+            if monotonic() >= deadline:
+                raise DeliveryStopped('申请步骤未加载')
+            self.page.wait_for_timeout(200)
+
+    def _step(self):
+        step = self.page.locator(STEPS + ' [aria-current="step"]')
+        return step.inner_text().strip() if step.count() == 1 else ''
+
+    def _step_button(self, name):
+        return self.page.locator(STEPS).get_by_role('button', name=name, exact=True)
+
+    def _switch(self, button):
+        self._editable()
+        step = self._step()
+        button.click()
+        self._wait_form(previous=step)
+
+    def _question_facts(self):
+        step = self._step()
+        if step != DOCUMENTS and not EMPLOYER.fullmatch(step):
+            raise DeliveryStopped('未进入同岗问卷步骤')
+        self.page.locator(QUESTIONS).first.wait_for(state='attached')
+        unknown = self.page.locator(
+            'main :is(input:not([type=hidden]),select,textarea):visible:not([name^="questionnaire."])')
+        if step != DOCUMENTS and unknown.count():
+            raise DeliveryStopped('问卷含无法识别的控件')
+        return _schema(self.page)
+
+    def _documents(self):
+        return self.page.locator(DOC).evaluate_all("""es => es.map(e => ({
+            name: e.labels?.[0]?.innerText.trim() || '', value: e.value
+        }))""")
+
+    def observe(self):
+        if not re.fullmatch('[0-9]+', self.number):
+            raise DeliveryStopped('需要 JobsDB 数字岗位编号')
+        if self.page is None:
+            self._open()
+        if not self._jd:
+            if job_id(self.page.url) == self.number:
+                self._guard(application=False)
+                if self._final().count():
+                    raise DeliveryStopped('页面已出现提交按钮，只观察')
+            self._start()
+        else:
+            self._guard()
+            self._refresh_jd()
+        self._guard()
+        step = self._step()
+        steps = self.page.locator(STEPS + ' button').all_inner_texts()
+        if (not {DOCUMENTS, REVIEW} <= set(steps) or
+                any(s not in (DOCUMENTS, PROFILE, REVIEW) and not EMPLOYER.fullmatch(s) for s in steps)):
+            raise DeliveryStopped('未识别申请步骤')
+        if EMPLOYER.fullmatch(step):
+            self._switch(self._step_button(DOCUMENTS))
+            step = self._step()
+        options = []
+        if step == DOCUMENTS:
+            self.page.locator(FILE).wait_for(state='attached')
+            options = self._documents()
+            self._inline = bool(self.page.locator(QUESTIONS).count())
+            if any(EMPLOYER.fullmatch(s) for s in steps):
+                if self._inline:
+                    raise DeliveryStopped('雇主问卷分布在多个步骤，无法核对完整问卷')
+                self._switch(self._step_button(EMPLOYER))
+                step = self._step()
+        schema, selected = {}, {}
+        if (step == DOCUMENTS and self._inline) or EMPLOYER.fullmatch(step):
+            schema, selected = self._question_facts()
+        elif step == REVIEW and self._schema:
+            # 隐藏问卷不能证明复核时的选值。
+            schema, selected = _schema(self.page)
+            if schema != self._schema:
+                raise DeliveryStopped('复核时无法确认问卷')
+        elif step not in (DOCUMENTS, REVIEW):
+            raise DeliveryStopped('未进入选文档或问卷步骤')
+        self._observed_documents = options
+        self._schema, self._answers = schema, selected
+        return Facts(self.page.url, self._jd, {k: q['options'] for k, q in schema.items()},
+                     selected, options, question_schema=schema)
+
+    def _check_inline_answers(self):
+        present = bool(self.page.locator(QUESTIONS).count())
+        if present != self._inline or (present and self._question_facts() != (self._schema, self._answers)):
+            raise DeliveryStopped('选文档页问卷或选值已变化')
+
+    def _to_documents(self):
+        self._editable()
+        if EMPLOYER.fullmatch(self._step()):
+            self._switch(self._step_button(DOCUMENTS))
+        self.page.locator(FILE).wait_for(state='attached')
+        if self._step() != DOCUMENTS:
+            raise DeliveryStopped('未进入选文档步骤')
+        self._editable()
+
+    def upload(self, filename, content):
+        self._to_documents()
+        if not filename or Path(filename).name != filename or filename in ('.', '..'):
+            raise ValueError('简历文件名无效')
+        digest = hashlib.sha256(content).hexdigest()
+        directory = self.data_dir / 'upload'
+        directory.mkdir(mode=0o700, exist_ok=True)
+        path = directory / f'{digest[:16]}-{filename}'
+        with NamedTemporaryFile(dir=directory, delete=False) as tmp:
+            tmp.write(content)
+        Path(tmp.name).replace(path)
+        verified = read_resume(path)
+        if hashlib.sha256(verified).hexdigest() != digest:
+            raise DeliveryStopped('上传副本 SHA-256 不符')
+        self._editable()
+        # FilePayload 取自已复读的落盘文件，浏览器展示原名，不泄露哈希前缀。
+        upload = self.page.locator(FILE).locator('..').get_by_role('button', name='Upload', exact=True)
+        with self.page.expect_file_chooser() as chooser:
+            upload.click()
+        element = chooser.value.element
+        if not element.evaluate('(e, selector) => e.matches(selector)', FILE):
+            raise DeliveryStopped('文件选择器不属于简历上传控件')
+        self._editable()
+        self._check_inline_answers()
+        if self._documents() != self._observed_documents:
+            raise DeliveryStopped('上传前文档选项已变化')
+        before = [d['value'] for d in self._observed_documents]
+        element.set_input_files(dict(name=filename, buffer=verified,
+                                     mimeType=mimetypes.guess_type(filename)[0] or 'application/octet-stream'))
+        try:
+            self.page.wait_for_function("""([selector, before]) => Array.from(
+            document.querySelectorAll(selector)).some(e => !before.includes(e.value))""",
+                arg=[DOC, before], timeout=30000)
+        except BrowserTimeout:
+            # 调用方复读实际选项并判定。此处不可重传。
+            self._guard()
+
+    def _checked(self):
+        checked = self.page.locator(DOC + ':checked')
+        return checked.get_attribute('value') if checked.count() == 1 else ''
+
+    def select_document(self, value):
+        self._to_documents()
+        self.page.locator(DOC + '[value=' + json.dumps(value) + ']').check()
+        return self._checked()
+
+    def answer(self, answers):
+        self._editable()
+        if self._schema.keys() != answers.keys():
+            raise DeliveryStopped('问卷问题与答案不匹配')
+        for name, value in answers.items():
+            schema, _ = self._question_facts()
+            if schema != self._schema:
+                raise DeliveryStopped('答题前问卷已变化')
+            item = schema[name]
+            multi = item['type'] == 'checkbox'
+            labels = value if isinstance(value, list) else [value]
+            if multi != isinstance(value, list) or not labels or not set(labels) <= set(item['options']):
+                raise DeliveryStopped('问卷选项不匹配：' + name)
+            group = self.page.locator('[name=' + json.dumps(name) + ']')
+            self._editable()
+            if item['type'] == 'select-one':
+                group.select_option(label=value)
+            else:
+                for control in group.all():
+                    wanted = _label(control) in labels
+                    if multi or wanted:
+                        self._editable()
+                        control.set_checked(wanted)
+        actual_schema, selected = self._question_facts()
+        if actual_schema != self._schema:
+            raise DeliveryStopped('答题后问卷已变化')
+        self._answers = selected
+        return selected
+
+    def review(self, filename):
+        for _ in range(5):
+            self._wait_form()
+            step = self._step()
+            if step == REVIEW:
+                self._final().wait_for(state='visible')
+                self._guard()
+            if self._final().count():
+                if step != REVIEW or urlsplit(self.page.url).path.rstrip('/') != f'/job/{self.number}/apply/review':
+                    raise DeliveryStopped('提交按钮出现在未识别的步骤')
+                count = self.page.get_by_text(filename, exact=True).filter(visible=True).count()
+                return count, self._checked()
+            if step == DOCUMENTS:
+                self._check_inline_answers()
+                cover = self.page.get_by_role('radio', name="Don't include a cover letter", exact=True)
+                if cover.count() == 1:
+                    self._editable()
+                    cover.check()
+            elif EMPLOYER.fullmatch(step):
+                if self._question_facts() != (self._schema, self._answers):
+                    raise DeliveryStopped('问卷或选值已变化')
+            elif step != PROFILE:
+                raise DeliveryStopped('未识别可继续的申请步骤')
+            button = self.page.get_by_role('button', name=re.compile(r'^(?:Continue|Next)[\s\u2060]*$', re.I))
+            self._switch(button)
+        raise DeliveryStopped('未到达复核页')
+
+    def submit(self):
+        if not self.allow_submit or self._clicked:
+            raise DeliveryStopped('最终提交未获批准或已执行')
+        self._guard()
+        if self._step() != REVIEW or urlsplit(self.page.url).path.rstrip('/') != f'/job/{self.number}/apply/review':
+            raise DeliveryStopped('未到达复核页')
+        self._clicked = True
+        self.page.get_by_role('button', name=re.compile(r'^Submit application[\s\u2060]*$', re.I)).click()
+
+    def success_page(self):
+        self._guard()
+        return self.page.url, self.page.locator('body').inner_text()

@@ -10,7 +10,7 @@ from xml.etree.ElementTree import TreeBuilder
 import pytest
 
 from apply_worker import ANSWERS, FILE, JOB, Source
-from jobpilot import create_app, jobsdb_apply, jobsdb_apply_cli, ledger, storage
+from jobpilot import create_app, jobsdb_apply, jobsdb_apply_cli, jobsdb_delivery, ledger, storage
 
 
 class PageParser(HTMLParser):
@@ -973,7 +973,7 @@ def materials(data_dir, sample_data):
 ])
 def test_writes_require_csrf_and_local_origin(client, app, sample_data, materials, monkeypatch,
                                               path, suffix, csrf, headers):
-    monkeypatch.setattr(jobsdb_apply, "JobsDBSource", lambda _: materials)
+    monkeypatch.setattr(jobsdb_delivery, "JobsDBSource", lambda *_: materials)
     payload = dict(AUTH)
     if csrf != "missing":
         payload["csrf_token"] = "invalid" if csrf == "wrong" else token(client, path)
@@ -991,7 +991,7 @@ def post_delivery(client):
 
 
 def test_delivery_and_reopen(client, sample_data, materials, monkeypatch):
-    monkeypatch.setattr(jobsdb_apply, "JobsDBSource", lambda _: materials)
+    monkeypatch.setattr(jobsdb_delivery, "JobsDBSource", lambda *_: materials)
     response = post_delivery(client)
     assert response.status_code == 200
     for value in ("SUBMITTED", "已上传（平台编号 doc1）", "已提交（平台凭据", "已送达"):
@@ -1003,7 +1003,7 @@ def test_delivery_and_reopen(client, sample_data, materials, monkeypatch):
 
 
 def test_unknown_claim_and_lock(client, data_dir, sample_data, materials, monkeypatch):
-    monkeypatch.setattr(jobsdb_apply, "JobsDBSource", lambda _: materials)
+    monkeypatch.setattr(jobsdb_delivery, "JobsDBSource", lambda *_: materials)
     with jobsdb_apply.run_lock(data_dir):
         before = snapshot(sample_data)
         response = post_delivery(client)
@@ -1021,7 +1021,7 @@ def test_unknown_claim_and_lock(client, data_dir, sample_data, materials, monkey
 
 @pytest.mark.parametrize("invalid", ["missing", "json", "answers", "relative", "link", "directory"])
 def test_invalid_materials(client, data_dir, sample_data, materials, monkeypatch, invalid):
-    monkeypatch.setattr(jobsdb_apply, "JobsDBSource", lambda _: materials)
+    monkeypatch.setattr(jobsdb_delivery, "JobsDBSource", lambda *_: materials)
     path = data_dir / "delivery.json"
     resume = data_dir / FILE
     if invalid == "missing":
@@ -1049,7 +1049,7 @@ def test_cli_and_button_use_same_entry(client, data_dir, tmp_path, materials, mo
     entry = Mock(wraps=jobsdb_apply_cli.run_delivery)
     assert jobsdb_apply.run_delivery is jobsdb_apply_cli.run_delivery
     monkeypatch.setattr(jobsdb_apply, "run_delivery", entry)
-    monkeypatch.setattr(jobsdb_apply, "JobsDBSource", lambda _: materials)
+    monkeypatch.setattr(jobsdb_delivery, "JobsDBSource", lambda *_: materials)
     assert "SUBMITTED" in post_delivery(client).get_data(as_text=True)
     cli_dir = tmp_path / "cli"
     with closing(ledger.connect_writer(storage.initialize(cli_dir))) as db:
@@ -1058,7 +1058,7 @@ def test_cli_and_button_use_same_entry(client, data_dir, tmp_path, materials, mo
     answers = cli_dir / "answers.json"
     answers.write_text(json.dumps(ANSWERS))
     cli_source = Source(cli_dir)
-    monkeypatch.setattr(jobsdb_apply_cli, "JobsDBSource", lambda _: cli_source)
+    monkeypatch.setattr(jobsdb_apply_cli, "JobsDBSource", lambda *_: cli_source)
     monkeypatch.setattr(jobsdb_apply_cli, "run_delivery", entry)
     assert jobsdb_apply_cli.main(["--data-dir", str(cli_dir), "--job", JOB, "--resume", str(data_dir / FILE),
                                   "--answers", str(answers)]) == 0
@@ -1066,9 +1066,31 @@ def test_cli_and_button_use_same_entry(client, data_dir, tmp_path, materials, mo
     assert materials.actions() == cli_source.actions() == ["upload", "apply"]
 
 
-def test_placeholder_delivery_page(client, sample_data, materials):
+def test_unavailable_delivery_page(client, sample_data, materials, monkeypatch):
+    def unavailable(self):
+        raise RuntimeError("浏览器连接失败")
+    monkeypatch.setattr(jobsdb_delivery.JobsDBSource, "_open", unavailable)
     before = snapshot(sample_data)
     response = post_delivery(client)
     assert response.status_code == 200
-    assert "ERROR 真实来源尚未接入" in response.get_data(as_text=True)
+    assert "ERROR 浏览器连接失败" in response.get_data(as_text=True)
     assert snapshot(sample_data) == before
+
+
+def test_sample_delivery_with_materials_stops_cleanly(client, sample_data, materials):
+    sample_data.execute("UPDATE vacancy_alias SET platform_job_id='cedar-001' WHERE id='jobsdb-cedar'")
+    before = snapshot(sample_data)
+    response = post_delivery(client)
+    assert response.status_code == 200
+    assert "STOPPED 需要 JobsDB 数字岗位编号" in response.get_data(as_text=True)
+    assert snapshot(sample_data) == before
+
+
+def test_missing_answers_visible_on_vacancy(client, data_dir, materials, monkeypatch):
+    path = data_dir / "delivery.json"
+    config = json.loads(path.read_text())
+    path.write_text(json.dumps(dict(config, answers={})))
+    monkeypatch.setattr(jobsdb_delivery, "JobsDBSource", lambda *_: materials)
+    html = post_delivery(client).get_data(as_text=True)
+    assert "缺少可用的问卷选值" in html and "测试问题" in html and "甲 / 乙" in html
+    assert not materials.actions()

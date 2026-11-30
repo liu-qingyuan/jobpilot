@@ -99,3 +99,21 @@
 ### 本地工作台复核
 
 用 `/tmp/jobpilot-live` 创建 Flask 测试客户端。`GET /platforms/jobsdb` 返回 200，「已发现」含 40 个与本轮真实 JD 关联的不同别名。逐个打开这 40 个详情均返回 200，摘要与库中记录一致，均有五步时间线及「尚未上传 / 尚未申请 / 未送达」。例如 `/vacancies/jobsdb-96186825` 显示 **Store Manager 店鋪主管**。复读后仍有 40 个真实别名；attempt、claim、已用外发次数均为 0。
+
+## 2026-11-30 投递流程现场观察
+
+岗位 **96135071 · Backend Engineer** 来自本机已入库的 40 岗，本轮只打开这一个岗位。以下时间均为 UTC+8。
+
+| 环节 | 原标签观察 |
+| --- | --- |
+| 详情和入口 | 同岗详情的 `jobAdDetails` 正文 1544 字符，未触发截断判据。可见链接为 `a[data-automation="job-detail-apply"]`，文字为 `Quick apply`，href 为 `https://hk.jobsdb.com/job/96135071/apply`。直接打开 href，未点击申请按钮。 |
+| 登录和验证 | 申请页转到 `login.seek.com/login`，标题为 `Candidate Sign In - SEEK`，该页加载了 Turnstile iframe。提示人工登录后，08:02:39 原标签返回同岗申请页，显示账号菜单、已存简历和进度导航。未记录凭证，未操作验证控件。 |
+| 步骤与问卷 | `nav[aria-label="Progress bar"]` 中依次为 `Choose documents`、`Update Jobsdb Profile`、`Review and submit`，当前按钮带 `aria-current="step"`。该岗未列雇主问卷步骤，选文档页也未见问卷控件。空答案对象通过校验。其他岗位的 `questionnaire.*` 单选、多选和下拉控件仍待实站核对。 |
+| 上传控件 | 简历专用输入为 `input[type=file]#resume-fileFile`，同一父元素内有一个 `Upload` 按钮。另有头像和求职信文件输入。文档选项是 `input[type=radio]`，本次组名为 `document-select-_r_7_`。关联 label 给出文件名，value 为独立编号。 |
+| 上传结果 | 08:05:23 取得 upload 占位，向简历输入框交付一次英文 PDF，读回所选文件大小为 71,104 字节。30 秒内未出现新编号。随后只读复查仍有 10 个 radio，其中 9 份已有文档和 1 个不附简历选项，匹配本次 PDF 名称的 radio 为 0。已选值仍属于旧文档。 |
+| 复核和提交 | 停在 `/job/96135071/apply` 的选文档步骤。导航中的 `Review and submit` 是步骤名。本次未观察到复核页文件名、复核选中值或最终提交控件。适配器的 `/apply/review`、可见文件名、选中 radio 与 `Submit application` 判据由离线用例覆盖，仍待实站确认。 |
+| 外部 ATS | 本次未遇到。适配器核对申请链接和导航后的主文档。已知 SEEK 登录地址识别为登录墙，离开香港站的其他申请目标按外部 ATS 停止。 |
+
+现场版本在等待新 radio 时超时返回 `ERROR`，未进入 `judge_upload`，也没有调用 `record_evidence`。SQLite 回显为「上传结果未明 / 尚未申请 / 未送达」。仅有 upload 占位，无证据。两项授权均通过 `ledger.set_authorization` 设置，上限各 1，到期为 2026-12-07 00:01:07 UTC。upload 已用 1、apply 已用 0。选文档页截图在本机 `/tmp/jobpilot-live/evidence/delivery-96135071-stop.png`。
+
+交付版本通过简历旁的 Upload 按钮取得文件选择器，再核对其输入元素。30 秒未见新增会复读当前选项，交给判定函数返回未明。该改动仅作离线验证，保留原占位与原标签，未二次上传。

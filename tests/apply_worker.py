@@ -17,6 +17,13 @@ ANSWERS = {"测试问题": "甲"}
 
 
 class Source:
+    allow_submit = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        pass
     def __init__(self, directory, window=""):
         self.directory = directory
         self.window = window

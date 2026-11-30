@@ -49,7 +49,18 @@
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <button type="submit">投递</button>
           </form>
-          {% if result %}<p>本次投递结果：{{ result.status }} {{ result.reason }}</p>{% endif %}
+          {% if result %}
+            <p>本次投递结果：{{ result.status }} {{ result.reason }}</p>
+            {% if result.questions %}
+              <ul aria-label="岗位问卷">
+                {% for name, question in result.questions.items() %}
+                  <li>{{ question.label|default(name) }}（<code>{{ name }}</code>）
+                    {{ (question.options if question is mapping else question)|join(' / ') }}
+                  </li>
+                {% endfor %}
+              </ul>
+            {% endif %}
+          {% endif %}
         </section>
       {% endif %}
       <details class="panel more" id="advanced">

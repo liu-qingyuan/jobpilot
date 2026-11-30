@@ -1,0 +1,268 @@
+"""合成控件与真实 SQLite。任何未约定的点击都使测试失败。"""
+
+from contextlib import closing, nullcontext
+from hashlib import sha256
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from playwright.sync_api import TimeoutError as BrowserTimeout
+
+from jobpilot import jobsdb_delivery as live, ledger, storage
+from jobpilot.jobsdb_apply import run_delivery
+
+JOB = '123456'
+URL = 'https://hk.jobsdb.com/job/' + JOB
+CV = 'sample.pdf'
+JD = ('Sample responsibilities. ' * 10).strip()
+DETAIL = (f'<h1 data-automation="job-detail-title">Engineer</h1>'
+          f'<span data-automation="advertiser-name">Company</span><div data-automation="jobAdDetails">{JD}</div>')
+Q = 'questionnaire.q1'
+
+
+class Form:
+    def __init__(self, *, landing=None, question=False, review_id='new', timeout=False):
+        self.url = 'about:blank'
+        self.landing = landing or URL + '/apply'
+        self.steps = [live.DOCUMENTS, live.PROFILE, live.REVIEW]
+        if question:
+            self.steps.insert(1, 'Employer questions')
+        self.step = live.DOCUMENTS
+        self.docs = [dict(name=CV, value='old')]
+        self.selected = 'old'
+        self.review_id = review_id
+        self.timeout = timeout
+        self.inline = False
+        self.answer = ''
+        self.actions = []
+        self.payload = None
+
+    def goto(self, url, **kwargs):
+        self.url = self.landing if url == URL + '/apply' else url
+
+    def content(self):
+        return DETAIL if self.url == URL else '<main></main>'
+
+    def evaluate(self, script, url):
+        assert url == URL
+        return [URL, DETAIL, 200, None]
+
+    def locator(self, selector):
+        loc = Mock()
+        loc.count.return_value = 1
+        if selector == 'a[data-automation="job-detail-apply"]:visible':
+            loc.inner_text.return_value = 'Quick apply'
+            loc.get_attribute.return_value = URL + '/apply'
+        elif 'applied-badge' in selector or selector.startswith('main :is'):
+            loc.count.return_value = 0
+        elif selector == live.STEPS + ' [aria-current="step"]':
+            loc.inner_text.return_value = self.step
+        elif selector == live.STEPS + ' button':
+            loc.all_inner_texts.return_value = self.steps
+        elif selector == live.STEPS:
+            loc.get_by_role.side_effect = self.get_by_role
+        elif selector == live.FILE:
+            loc.locator.return_value.get_by_role.side_effect = self.get_by_role
+        elif selector == live.DOC:
+            loc.evaluate_all.return_value = self.docs.copy()
+        elif selector == live.DOC + '[value="new"]':
+            def check():
+                self.selected = 'new'
+                self.actions.append('select new')
+            loc.check.side_effect = check
+        elif selector == live.DOC + ':checked':
+            loc.get_attribute.return_value = self.review_id if self.step == live.REVIEW else self.selected
+        elif selector == live.QUESTIONS:
+            loc.count.return_value = int(self.inline or self.step == 'Employer questions')
+            loc.evaluate_all.return_value = [Q] if loc.count.return_value else []
+        elif selector == f'[name="{Q}"]':
+            loc.first.evaluate.side_effect = ['select-one', 'Work eligibility?', self.answer]
+            loc.first.locator.return_value.evaluate_all.return_value = ['Yes', 'No']
+            loc.select_option.side_effect = lambda label: setattr(self, 'answer', label)
+        else:
+            assert selector == '[data-automation="jobAdDetails"]', selector
+        return loc
+
+    def get_by_text(self, text, **kwargs):
+        loc = Mock()
+        loc.count.return_value = 0
+        loc.filter.return_value.count.return_value = int(text == CV and self.step == live.REVIEW)
+        return loc
+
+    def get_by_role(self, role, *, name, **kwargs):
+        loc = Mock()
+        if name == live.FINAL:
+            loc.count.return_value = int(self.step == live.REVIEW)
+            loc.click.side_effect = AssertionError('禁止提交')
+        elif role == 'radio':
+            loc.count.return_value = 0
+        else:
+            def click():
+                if name == 'Upload':
+                    self.actions.append('open chooser')
+                elif name == live.DOCUMENTS or name == live.EMPLOYER:
+                    self.step = live.DOCUMENTS if name == live.DOCUMENTS else 'Employer questions'
+                else:
+                    assert name.fullmatch('Continue') and not name.search('Submit application')
+                    self.actions.append('Continue')
+                    self.step = self.steps[self.steps.index(self.step) + 1]
+                if self.step == live.REVIEW:
+                    self.url = URL + '/apply/review'
+            loc.click.side_effect = click
+        return loc
+
+    def expect_file_chooser(self):
+        element = Mock()
+        element.evaluate.return_value = True
+        def upload(payload):
+            self.actions.append('upload')
+            self.payload = payload
+            if not self.timeout:
+                self.docs.append(dict(name=payload['name'], value='new'))
+        element.set_input_files.side_effect = upload
+        return nullcontext(SimpleNamespace(value=SimpleNamespace(element=element)))
+
+    def wait_for_function(self, script, *, arg, timeout):
+        assert arg == [live.DOC, ['old']]
+        if self.timeout:
+            raise BrowserTimeout('no change')
+
+
+def deliver(tmp_path, form, answers=None):
+    with live.JobsDBSource(JOB, tmp_path) as source:
+        source.page = form
+        with closing(ledger.connect_writer(storage.initialize(tmp_path))) as db:
+            for step in ('upload', 'apply'):
+                ledger.set_authorization(db, platform='jobsdb', action=step, max_outbound=1, expires_at=4102444800)
+            return run_delivery(db, platform='jobsdb', platform_job_id=JOB, source=source,
+                                filename=CV, resume_bytes=b'checked bytes', answers=answers or {})
+
+
+@pytest.mark.parametrize('landing,reason', [
+    ('https://login.seek.com/login', '需要登录'), ('https://ats.example/job/123456', '外部 ATS'),
+    (URL.replace(JOB, '222') + '/apply', '不属于该岗位'),
+])
+def test_redirect_stops_before_claim(tmp_path, landing, reason):
+    form = Form(landing=landing)
+    result = deliver(tmp_path, form)
+    assert result['status'] == 'STOPPED' and reason in result['reason']
+    assert result['claims'] == [] and not form.actions
+
+
+@pytest.mark.parametrize('reason,html', [
+    ('安全验证', '<h1>Just a moment...</h1>'), ('登录', '<input type="password">'),
+    ('截断', DETAIL.replace(JD, JD + '…')),
+])
+def test_detail_access_stops_before_claim(tmp_path, reason, html):
+    form = Form()
+    form.content = lambda: html
+    result = deliver(tmp_path, form)
+    assert result['status'] == 'STOPPED' and reason in result['reason'] and not result['claims']
+
+
+def test_missing_answers_lists_entire_schema(tmp_path):
+    form = Form(question=True)
+    result = deliver(tmp_path, form)
+    assert result['questions'] == {Q: dict(label='Work eligibility?', type='select-one', options=['Yes', 'No'])}
+    assert form.step == 'Employer questions'
+    assert not result['claims'] and not form.actions
+
+
+@pytest.mark.parametrize('review_id', ['old', 'new'])
+def test_verified_bytes_new_document_and_review(tmp_path, review_id):
+    form = Form(question=True, review_id=review_id)
+    result = deliver(tmp_path, form, {Q: 'No'})
+    staged = tmp_path / 'upload' / (sha256(b'checked bytes').hexdigest()[:16] + '-' + CV)
+    assert form.payload == dict(name=CV, buffer=staged.read_bytes(), mimeType='application/pdf')
+    assert form.payload['buffer'] == b'checked bytes' and form.answer == 'No'
+    assert result['review']['review_selected'] == review_id
+    assert result['review']['filename_count'] == 1
+    assert result['claims'] == ['upload']
+    if review_id == 'new':
+        assert result['status'] == 'STOPPED'
+        assert result['evidence']['upload']['platform_ref'] == 'new'
+    else:
+        assert result['status'] == 'UNKNOWN' and result['evidence'] == {}
+    assert form.actions == ['open chooser', 'upload', 'select new', 'Continue', 'Continue', 'Continue']
+    assert form.url == URL + '/apply/review'
+
+
+def test_timeout_reports_no_new_document_and_never_retries(tmp_path):
+    form = Form(timeout=True)
+    result = deliver(tmp_path, form)
+    assert result['status'] == 'UNKNOWN' and result['reason'] == '没有新增选项'
+    assert result['claims'] == ['upload'] and result['review']['judge_upload'] is None
+    assert form.actions == ['open chooser', 'upload']
+    assert deliver(tmp_path, form)['status'] == 'UNKNOWN'
+    assert form.actions == ['open chooser', 'upload']
+
+def test_inline_question_blocks_upload_on_empty_answers(tmp_path):
+    form = Form()
+    form.inline = True
+    result = deliver(tmp_path, form)
+    assert result['questions'][Q]['options'] == ['Yes', 'No']
+    assert not result['claims'] and not form.actions
+
+
+def test_challenged_existing_tab_is_left_in_place(tmp_path):
+    form = Form()
+    form.url = URL + '/apply'
+    form.content = lambda: '<h1>Just a moment...</h1>'
+    form.goto = Mock(side_effect=AssertionError('禁止离开验证页面'))
+    result = deliver(tmp_path, form)
+    assert result['status'] == 'STOPPED' and '安全验证' in result['reason']
+    form.goto.assert_not_called()
+
+
+def test_already_applied_never_enters_flow(tmp_path):
+    form = Form()
+    locator = form.locator
+    def controls(selector):
+        loc = locator(selector)
+        if 'applied-badge' in selector:
+            loc.count.return_value = 1
+        return loc
+    form.locator = controls
+    result = deliver(tmp_path, form)
+    assert result['reason'] == '岗位已申请' and not result['claims'] and not form.actions
+
+
+@pytest.mark.parametrize('kind,answer', [('radio', 'One year'), ('checkbox', ['One year', 'Five years'])])
+def test_answer_matches_whole_option_labels_and_reads_controls(tmp_path, kind, answer):
+    form = Form(question=True)
+    form.url = URL + '/apply/role-requirements'
+    form.step = 'Employer questions'
+    controls = []
+    for label in ('One year', 'One year or less', 'Five years'):
+        control = Mock()
+        control.get_attribute.return_value = kind
+        control.evaluate.return_value = label
+        control.is_checked.return_value = label == 'One year or less' and kind == 'checkbox'
+        control.set_checked.side_effect = lambda value, c=control: setattr(c.is_checked, 'return_value', value)
+        controls.append(control)
+    group = Mock()
+    group.first.evaluate.side_effect = [kind, 'Experience?'] * 3
+    group.all.return_value = controls
+    locator = form.locator
+    form.locator = lambda selector: group if selector == f'[name="{Q}"]' else locator(selector)
+    with live.JobsDBSource(JOB, tmp_path) as source:
+        source.page = form
+        assert source.observe().question_schema[Q]['label'] == 'Experience?'
+        assert source.answer({Q: answer}) == {Q: answer}
+    assert not controls[1].is_checked()
+
+def test_changed_question_before_answer_leaves_controls_untouched(tmp_path):
+    form = Form(question=True)
+    with live.JobsDBSource(JOB, tmp_path) as source:
+        source.page = form
+        assert source.observe().question_schema[Q]['label'] == 'Work eligibility?'
+        locator = form.locator
+        def changed(selector):
+            loc = locator(selector)
+            if selector == f'[name="{Q}"]':
+                loc.first.evaluate.side_effect = ['select-one', 'Sponsorship required?', form.answer]
+            return loc
+        form.locator = changed
+        with pytest.raises(live.DeliveryStopped, match='答题前问卷已变化'):
+            source.answer({Q: 'Yes'})
+    assert not form.answer and not form.actions

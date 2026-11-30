@@ -51,10 +51,13 @@ def test_job_and_exit_code(args, job, status, code, monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out)["status"] == status
 
 
-def test_placeholder(args, capsys):
+def test_unavailable_browser(args, capsys, monkeypatch):
+    def unavailable(self):
+        raise RuntimeError("浏览器连接失败")
+    monkeypatch.setattr(cli.JobsDBSource, "_open", unavailable)
     assert cli.main(args) == 1
     assert json.loads(capsys.readouterr().out) == dict(status="ERROR", claims=[], evidence={},
-                                                      reason="真实来源尚未接入")
+                                                      reason="浏览器连接失败")
 
 
 @pytest.mark.parametrize("last", [[], ["wrong"], ["https://example.org/job/123"]])

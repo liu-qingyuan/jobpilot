@@ -8,7 +8,7 @@ import re
 import stat
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 from urllib.parse import urlsplit
@@ -77,14 +77,16 @@ class Facts:
     login_wall: bool = False
     captcha: bool = False
     already_applied: bool = False
+    question_schema: dict = field(default_factory=dict)
 
 
 class DeliverySource(Protocol):
-    """#11 实现这些观察与动作。observe 返回同岗最新事实，含复核阶段。"""
+    """observe 返回同岗事实。allow_submit 控制是否进入申请占位。"""
 
+    allow_submit: bool
 
     def observe(self) -> Facts:
-        raise NotImplementedError("真实来源尚未接入")
+        ...
 
     def upload(self, filename, content):
         raise NotImplementedError
@@ -105,11 +107,6 @@ class DeliverySource(Protocol):
 
     def success_page(self) -> tuple[str, str]:
         raise NotImplementedError
-
-
-class JobsDBSource(DeliverySource):
-    def __init__(self, platform_job_id):
-        self.platform_job_id = platform_job_id
 
 
 def _new_document(before, after, filename):
@@ -168,6 +165,10 @@ class _Stopped(Exception):
     pass
 
 
+class DeliveryStopped(Exception):
+    pass
+
+
 def _check_page(facts, expected):
     if job_id(facts.url) != expected:
         raise _Stopped("页面不属于该岗位")
@@ -200,31 +201,32 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
     try:
         if platform != "jobsdb":
             raise _Stopped("JobsDB 来源与授权平台不符")
-        observation_error = None
-        try:
-            first = source.observe()
-        except Exception as exc:
-            # 即使来源不可用，已完成和未明占位仍由持久化证据决定。
-            observation_error = exc
         state = snapshot()
         if "apply" in state["evidence"]:
             return result("SKIPPED", "已提交")
         if set(state["claims"]) - state["evidence"].keys():
             return result("UNKNOWN", "已有未取证占位")
-        if observation_error is not None:
-            raise observation_error
-        _check_page(first, platform_job_id)
+        first = observe()
+        original_questions = deepcopy(first.questions)
+        original_schema = deepcopy(first.question_schema)
+
+        def same_questions(facts):
+            return facts.questions == original_questions and facts.question_schema == original_schema
+
         planned = {}
         for name, choices in first.questions.items():
             value = answers.get(name)
             labels = value if isinstance(value, list) else [value]
             if not labels or any(label not in choices for label in labels):
-                raise _Stopped("缺少可用的问卷选值")
+                return dict(result("STOPPED", "缺少可用的问卷选值"),
+                            questions=first.question_schema or first.questions)
+            if first.question_schema.get(name, {}).get("type") == "checkbox" and isinstance(value, list):
+                value = [label for label in choices if label in value]
             planned[name] = value
         if first.selected_answers != planned:
             source.answer(planned)
             first = observe()
-        if first.selected_answers != planned or first.questions.keys() != planned.keys():
+        if first.selected_answers != planned or not same_questions(first):
             raise _Stopped("问卷选值不匹配")
         original = content()
         original_jd = first.jd.strip()
@@ -244,23 +246,31 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
                 if current.selected_answers != original_answers:
                     changes.append("问卷选值")
                 raise _Stopped("材料变化：" + "、".join(changes))
-            if current.questions.keys() != original_answers.keys():
+            if not same_questions(current):
                 raise _Stopped("问卷选值已变化")
             return current, data
 
+        details = {}
         upload = state["evidence"].get("upload")
         if upload is None:
             current, data = claim_and_verify("upload")
             before = [dict(option) for option in current.options]
             source.upload(filename, data)
-            after = observe().options
-            value, reason = _new_document(before, after, filename)
+            after_facts = observe()
+            if not same_questions(after_facts) or after_facts.selected_answers != planned:
+                return dict(result("UNKNOWN", "上传后问卷或选值已变化"),
+                            questions=after_facts.question_schema or after_facts.questions)
+            after = after_facts.options
+            value, _ = _new_document(before, after, filename)
+            selected = source.select_document(value) if value else None
+            count, review_selected = None, None
+            if value and selected == value:
+                count, review_selected = source.review(filename)
+            upload, reason = judge_upload(before, after, filename, selected, count, review_selected)
+            details["review"] = dict(new_document=value, selected=selected, filename_count=count,
+                                     review_selected=review_selected, judge_upload=upload, reason=reason)
             if reason:
-                return result("UNKNOWN", reason)
-            selected = source.select_document(value)
-            upload, reason = judge_upload(before, after, filename, selected, *source.review(filename))
-            if reason:
-                return result("UNKNOWN", reason)
+                return dict(result("UNKNOWN", reason), **details)
             ledger.record_evidence(conn, **key, step="upload", evidence=upload, now=now)
         else:
             if fingerprint != state["material_sha256"]:
@@ -268,6 +278,12 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
             selected = source.select_document(upload["platform_ref"])
             if selected != upload["platform_ref"]:
                 raise _Stopped("未选中已取证文档")
+
+            if not source.allow_submit and source.review(upload.get("filename", filename)) != (1, selected):
+                raise _Stopped("复核页文件不匹配")
+
+        if not source.allow_submit:
+            return dict(result("STOPPED", "已到复核页，等待提交批准"), **details)
 
         claim_and_verify("apply")
         review_name = upload.get("filename", filename)
@@ -287,4 +303,7 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
         return result("STOPPED", str(exc))
     except Exception as exc:
         # The ledger remains authoritative even if observation fails after a click.
-        return result("ERROR", str(exc))
+        state = snapshot()
+        pending = set(state["claims"]) - state["evidence"].keys()
+        status = "STOPPED" if isinstance(exc, DeliveryStopped) else "ERROR"
+        return result("UNKNOWN" if pending else status, str(exc))

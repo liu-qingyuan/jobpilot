@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 from flask import Flask, abort, g, redirect, render_template, request, session, url_for
 
-from . import jobsdb_apply, ledger, storage
+from . import jobsdb_apply, jobsdb_delivery, ledger, storage
 from .facts import grouped_facts
 
 
@@ -225,11 +225,12 @@ def create_app(data_dir: Path) -> Flask:
                     abort(400, "该平台不支持投递")
                 resume, answers = delivery_materials(directory)
                 target = row["platform_job_id"]
-                result = jobsdb_apply.run_delivery(
-                    writer, platform=row["channel"], platform_job_id=target,
-                    resume_bytes=lambda: jobsdb_apply.read_resume(resume),
-                    answers=answers, filename=resume.name, source=jobsdb_apply.JobsDBSource(target),
-                )
+                with jobsdb_delivery.JobsDBSource(target, directory) as source:
+                    result = jobsdb_apply.run_delivery(
+                        writer, platform=row["channel"], platform_job_id=target,
+                        resume_bytes=lambda: jobsdb_apply.read_resume(resume),
+                        answers=answers, filename=resume.name, source=source,
+                    )
         except jobsdb_apply.RunLocked as exc:
             abort(409, str(exc))
         return vacancy(alias_id, result=result)
