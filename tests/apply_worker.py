@@ -7,7 +7,7 @@ from contextlib import closing
 from pathlib import Path
 
 from jobpilot import ledger, storage
-from jobpilot.jobsdb_apply import Facts, run_delivery, run_lock
+from jobpilot.jobsdb_apply import Facts, Review, run_delivery, run_lock
 
 JOB = "12345678"
 URL = "https://hk.jobsdb.com/job/" + JOB
@@ -60,7 +60,7 @@ class Source:
         return value
 
     def review(self, filename):
-        return int(filename == FILE), self.selected
+        return Review(int(filename == FILE), self.selected, "review_radio")
 
     def submit(self):
         self.action("apply")

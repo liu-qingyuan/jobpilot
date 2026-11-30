@@ -13,7 +13,7 @@ from urllib.parse import urljoin, urlsplit
 from playwright.sync_api import TimeoutError as BrowserTimeout, sync_playwright
 
 from . import jobsdb_chrome
-from .jobsdb_apply import DeliveryStopped, Facts, job_id, read_resume
+from .jobsdb_apply import DeliveryStopped, Facts, Review, job_id, read_resume
 from .jobsdb_live import LOGIN, Page
 
 DOC = 'input[type="radio"]:is([name="document-select"],[name^="document-select-"])'
@@ -83,6 +83,7 @@ class JobsDBSource:
         self._answers = {}
         self._inline = False
         self._observed_documents = []
+        self._document_selection = ''
         self._jd = ''
 
     def __enter__(self):
@@ -350,6 +351,17 @@ class JobsDBSource:
         self._answers = selected
         return selected
 
+    def _review_documents(self, filename):
+        count = self.page.get_by_text(filename, exact=True).filter(visible=True).count()
+        # 上传摘要直接给出文件名；同时检查可见文本里单列的其他简历文件。
+        uploads = self.page.locator('[data-testid$="-upload"]:visible').all_inner_texts()
+        file_labels = self.page.get_by_text(re.compile(r'\.(?:pdf|docx?|rtf|txt)$', re.I))
+        visible_names = uploads + file_labels.filter(visible=True).all_inner_texts()
+        other_files = tuple(sorted({name.strip() for name in visible_names if name.strip() != filename}))
+        if self.page.locator(DOC).count():
+            return Review(count, self._checked(), 'review_radio', other_files)
+        return Review(count, self._document_selection, 'choose_documents', other_files)
+
     def review(self, filename):
         for _ in range(5):
             self._wait_form()
@@ -360,14 +372,14 @@ class JobsDBSource:
             if self._final().count():
                 if step != REVIEW or urlsplit(self.page.url).path.rstrip('/') != f'/job/{self.number}/apply/review':
                     raise DeliveryStopped('提交按钮出现在未识别的步骤')
-                count = self.page.get_by_text(filename, exact=True).filter(visible=True).count()
-                return count, self._checked()
+                return self._review_documents(filename)
             if step == DOCUMENTS:
                 self._check_inline_answers()
                 cover = self.page.get_by_role('radio', name="Don't include a cover letter", exact=True)
                 if cover.count() == 1:
                     self._editable()
                     cover.check()
+                self._document_selection = self._checked()
             elif EMPLOYER.fullmatch(step):
                 if self._question_facts() != (self._schema, self._answers):
                     raise DeliveryStopped('问卷或选值已变化')

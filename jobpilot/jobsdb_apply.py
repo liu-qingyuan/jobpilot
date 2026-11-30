@@ -80,6 +80,14 @@ class Facts:
     question_schema: dict = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class Review:
+    filename_count: int
+    selected: str
+    source: str
+    other_filenames: tuple[str, ...] = ()
+
+
 class DeliverySource(Protocol):
     """observe 返回同岗事实。allow_submit 控制是否进入申请占位。"""
 
@@ -98,8 +106,8 @@ class DeliverySource(Protocol):
     def answer(self, answers):
         raise NotImplementedError
 
-    def review(self, filename) -> tuple[int, str]:
-        """返回文件名出现次数与实际选中的文档编号。"""
+    def review(self, filename) -> Review:
+        """核对复核页文件名，并标明确认值来自哪一页。"""
         raise NotImplementedError
 
     def submit(self):
@@ -124,14 +132,18 @@ def _new_document(before, after, filename):
     return value, ""
 
 
+def _review_matches(count, confirmed, expected, other_filenames):
+    return count == 1 and confirmed == expected and not other_filenames
+
+
 def judge_upload(before_options, after_options, expected_filename, selected_value,
-                 review_filename_occurrences, review_selected_value):
+                 review_filename_occurrences, review_selected_value, other_filenames=()):
     value, reason = _new_document(before_options, after_options, expected_filename)
     if reason:
         return None, reason
     if value != selected_value:
         return None, "未选中新上传的文档"
-    if review_filename_occurrences != 1 or review_selected_value != value:
+    if not _review_matches(review_filename_occurrences, review_selected_value, value, other_filenames):
         return None, "复核页文件不匹配"
     return {"platform_ref": value, "filename": expected_filename}, ""
 
@@ -250,6 +262,12 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
                 raise _Stopped("问卷选值已变化")
             return current, data
 
+        def verify_existing_review(upload):
+            review = source.review(upload.get("filename", filename))
+            if not _review_matches(review.filename_count, review.selected, upload["platform_ref"],
+                                   review.other_filenames):
+                raise _Stopped("复核页文件不匹配")
+
         details = {}
         upload = state["evidence"].get("upload")
         if upload is None:
@@ -263,12 +281,14 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
             after = after_facts.options
             value, _ = _new_document(before, after, filename)
             selected = source.select_document(value) if value else None
-            count, review_selected = None, None
-            if value and selected == value:
-                count, review_selected = source.review(filename)
-            upload, reason = judge_upload(before, after, filename, selected, count, review_selected)
+            review = source.review(filename) if value and selected == value else None
+            count = review.filename_count if review else None
+            confirmed = review.selected if review else None
+            other_filenames = review.other_filenames if review else ()
+            upload, reason = judge_upload(before, after, filename, selected, count, confirmed, other_filenames)
             details["review"] = dict(new_document=value, selected=selected, filename_count=count,
-                                     review_selected=review_selected, judge_upload=upload, reason=reason)
+                                     review_selected=confirmed, review_source=review.source if review else None,
+                                     other_filenames=other_filenames, judge_upload=upload, reason=reason)
             if reason:
                 return dict(result("UNKNOWN", reason), **details)
             ledger.record_evidence(conn, **key, step="upload", evidence=upload, now=now)
@@ -279,16 +299,14 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
             if selected != upload["platform_ref"]:
                 raise _Stopped("未选中已取证文档")
 
-            if not source.allow_submit and source.review(upload.get("filename", filename)) != (1, selected):
-                raise _Stopped("复核页文件不匹配")
+            if not source.allow_submit:
+                verify_existing_review(upload)
 
         if not source.allow_submit:
             return dict(result("STOPPED", "已到复核页，等待提交批准"), **details)
 
         claim_and_verify("apply")
-        review_name = upload.get("filename", filename)
-        if source.review(review_name) != (1, upload["platform_ref"]):
-            raise _Stopped("复核页文件不匹配")
+        verify_existing_review(upload)
         source.submit()
         url, text = source.success_page()
         evidence, reason = judge_submit(url, platform_job_id, text)

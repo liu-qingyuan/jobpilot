@@ -33,6 +33,11 @@ def test_upload_unknown(after, count, review, reason):
     assert judge_upload([], after, FILE, "doc1", count, review) == (None, reason)
 
 
+def test_filename_cannot_be_the_selected_platform_id():
+    assert judge_upload([], [dict(DOC, value=FILE)], FILE, FILE, 1, FILE) == (
+        None, "缺少平台文档编号")
+
+
 def test_upload_evidence():
     evidence, reason = judge_upload([], [DOC], FILE, "doc1", 1, "doc1")
     assert evidence["platform_ref"] == "doc1" and not reason

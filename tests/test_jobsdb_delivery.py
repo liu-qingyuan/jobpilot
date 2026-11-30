@@ -21,7 +21,7 @@ Q = 'questionnaire.q1'
 
 
 class Form:
-    def __init__(self, *, landing=None, question=False, review_id='new', timeout=False):
+    def __init__(self, *, landing=None, question=False, review_id='new', review_files=(CV,), timeout=False):
         self.url = 'about:blank'
         self.landing = landing or URL + '/apply'
         self.steps = [live.DOCUMENTS, live.PROFILE, live.REVIEW]
@@ -31,6 +31,7 @@ class Form:
         self.docs = [dict(name=CV, value='old')]
         self.selected = 'old'
         self.review_id = review_id
+        self.review_files = review_files
         self.timeout = timeout
         self.inline = False
         self.answer = ''
@@ -63,7 +64,10 @@ class Form:
             loc.get_by_role.side_effect = self.get_by_role
         elif selector == live.FILE:
             loc.locator.return_value.get_by_role.side_effect = self.get_by_role
+        elif selector == '[data-testid$="-upload"]:visible':
+            loc.all_inner_texts.return_value = list(self.review_files)
         elif selector == live.DOC:
+            loc.count.return_value = 0 if self.step == live.REVIEW and self.review_id is None else len(self.docs)
             loc.evaluate_all.return_value = self.docs.copy()
         elif selector == live.DOC + '[value="new"]':
             def check():
@@ -71,6 +75,7 @@ class Form:
                 self.actions.append('select new')
             loc.check.side_effect = check
         elif selector == live.DOC + ':checked':
+            loc.count.return_value = int(self.step != live.REVIEW or bool(self.review_id))
             loc.get_attribute.return_value = self.review_id if self.step == live.REVIEW else self.selected
         elif selector == live.QUESTIONS:
             loc.count.return_value = int(self.inline or self.step == 'Employer questions')
@@ -86,7 +91,9 @@ class Form:
     def get_by_text(self, text, **kwargs):
         loc = Mock()
         loc.count.return_value = 0
-        loc.filter.return_value.count.return_value = int(text == CV and self.step == live.REVIEW)
+        if hasattr(text, 'search'):
+            loc.filter.return_value.all_inner_texts.return_value = [f for f in self.review_files if text.search(f)]
+        loc.filter.return_value.count.return_value = self.review_files.count(text) if self.step == live.REVIEW else 0
         return loc
 
     def get_by_role(self, role, *, name, **kwargs):
@@ -168,13 +175,14 @@ def test_missing_answers_lists_entire_schema(tmp_path):
     assert not result['claims'] and not form.actions
 
 
-@pytest.mark.parametrize('review_id', ['old', 'new'])
+@pytest.mark.parametrize('review_id', ['old', 'new', ''])
 def test_verified_bytes_new_document_and_review(tmp_path, review_id):
     form = Form(question=True, review_id=review_id)
     result = deliver(tmp_path, form, {Q: 'No'})
     staged = tmp_path / 'upload' / (sha256(b'checked bytes').hexdigest()[:16] + '-' + CV)
     assert form.payload == dict(name=CV, buffer=staged.read_bytes(), mimeType='application/pdf')
     assert form.payload['buffer'] == b'checked bytes' and form.answer == 'No'
+    assert result['review']['review_source'] == 'review_radio'
     assert result['review']['review_selected'] == review_id
     assert result['review']['filename_count'] == 1
     assert result['claims'] == ['upload']
@@ -185,6 +193,28 @@ def test_verified_bytes_new_document_and_review(tmp_path, review_id):
         assert result['status'] == 'UNKNOWN' and result['evidence'] == {}
     assert form.actions == ['open chooser', 'upload', 'select new', 'Continue', 'Continue', 'Continue']
     assert form.url == URL + '/apply/review'
+
+
+@pytest.mark.parametrize('files,verified', [
+    ((CV,), True), (('other.docx',), False), ((CV, CV), False), ((CV, 'other.pdf'), False),
+    ((CV, 'another-attachment'), False),
+])
+def test_review_without_radios_uses_document_selection(tmp_path, files, verified):
+    form = Form(review_id=None, review_files=files)
+    result = deliver(tmp_path, form)
+    review = result['review']
+    assert review['review_source'] == 'choose_documents'
+    assert review['review_selected'] == review['new_document'] == 'new'
+    assert review['filename_count'] == files.count(CV)
+    assert result['claims'] == ['upload'] and form.url == URL + '/apply/review'
+    if verified:
+        assert result['reason'] == '已到复核页，等待提交批准'
+        assert result['status'] == 'STOPPED'
+        assert review['judge_upload'] == result['evidence']['upload'] == {
+            'platform_ref': 'new', 'filename': CV}
+    else:
+        assert result['status'] == 'UNKNOWN' and result['evidence'] == {}
+        assert review['judge_upload'] is None and review['reason'] == '复核页文件不匹配'
 
 
 def test_timeout_reports_no_new_document_and_never_retries(tmp_path):
