@@ -13,8 +13,9 @@
     </div>
     <span class="badge {{ job.tone }}">{{ job.status }}</span>
   </div>
-  <section class="panel job-summary" aria-label="岗位说明（示例摘要）">
-    <h2>岗位说明（示例摘要）</h2>
+  {% set summary_label = '岗位说明（摘要）' if is_live else '岗位说明（示例摘要）' %}
+  <section class="panel job-summary" aria-label="{{ summary_label }}">
+    <h2>{{ summary_label }}</h2>
     <p>{{ job.summary }}</p>
   </section>
   <div class="detail-layout">
@@ -67,7 +68,11 @@
         <summary>高级 · 岗位细节</summary>
         <dl id="job-facts">
           <dt>来源</dt><dd>{{ job.platform_name }} · {{ job.company }}</dd>
-          <dt>平台状态示例</dt><dd>{{ job.connection_example }}</dd>
+          {% if is_live %}
+            <dt>平台连接</dt><dd>已接入（登录与最终提交由命令行完成）</dd>
+          {% else %}
+            <dt>平台状态示例</dt><dd>{{ job.connection_example }}</dd>
+          {% endif %}
           <dt>所属列表</dt><dd>{{ job.list_name }}</dd>
           <dt>AI 匹配判断</dt><dd>{{ job.match_assessment }}</dd>
           <dt>简历版本</dt><dd>{{ job.resume_name }}</dd>

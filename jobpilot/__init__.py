@@ -26,9 +26,31 @@ JOB_ROWS = """
 """
 
 
-def job_view(row):
-    job = dict(row)
-    if job["has_reservation"] and not job["has_matching_receipt"]:
+def is_live_job(row):
+    return row["channel"] == "jobsdb" and re.fullmatch("[0-9]+", row["platform_job_id"]) is not None
+
+
+def job_view(row, state):
+    job = dict(row, ledger_status=state)
+    if state and "apply" in state["evidence"]:
+        if state["delivery"] == "已送达":
+            application_note = "已上传账户简历并提交一次申请。"
+            receipt = dict(progress="已送达", note="平台成功页与申请记录已核对。", tone="past")
+        else:
+            application_note = "已提交一次申请。"
+            receipt = dict(progress="未送达", note="本次未选简历。", tone="future")
+        job.update(status="已提交", tone="done", next_step="申请已提交；回执以平台申请记录为准。",
+                   step_updates={4: dict(progress="已提交", note=application_note, tone="past"), 5: receipt})
+    elif state and state["needs_verification"]:
+        job.update(status="结果未明别重试", tone="violet", next_step="到 JobsDB 核对该步，避免重复投递。",
+                   step_updates={4: dict(progress="结果未明", note="请到 JobsDB 核对，不要重复投递。", tone="current")})
+    elif state and "upload" in state["evidence"]:
+        job.update(status="已上传", tone="waiting", next_step="简历已上传，等待提交批准。",
+                   step_updates={
+                       4: dict(progress="已上传", note="等待提交批准。", tone="past"),
+                       5: dict(progress="未开始", note="等待申请记录。", tone="future"),
+                   })
+    elif job["has_reservation"] and not job["has_matching_receipt"]:
         job.update(status="结果不明别重试", tone="violet", next_step=job["verification_step"])
     elif job["completion_evidence"]:
         goal = job["current_goal"]
@@ -46,15 +68,29 @@ def job_view(row):
 
 
 def read_todos(db):
-    return db.execute("""
+    pending = db.execute("""
+        SELECT 'jobsdb-claim-' || a.id || '-' || c.step AS id, a.id AS alias_id,
+               CASE c.step WHEN 'upload' THEN '上传结果核对' ELSE '申请结果核对' END AS label,
+               '已有占位但没有证据，请到 JobsDB 核对，不要重复投递。' AS prompt,
+               '查看岗位' AS link_text, v.company, v.title, p.name AS platform_name
+        FROM claim AS c
+        JOIN vacancy_alias AS a ON a.channel = c.platform AND a.platform_job_id = c.platform_job_id
+        JOIN vacancy AS v ON v.id = a.vacancy_id
+        JOIN platform AS p ON p.id = a.channel
+        WHERE c.platform = 'jobsdb' AND c.evidence_json IS NULL
+        ORDER BY a.id, c.step
+    """).fetchall()
+    samples = db.execute("""
         SELECT t.id, t.alias_id, t.platform_id, t.label, t.prompt, t.link_text,
                v.company, v.title, p.name AS platform_name
         FROM todo AS t
         LEFT JOIN vacancy_alias AS a ON a.id = t.alias_id
         LEFT JOIN vacancy AS v ON v.id = a.vacancy_id
         JOIN platform AS p ON p.id = COALESCE(a.channel, t.platform_id)
+        WHERE t.id <> 'jobsdb-login'
         ORDER BY t.priority, t.id
     """).fetchall()
+    return pending + samples
 
 
 def delivery_materials(directory):
@@ -146,16 +182,19 @@ def create_app(data_dir: Path) -> Flask:
     @app.get("/")
     def home():
         platforms = db().execute("SELECT * FROM platform ORDER BY id").fetchall()
-        job_counts = Counter()
+        live_counts = Counter()
+        sample_counts = Counter()
         followup_counts = Counter()
         for row in db().execute(JOB_ROWS):
-            job = job_view(row)
-            job_counts[job["channel"]] += 1
-            if job["status"] != "已完成" and job["list_name"] != "简历不匹配":
+            job = job_view(row, job_status(row))
+            counts = live_counts if is_live_job(row) else sample_counts
+            counts[job["channel"]] += 1
+            needs_followup = job["status"] != "已提交" and (job["tone"] != "done" or job["verification_step"])
+            if needs_followup and job["list_name"] != "简历不匹配":
                 followup_counts[job["channel"]] += 1
         return render_template(
             "home.html", platforms=platforms, todo_count=len(read_todos(db())),
-            job_counts=job_counts, followup_counts=followup_counts,
+            live_counts=live_counts, sample_counts=sample_counts, followup_counts=followup_counts,
             profile_facts=grouped_facts(db()),
         )
 
@@ -179,18 +218,16 @@ def create_app(data_dir: Path) -> Flask:
         ).fetchall()
         jobs_by_list = defaultdict(list)
         for row in rows:
-            job = job_view(row)
-            job["ledger_status"] = job_status(row)
+            job = job_view(row, job_status(row))
             jobs_by_list[row["list_name"]].append(job)
         groups = [(entry["name"], jobs_by_list[entry["name"]]) for entry in lists]
-        login_todo = next((todo for todo in read_todos(db()) if todo["platform_id"] == channel), None)
         settings = ledger.status(db(), platform=channel, platform_job_id=None)
         documents = db().execute("""
             SELECT id, name, is_default, is_public, updated_at FROM jobsdb_document
             ORDER BY is_default DESC, name, id
         """).fetchall() if channel == "jobsdb" else []
         return render_template(
-            "platform.html", platform=platform, groups=groups, count=len(rows), login_todo=login_todo,
+            "platform.html", platform=platform, groups=groups, count=len(rows), live_count=sum(map(is_live_job, rows)),
             authorizations=settings["authorizations"], documents=documents,
         )
 
@@ -245,16 +282,18 @@ def create_app(data_dir: Path) -> Flask:
         row = db().execute(JOB_ROWS + "WHERE a.id = ?", (alias_id,)).fetchone()
         if row is None:
             abort(404)
-        job = job_view(row)
+        job = job_view(row, job_status(row))
         steps = db().execute("""
             SELECT position, progress, note, tone
             FROM vacancy_step
             WHERE alias_id = ?
             ORDER BY position
-        """, (alias_id,)).fetchall()
+        """, (alias_id,))
+        updates = job.get("step_updates", {})
+        steps = [dict(step, **updates.get(step["position"], {})) for step in steps]
         labels = ("发现", "匹配", "备料", job["contact_label"], "回执")
-        job["ledger_status"] = job_status(row)
-        return render_template("vacancy.html", job=job, steps=steps, labels=labels, result=result)
+        return render_template("vacancy.html", job=job, steps=steps, labels=labels, result=result,
+                               is_live=is_live_job(row))
 
     @app.get("/inbox")
     def inbox():

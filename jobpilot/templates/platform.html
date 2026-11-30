@@ -3,12 +3,9 @@
 {% block content %}
   <p class="crumb"><a href="{{ url_for('home') }}">工作台</a> ／ {{ platform.name }}</p>
   <h1>{{ platform.name }}</h1>
-  {% if login_todo is not none %}
-    <p><a href="{{ url_for('inbox', _anchor=login_todo.id) }}">查看登录待办</a></p>
-  {% endif %}
   <div class="platform-layout">
     <div class="job-groups">
-      <p class="meta">{{ count }} 个岗位</p>
+      <p class="meta">{{ count }} 个岗位{% if platform.id == 'jobsdb' %}（{{ live_count }} 真实 · {{ count - live_count }} 样本）{% endif %}</p>
       {% for name, jobs in groups %}
         <section class="panel" aria-label="{{ name }}">
           <div class="panel-head">
@@ -56,17 +53,25 @@
     </div>
     <aside class="panel settings" aria-labelledby="settings-heading">
       <h2 id="settings-heading">平台设置</h2>
-      <p class="meta">未接入，仅浏览本地样本。</p>
+      <p class="meta">{% if platform.id == 'jobsdb' %}真实数据（登录与投递由命令行完成）{% else %}本地样本（未接入）{% endif %}</p>
       <dl>
-        <dt>连接示例</dt><dd>{{ platform.connection_example }}</dd>
+        {% if platform.id == 'jobsdb' %}
+          <dt>连接</dt><dd>已接入</dd>
+        {% else %}
+          <dt>连接示例</dt><dd>{{ platform.connection_example }}</dd>
+        {% endif %}
         <dt>允许动作</dt><dd>{{ platform.supported_actions }}</dd>
         <dt>限制</dt><dd>{{ platform.restricted_actions }}</dd>
-        <dt>预算（示例）</dt><dd>{{ platform.budget_example }}</dd>
-        <dt>简历版本</dt><dd>{{ platform.resume_name }}</dd>
-        <dt>AI 预筛</dt><dd>开（示例，只读）</dd>
-        <dt>AI 自动投递</dt><dd>{{ platform.automatic_application }}</dd>
+        {% if platform.id != 'jobsdb' %}
+          <dt>预算（示例）</dt><dd>{{ platform.budget_example }}</dd>
+          <dt>简历版本</dt><dd>{{ platform.resume_name }}</dd>
+          <dt>AI 预筛</dt><dd>开（示例，只读）</dd>
+          <dt>AI 自动投递</dt><dd>{{ platform.automatic_application }}</dd>
+        {% endif %}
       </dl>
-      <p class="meta settings-note">预筛结果为预置样本，预算数字仅供展示。</p>
+      {% if platform.id != 'jobsdb' %}
+        <p class="meta settings-note">预筛结果为预置样本，预算数字仅供展示。</p>
+      {% endif %}
       <dl class="authorization">
         {% for action, auth in authorizations.items() %}
           <dt>{{ {'upload': '上传', 'apply': '提交'}.get(action, action) }}</dt>

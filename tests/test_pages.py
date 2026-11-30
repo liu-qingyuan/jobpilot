@@ -10,7 +10,7 @@ from xml.etree.ElementTree import TreeBuilder
 import pytest
 
 from apply_worker import ANSWERS, FILE, JOB, Source
-from jobpilot import create_app, jobsdb_apply, jobsdb_apply_cli, jobsdb_delivery, ledger, storage
+from jobpilot import create_app, jobsdb_apply, jobsdb_apply_cli, jobsdb_delivery, jobsdb_live, ledger, storage
 
 
 class PageParser(HTMLParser):
@@ -75,7 +75,6 @@ def issue_5_client(client, sample_data):
 @pytest.fixture
 def issue_3_client(client, sample_data):
     remove_sample_jobs(sample_data, ("boss-tide", "jobsdb-field", *PLATFORM_BROWSING_ALIASES))
-    sample_data.execute("DELETE FROM todo WHERE id = 'jobsdb-login'")
     return client
 
 
@@ -113,18 +112,19 @@ def test_home_shows_three_platform_links_and_a_disabled_website_card(client):
     home = page(client, "/")
     *platforms, website = home.findall(".//ul[@class='platform-cards']/li")
     assert len(platforms) == 3
-    for card, (channel, name, connection, capability, total, followups) in zip(platforms, (
-        ("boss", "Boss 直聘", "已连接", "文字首联", 3, 2),
-        ("jobsdb", "JobsDB", "需要你登录", "单岗申请", 3, 1),
-        ("offertoday", "OfferToday", "只读可用", "读取公开岗位", 1, 1),
+    assert "JobsDB 已接入真实岗位与投递；Boss 与 OfferToday 仍为本地样本。" in visible_text(home)
+    for card, (channel, name, connection, capability, counts) in zip(platforms, (
+        ("boss", "Boss 直聘", "本地样本", "文字首联", "3 个样本岗位 · 2 个待跟进"),
+        ("jobsdb", "JobsDB", "真实数据 · 登录与投递由命令行完成", "单岗申请", "0 个真实岗位 · 3 个样本岗位 · 2 个待跟进"),
+        ("offertoday", "OfferToday", "本地样本", "读取公开岗位", "1 个样本岗位 · 1 个待跟进"),
     ), strict=True):
         link = card.find("./a")
         assert visible_text(link.find("h2")) == name
         assert link.attrib["href"] == f"/platforms/{channel}"
         assert visible_text(page(client, link.attrib["href"]).find(".//h1")) == name
-        assert f"连接示例 · {connection}" in visible_text(link)
+        assert connection in visible_text(link)
         assert capability in visible_text(link)
-        assert f"{total} 个岗位 · {followups} 个待跟进" in visible_text(link)
+        assert visible_text(link.find("./p[@class='platform-stats']")) == counts
 
     disabled = website.find("./article[@class='panel platform-card platform-card-disabled']")
     assert disabled is not None
@@ -162,7 +162,7 @@ def test_followup_counts_exclude_completed_or_mismatched_jobs(
 
     cards = page(issue_5_client, "/").findall(".//ul[@class='platform-cards']/li/a")
     for card, total, followup in zip(cards, (2, 2, 1), followups, strict=True):
-        assert f"{total} 个岗位 · {followup} 个待跟进" in visible_text(card)
+        assert f"{total} 个样本岗位 · {followup} 个待跟进" in visible_text(card)
 
 
 @pytest.mark.parametrize("channel, expected", [
@@ -209,20 +209,17 @@ def test_platform_shows_its_supported_lists_counts_and_linked_rows(client, chann
     ("boss", "已连接", ("读取岗位", "文字首联", "双方互相打过招呼后发送简历"),
      ("正式申请不支持",), ("读取 20 个／已用 3", "文字首联 10 次／已用 2", "简历发送 5 次／已用 0"),
      "示例简历 · 第一版", "未启用（只读）"),
-    ("jobsdb", "需要你登录", ("读取岗位", "单岗申请（内含简历）"),
-     ("打招呼", "独立发送简历", "不支持"), ("读取 20 个／已用 2", "投递 3 次／已用 1"),
-     "示例简历 · 第一版", "未启用（只读）"),
     ("offertoday", "只读可用", ("读取公开岗位",),
      ("首联", "简历发送", "申请", "关闭"), ("读取 20 个／已用 1", "外发 0 次"),
      "不适用", "不可用"),
-], ids=["boss", "jobsdb", "offertoday"])
+], ids=["boss", "offertoday"])
 def test_platform_settings_show_read_only_examples(
     client, channel, connection, supported, restricted, budget, resume, auto,
 ):
     listing = page(client, f"/platforms/{channel}")
     panel = listing.find(".//aside[@class='panel settings']")
     rendered = visible_text(panel)
-    assert "未接入" in rendered and "仅浏览本地样本" in rendered
+    assert "本地样本（未接入）" in rendered
     assert "预置" in rendered
     assert not any(label in rendered for label in ("阈值", "%", "≥"))
     assert panel.findall(".//a") == []
@@ -234,6 +231,18 @@ def test_platform_settings_show_read_only_examples(
     assert fields["简历版本"] == resume
     assert fields["AI 预筛"] == "开（示例，只读）"
     assert fields["AI 自动投递"] == auto
+
+
+def test_jobsdb_settings_show_real_capabilities_and_no_sample_settings(client):
+    listing = page(client, "/platforms/jobsdb")
+    panel = listing.find(".//aside[@class='panel settings']")
+    assert "真实数据（登录与投递由命令行完成）" in visible_text(panel)
+    assert definition_values(panel.find("./dl")) == {
+        "连接": "已接入", "允许动作": "读取岗位、单岗申请（内含简历）", "限制": "打招呼和独立发送简历不支持",
+    }
+    assert listing.find(".//a[.='查看登录待办']") is None
+    assert panel.find(".//form[@action='/platforms/jobsdb/authorization']") is not None
+    assert panel.find(".//section[@aria-label='平台简历库']") is not None
 
 
 @pytest.mark.parametrize("channel, list_name, company, title, status, contact_label", [
@@ -330,8 +339,8 @@ def test_home_shows_two_jobs_and_one_todo(issue_3_client):
     home = page(issue_3_client, "/")
     boss, jobsdb, offertoday = home.findall(".//ul[@class='platform-cards']/li/a")
     assert [visible_text(card.find("h2")) for card in (boss, jobsdb)] == ["Boss 直聘", "JobsDB"]
-    assert all("1 个岗位" in visible_text(card) for card in (boss, jobsdb))
-    assert "0 个岗位" in visible_text(offertoday)
+    assert all("1 个样本岗位" in visible_text(card) for card in (boss, jobsdb))
+    assert "0 个样本岗位" in visible_text(offertoday)
     reminder = home.find(".//aside[@class='reminder']")
     assert "有 1 件事等你处理" in visible_text(reminder)
     assert visible_text(reminder.find("a")) == "去待处理"
@@ -453,10 +462,10 @@ def test_todo_opens_the_same_jobsdb_alias_as_the_platform_row(issue_3_client):
     assert visible_text(page(client, details_link.attrib["href"]).find(".//h1")) == "产品设计师"
 
 
-def test_home_reminder_opens_four_ordered_todos_with_their_recorded_targets(client):
+def test_home_reminder_opens_ordered_sample_todos_with_their_recorded_targets(client):
     home = page(client, "/")
     reminder = home.find(".//aside[@class='reminder']")
-    assert visible_text(reminder.find("p")) == "有 4 件事等你处理"
+    assert visible_text(reminder.find("p")) == "有 3 件事等你处理"
     inbox_link = reminder.find("a")
     assert inbox_link.attrib["href"] == "/inbox"
     inbox = page(client, inbox_link.attrib["href"])
@@ -464,7 +473,6 @@ def test_home_reminder_opens_four_ordered_todos_with_their_recorded_targets(clie
     tickets = inbox.findall(".//article[@class='panel ticket']")
     expected = [
         ("首联结果核对", "Boss 直聘", "汀岸科技（示例）", "数据分析师", "查看核对线索"),
-        ("平台登录", "JobsDB", None, "JobsDB", "回到 JobsDB"),
         ("材料确认", "JobsDB", "松间设计（示例）", "产品设计师", "查看材料"),
         ("附件核对", "JobsDB", "禾序研究（示例）", "运营分析师", "核对附件"),
     ]
@@ -481,10 +489,6 @@ def test_home_reminder_opens_four_ordered_todos_with_their_recorded_targets(clie
         path = link.attrib["href"]
         target = page(client, path)
         assert visible_text(target.find(".//h1")) == title
-        if company is None:
-            assert path == platform_path
-            continue
-
         assert visible_text(ticket.find(".//p[@class='meta']")) == f"{company} · {platform}"
         listing = page(client, platform_path)
         row = next(row for row in listing.findall(".//a[@class='job']")
@@ -496,32 +500,24 @@ def test_home_reminder_opens_four_ordered_todos_with_their_recorded_targets(clie
         assert returned.find(f".//a[@class='job'][@href='{path}']") is not None
 
 
-def test_jobsdb_platform_links_back_to_its_login_ticket_only_while_it_exists(client, sample_data):
-    platform_path = "/platforms/jobsdb"
-    listing = page(client, platform_path)
-    back, = listing.findall(".//a[.='查看登录待办']")
-    path, fragment = back.attrib["href"].split("#")
-    assert path == "/inbox"
-    inbox = page(client, path)
-    tickets = inbox.findall(".//article[@class='panel ticket']")
-    assert inbox.find(f".//*[@id='{fragment}']") is tickets[1]
-    login = tickets[1]
-    assert visible_text(login.find(".//span")) == "平台登录"
-    assert visible_text(login.find(".//h2")) == "JobsDB"
-    assert login.find(".//a[.='回到 JobsDB']").attrib["href"] == platform_path
-    for other in ("/platforms/boss", "/platforms/offertoday"):
-        assert page(client, other).find(".//a[.='查看登录待办']") is None
-
-    sample_data.execute("DELETE FROM todo WHERE id = ?", (fragment,))
-    remaining = page(client, path).findall(".//article[@class='panel ticket']")
+def test_old_jobsdb_login_todo_is_hidden_without_removing_it_from_the_database(client, sample_data):
+    sql = "SELECT id FROM todo WHERE id = 'jobsdb-login'"
+    assert sample_data.execute(sql).fetchone() is None
+    sample_data.execute("""
+        INSERT INTO todo (id, priority, platform_id, label, prompt, link_text)
+        VALUES ('jobsdb-login', 20, 'jobsdb', '平台登录', '请登录。', '回到 JobsDB')
+    """)
+    remaining = page(client, "/inbox").findall(".//article[@class='panel ticket']")
     assert [visible_text(ticket.find(".//span")) for ticket in remaining] == [
         "首联结果核对", "材料确认", "附件核对",
     ]
     reminder = page(client, "/").find(".//aside[@class='reminder']")
     assert visible_text(reminder.find("p")) == "有 3 件事等你处理"
-    listing = page(client, platform_path)
-    assert listing.find(".//a[.='查看登录待办']") is None
-    assert listing.find(f".//a[@href='{back.attrib['href']}']") is None
+    for channel in ("jobsdb", "boss", "offertoday"):
+        listing = page(client, f"/platforms/{channel}")
+        assert listing.find(".//a[.='查看登录待办']") is None
+        assert listing.find(".//a[@href='/inbox#jobsdb-login']") is None
+    assert sample_data.execute(sql).fetchone() == ("jobsdb-login",)
 
 
 @pytest.mark.parametrize("alias, company, title, group, status, summary, next_step, match, material, hint", [
@@ -625,9 +621,9 @@ def test_shared_vacancy_keeps_both_platform_aliases_and_the_todos_chosen_target(
     for alias in ("jobsdb", "boss"):
         sample_data.execute("UPDATE todo SET alias_id = ? WHERE id = 'cedar-material'", (f"{alias}-cedar",))
         reminder = page(client, "/").find(".//aside[@class='reminder']")
-        assert visible_text(reminder.find("p")) == "有 4 件事等你处理"
+        assert visible_text(reminder.find("p")) == "有 3 件事等你处理"
         inbox = page(client, reminder.find("a").attrib["href"])
-        assert len(inbox.findall(".//article[@class='panel ticket']")) == 4
+        assert len(inbox.findall(".//article[@class='panel ticket']")) == 3
         target = inbox.find(".//article[@id='cedar-material']/a").attrib["href"]
         assert target == aliases[alias]
         assert visible_text(page(client, target).find(".//h1")) == "产品设计师"
@@ -826,12 +822,12 @@ def test_evidence_samples_are_available_after_start_and_restart(data_dir, versio
         cards = home.findall(".//ul[@class='platform-cards']/li/a")
         assert len(cards) == 3
         for card, total in zip(cards, (3, 3, 1), strict=True):
-            assert f"{total} 个岗位" in visible_text(card)
-        assert "有 4 件事等你处理" in visible_text(home.find(".//aside[@class='reminder']"))
+            assert f"{total} 个样本岗位" in visible_text(card)
+        assert "有 3 件事等你处理" in visible_text(home.find(".//aside[@class='reminder']"))
         tickets = page(client, "/inbox").findall(".//article[@class='panel ticket']")
-        assert len(tickets) == 4
+        assert len(tickets) == 3
         if version:
-            assert "已有材料核对提示。" in visible_text(tickets[2])
+            assert "已有材料核对提示。" in visible_text(tickets[1])
         for channel, original_id, original_title, other_ids in (
             ("boss", "boss-shio", "数据运营（已有账本）" if version else "数据运营", ("boss-tide", "boss-kita")),
             ("jobsdb", "jobsdb-cedar", "产品设计师", ("jobsdb-field", "jobsdb-naze")),
@@ -918,6 +914,134 @@ def test_navigation_assets_and_forms_stay_local(client):
 PLATFORM = "/platforms/jobsdb"
 VACANCY = "/vacancies/jobsdb-cedar"
 AUTH = {"action": "upload", "max_outbound": "5", "expires_at": "2099-12-31"}
+
+
+@pytest.fixture
+def live_job(sample_data):
+    job = jobsdb_live.Job(JOB, f"https://hk.jobsdb.com/job/{JOB}", "数据分析师", "招聘公司", "香港", "岗位要求")
+    assert jobsdb_live.save_job(sample_data, job)
+    sample_data.row_factory = sqlite3.Row
+    for action in ("upload", "apply"):
+        ledger.set_authorization(sample_data, platform="jobsdb", action=action, max_outbound=3, expires_at=4102444800)
+    return f"/vacancies/jobsdb-{JOB}"
+
+
+def test_jobsdb_live_and_sample_counts_are_derived_from_aliases(client, sample_data, live_job):
+    sample_data.execute("UPDATE vacancy_alias SET platform_job_id=? WHERE id='boss-shio'", (JOB,))
+    cards = page(client, "/").findall(".//p[@class='platform-stats']")
+    assert [visible_text(card) for card in cards[:3]] == [
+        "3 个样本岗位 · 2 个待跟进",
+        "1 个真实岗位 · 3 个样本岗位 · 3 个待跟进",
+        "1 个样本岗位 · 1 个待跟进",
+    ]
+    listing = page(client, PLATFORM)
+    assert visible_text(listing.find(".//div[@class='job-groups']/p")) == "4 个岗位（1 真实 · 3 样本）"
+    detail = page(client, live_job)
+    assert detail.find(".//section[@aria-label='岗位说明（摘要）']") is not None
+    assert detail_facts(detail)["平台连接"] == "已接入（登录与最终提交由命令行完成）"
+
+
+def test_jobsdb_submission_updates_the_row_and_timeline_from_evidence(client, sample_data, live_job):
+    for step, ref in (("upload", "doc1"), ("apply", "application1")):
+        ledger.claim_step(sample_data, platform="jobsdb", platform_job_id=JOB, step=step, material_sha256="ab" * 32)
+        ledger.record_evidence(sample_data, platform="jobsdb", platform_job_id=JOB, step=step,
+                               evidence={"platform_ref": ref})
+
+    detail = page(client, live_job)
+    row = page(client, PLATFORM).find(f".//a[@class='job'][@href='{live_job}']")
+    for badge in (row.find(".//div[@class='job-action']/span"), detail.find(".//div[@class='detail-heading']/span")):
+        assert (visible_text(badge), badge.get("class")) == ("已提交", "badge done")
+    for next_step in (row.find(".//div[@class='job-action']/p"), detail.find(".//aside[@class='panel next-step']/p")):
+        assert visible_text(next_step) == "申请已提交；回执以平台申请记录为准。"
+
+    steps = detail.findall(".//section[@class='panel timeline']/ol/li")
+    assert [(visible_text(step.find(".//small")), visible_text(step.find("./p")), step.get("class"))
+            for step in steps] == [
+        ("已发现", "已读取岗位详情。", "past"),
+        ("未开始", "等待本机预筛。", "future"),
+        ("未开始", "等待确认材料。", "future"),
+        ("已提交", "已上传账户简历并提交一次申请。", "past"),
+        ("已送达", "平台成功页与申请记录已核对。", "past"),
+    ]
+    assert [visible_text(step.find(".//strong")) for step in steps] == ["发现", "匹配", "备料", "申请", "回执"]
+    values = definition_values(detail.find(".//dl[@class='jobsdb-evidence']"))
+    assert [values[label] for label in ("简历", "申请", "送达")] == [
+        "已上传（平台编号 doc1）", "已提交（平台凭据 application1）", "已送达",
+    ]
+    stored_steps = sample_data.execute("SELECT progress FROM vacancy_step WHERE alias_id=? ORDER BY position",
+                                       (f"jobsdb-{JOB}",))
+    assert [row[0] for row in stored_steps] == ["已发现", "未开始", "未开始", "未开始", "未开始"]
+    assert page(client, "/inbox").find(f".//a[@href='{live_job}']") is None
+    stats = page(client, "/").find(f".//a[@href='{PLATFORM}']/p[@class='platform-stats']")
+    assert visible_text(stats) == "1 个真实岗位 · 3 个样本岗位 · 2 个待跟进"
+
+
+def test_jobsdb_legacy_apply_evidence_without_upload_does_not_show_delivery(client, sample_data, live_job):
+    sample_data.execute("INSERT INTO attempt VALUES ('jobsdb', ?, ?, 1)", (JOB, "ab" * 32))
+    sample_data.execute("INSERT INTO claim VALUES ('jobsdb', ?, 'apply', ?, 1)",
+                        (JOB, json.dumps({"platform_ref": "application1"})))
+    detail = page(client, live_job)
+    assert visible_text(detail.find(".//div[@class='detail-heading']/span")) == "已提交"
+    application, receipt = detail.findall(".//section[@class='panel timeline']/ol/li")[3:]
+    assert visible_text(application.find("./p")) == "已提交一次申请。"
+    assert visible_text(receipt.find(".//small")) == "未送达"
+    evidence = definition_values(detail.find(".//dl[@class='jobsdb-evidence']"))
+    assert evidence["送达"] == "未送达（本次未选简历）"
+
+
+def test_jobsdb_upload_evidence_replaces_a_sample_receipt_status(client, sample_data):
+    sample_data.row_factory = sqlite3.Row
+    ledger.set_authorization(sample_data, platform="jobsdb", action="upload", max_outbound=3, expires_at=4102444800)
+    target = dict(platform="jobsdb", platform_job_id="field-001", step="upload")
+    ledger.claim_step(sample_data, **target, material_sha256="ab" * 32)
+    ledger.record_evidence(sample_data, **target, evidence={"platform_ref": "doc1"})
+
+    detail = page(client, "/vacancies/jobsdb-field")
+    receipt = detail.find(".//section[@class='panel timeline']/ol/li[last()]")
+    assert visible_text(receipt.find(".//small")) == "未开始"
+    assert receipt.get("class") == "future"
+
+
+@pytest.mark.parametrize("pending", ["upload", None, "apply"], ids=["upload-pending", "uploaded", "apply-pending"])
+def test_jobsdb_pending_claims_appear_first_in_inbox_and_override_the_upload_badge(client, sample_data, live_job, pending):
+    target = dict(platform="jobsdb", platform_job_id=JOB)
+    ledger.claim_step(sample_data, **target, step="upload", material_sha256="ab" * 32)
+    if pending != "upload":
+        ledger.record_evidence(sample_data, **target, step="upload", evidence={"platform_ref": "doc1"})
+    if pending == "apply":
+        ledger.claim_step(sample_data, **target, step="apply", material_sha256="ab" * 32)
+
+    tickets = page(client, "/inbox").findall(".//article[@class='panel ticket']")
+    reminder = page(client, "/").find(".//aside[@class='reminder']/p")
+    samples = ["tide-contact", "cedar-material", "field-attachment"]
+    if pending:
+        ticket, *sample_tickets = tickets
+        assert visible_text(reminder) == "有 4 件事等你处理"
+        assert visible_text(ticket.find(".//span")) == {"upload": "上传结果核对", "apply": "申请结果核对"}[pending]
+        assert "已有占位但没有证据，请到 JobsDB 核对，不要重复投递" in visible_text(ticket.find("./p"))
+        assert visible_text(ticket.find("./a")) == "查看岗位"
+        assert ticket.find("./a").get("href") == live_job
+        badge = ("结果未明别重试", "badge violet")
+        next_step = "到 JobsDB 核对该步，避免重复投递。"
+        timeline = ("结果未明", "请到 JobsDB 核对，不要重复投递。", "current")
+    else:
+        sample_tickets = tickets
+        assert visible_text(reminder) == "有 3 件事等你处理"
+        badge = ("已上传", "badge waiting")
+        next_step = "简历已上传，等待提交批准。"
+        timeline = ("已上传", "等待提交批准。", "past")
+    assert [ticket.get("id") for ticket in sample_tickets] == samples
+
+    detail = page(client, live_job)
+    row = page(client, PLATFORM).find(f".//a[@class='job'][@href='{live_job}']/div[@class='job-action']")
+    for element in (row.find("./span"), detail.find(".//div[@class='detail-heading']/span")):
+        assert (visible_text(element), element.get("class")) == badge
+    assert visible_text(row.find("./p")) == next_step
+    assert visible_text(detail.find(".//aside[@class='panel next-step']/p")) == next_step
+    application, receipt = detail.findall(".//section[@class='panel timeline']/ol/li")[3:]
+    assert (visible_text(application.find(".//small")), visible_text(application.find("./p")),
+            application.get("class")) == timeline
+    assert visible_text(receipt.find(".//small")) == "未开始"
 
 
 def token(client, path):

@@ -2,11 +2,17 @@
 
 一个给个人求职者使用的本地工作台。首页是平台入口，每个平台有自己的岗位列表和设置。
 
-**当前阶段为 Phase 0（规格与原型）。** 七个虚构岗位展示岗位发现、AI 预筛、材料确认和回执核对。所有交互都在本地页面完成。
+JobsDB 已接入真实岗位读取、账户简历库同步和单岗投递。登录与最终提交通过命令行完成，工作台展示账本进度、授权和待核对事项。Boss 直聘与 OfferToday 提供本地样本，官网入口未配置。
 
-## 打开原型
+## 启动本地工作台
 
-双击 [prototype/index.html](prototype/index.html)，或在项目根目录执行 `open prototype/index.html`。无需安装、构建或启动服务。从首页选平台查看岗位与设置，点岗位查看时间线，或从「待处理」直接查看需要核对的事项。
+在项目根目录使用 Python 3.12 的虚拟环境启动，然后打开 <http://127.0.0.1:5055>。
+
+```sh
+./.venv/bin/python -m jobpilot --data-dir /tmp/jobpilot-live --port 5055
+```
+
+静态原型保留为设计参考，可用 `open prototype/index.html` 打开。
 
 ## 目录导航
 
@@ -18,4 +24,4 @@
 | 提醒方式、旧合同如何延续 | [通知](docs/notifications.md) · [迁移清单](docs/contracts-carried-over.md) |
 | 技术与实施顺序 | [技术选型](docs/adr/0001-python-stack.md) · [里程碑](docs/roadmap.md) |
 | 下个实施会话 | [交接说明](docs/handoff.md) |
-| 可点击页面 | [首页](prototype/index.html) · [Boss 直聘](prototype/boss.html) · [JobsDB](prototype/jobsdb.html) · [OfferToday](prototype/offertoday.html) · [岗位详情](prototype/vacancy.html) · [待处理](prototype/inbox.html) |
+| 原型设计参考 | [首页](prototype/index.html) · [Boss 直聘](prototype/boss.html) · [JobsDB](prototype/jobsdb.html) · [OfferToday](prototype/offertoday.html) · [岗位详情](prototype/vacancy.html) · [待处理](prototype/inbox.html) |

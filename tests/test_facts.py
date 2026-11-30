@@ -37,7 +37,7 @@ def test_migration_adds_fact_table(tmp_path, version):
         ]
         assert conn.execute("PRAGMA table_list(fact)").fetchone()["strict"] == 1
         assert conn.execute("SELECT count(*) FROM fact").fetchone()[0] == 0
-        assert conn.execute("SELECT count(*) FROM todo").fetchone()[0] == 4
+        assert conn.execute("SELECT count(*) FROM todo").fetchone()[0] == 3
 
 
 def test_reopen_v6_preserves_facts(tmp_path):

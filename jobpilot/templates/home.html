@@ -2,7 +2,7 @@
 {% set title = "工作台" %}
 {% block content %}
   <h1>求职工作台</h1>
-  <p class="meta">三平台均未接入，仅浏览本地样本。</p>
+  <p class="meta">JobsDB 已接入真实岗位与投递；Boss 与 OfferToday 仍为本地样本。</p>
   {% if todo_count %}
     <aside class="reminder">
       <p>有 {{ todo_count }} 件事等你处理</p>
@@ -14,10 +14,13 @@
       <li>
         <a class="panel platform-card" href="{{ url_for('platform', channel=platform.id) }}">
           <h2>{{ platform.name }}</h2>
-          <p class="meta">连接示例 · {{ platform.connection_example }}</p>
+          <p class="meta">{% if platform.id == 'jobsdb' %}真实数据 · 登录与投递由命令行完成{% else %}本地样本{% endif %}</p>
           <p>{{ platform.supported_actions }}</p>
           <p class="meta">{{ platform.restricted_actions }}</p>
-          <p class="platform-stats">{{ job_counts[platform.id] }} 个岗位 · {{ followup_counts[platform.id] }} 个待跟进</p>
+          <p class="platform-stats">
+            {% if platform.id == 'jobsdb' %}{{ live_counts[platform.id] }} 个真实岗位 · {% endif %}
+            {{ sample_counts[platform.id] }} 个样本岗位 · {{ followup_counts[platform.id] }} 个待跟进
+          </p>
         </a>
       </li>
     {% endfor %}
