@@ -1,10 +1,6 @@
 {% set status = job.ledger_status %}
 {% set upload = status.evidence.get('upload') %}
-{% set uncertain = '结果未明，请到 JobsDB 核对' %}
 <dl class="jobsdb-evidence">
-  <dt>简历</dt>
-  <dd>{% if upload and upload.filename %}{{ upload.filename }}{% elif 'upload' in status.claims and 'upload' not in status.evidence %}{{ uncertain }}{% else %}未选择简历{% endif %}</dd>
-  <dt>申请</dt>
-  <dd>{% if 'apply' in status.evidence %}已提交{% elif 'apply' in status.claims %}{{ uncertain }}{% else %}尚未申请{% endif %}</dd>
-  <dt>送达</dt><dd>{{ '已送达' if status.delivery == '已送达' else '未送达' }}</dd>
+  <dt>简历</dt><dd>{{ upload.filename if upload and upload.filename else '未选择简历' }}</dd>
+  <dt>投递</dt><dd>{{ attempt_label(status.latest_attempt) if status.latest_attempt else status.delivery }}</dd>
 </dl>

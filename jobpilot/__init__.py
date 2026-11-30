@@ -33,20 +33,48 @@ def is_live_job(row):
     return row["channel"] == "jobsdb" and re.fullmatch("[0-9]+", row["platform_job_id"]) is not None
 
 
+STAGES = {"materials": "材料交接", "submit": "提交", "reconcile": "只读对账"}
+
+
+def attempt_label(attempt):
+    if attempt["state"] == "failed":
+        detail = attempt.get("detail") or {}
+        observed = detail.get("observed")
+        if attempt["stage"] == "submit" and isinstance(observed, dict) and observed.get("submit_clicked"):
+            return "失败 · 停在提交点击后"
+        return "失败 · 停在" + STAGES[attempt["stage"]]
+    return "已送达" if attempt["state"] == "delivered" else "投递中"
+
+
+def public_reason(reason):
+    # Browser exceptions may include the URL, control selectors or account identifiers.
+    if reason and reason.startswith("对账未完成："):
+        line = reason.splitlines()[0]
+        line = re.sub(r"https?://\S+", "平台页面", line)
+        return jobsdb_documents.UUID.sub("平台文档", line)[:160]
+    return reason
+
+
 def job_view(row, state):
     job = dict(row, ledger_status=state)
-    if state and "apply" in state["evidence"]:
+    latest = state["latest_attempt"] if state else None
+    if latest and latest["state"] == "failed":
+        label = attempt_label(latest)
+        note = public_reason(latest["reason"])
+        job.update(status=label, tone="blocked", next_step=note,
+                   step_updates={4: dict(progress=label, note=note, tone="current"),
+                                 5: dict(progress="未送达", note="本次投递失败。", tone="future")})
+    elif latest and latest["state"] == "running":
+        job.update(status="投递中", tone="waiting", next_step="本次投递已开始。")
+    elif state and (latest and latest["state"] == "delivered" or "apply" in state["evidence"]):
         if state["delivery"] == "已送达":
-            application_note = "已上传账户简历并提交一次申请。"
-            receipt = dict(progress="已送达", note="平台成功页与申请记录已核对。", tone="past")
+            application_note = "本岗已有申请记录。"
+            receipt = dict(progress="已送达", note="平台已确认申请。", tone="past")
         else:
             application_note = "已提交一次申请。"
             receipt = dict(progress="未送达", note="本次未选简历。", tone="future")
         job.update(status="已提交", tone="done", next_step="申请已提交；回执以平台申请记录为准。",
                    step_updates={4: dict(progress="已提交", note=application_note, tone="past"), 5: receipt})
-    elif state and state["needs_verification"]:
-        job.update(status="结果未明别重试", tone="violet", next_step="到 JobsDB 核对该步，避免重复投递。",
-                   step_updates={4: dict(progress="结果未明", note="请到 JobsDB 核对，不要重复投递。", tone="current")})
     elif state and "upload" in state["evidence"]:
         job.update(status="已上传", tone="waiting", next_step="简历已上传，等待提交批准。",
                    step_updates={
@@ -72,16 +100,15 @@ def job_view(row, state):
 
 def read_todos(db):
     pending = db.execute("""
-        SELECT 'jobsdb-claim-' || a.id || '-' || c.step AS id, a.id AS alias_id,
-               CASE c.step WHEN 'upload' THEN '上传结果核对' ELSE '申请结果核对' END AS label,
-               '已有占位但没有证据，请到 JobsDB 核对，不要重复投递。' AS prompt,
-               '查看岗位' AS link_text, v.company, v.title, p.name AS platform_name
-        FROM claim AS c
-        JOIN vacancy_alias AS a ON a.channel = c.platform AND a.platform_job_id = c.platform_job_id
-        JOIN vacancy AS v ON v.id = a.vacancy_id
-        JOIN platform AS p ON p.id = a.channel
-        WHERE c.platform = 'jobsdb' AND c.evidence_json IS NULL
-        ORDER BY a.id, c.step
+        SELECT d.id, d.stage, d.reason, a.id AS alias_id, '查看岗位' AS link_text,
+               v.company, v.title, p.name AS platform_name
+        FROM delivery_attempt AS d
+        JOIN vacancy_alias a ON a.channel=d.platform AND a.platform_job_id=d.platform_job_id
+        JOIN vacancy v ON v.id=a.vacancy_id JOIN platform p ON p.id=a.channel
+        WHERE d.platform='jobsdb' AND d.state='failed' AND d.id=(
+            SELECT id FROM delivery_attempt WHERE platform=d.platform AND platform_job_id=d.platform_job_id
+            ORDER BY started_at DESC, id DESC LIMIT 1)
+        ORDER BY d.started_at DESC, d.id DESC
     """).fetchall()
     samples = db.execute("""
         SELECT t.id, t.alias_id, t.platform_id, t.label, t.prompt, t.link_text,
@@ -93,7 +120,8 @@ def read_todos(db):
         WHERE t.id <> 'jobsdb-login'
         ORDER BY t.priority, t.id
     """).fetchall()
-    return pending + samples
+    return [dict(row, id=f"jobsdb-attempt-{row['id']}", label="失败 · 停在" + STAGES[row["stage"]],
+                 prompt=public_reason(row["reason"])) for row in pending] + samples
 
 
 def read_documents(db):
@@ -158,6 +186,9 @@ def create_app(data_dir: Path) -> Flask:
     database = storage.initialize(data_dir)
     prepare_delivery_lock(database.parent)
 
+    app.jinja_env.globals.update(attempt_label=attempt_label, public_reason=public_reason,
+                                 utc_time=lambda epoch: datetime.fromtimestamp(epoch, UTC).strftime("%Y-%m-%d %H:%M:%S UTC"))
+
     @app.template_global()
     def csrf_token():
         if "csrf_token" not in session:
@@ -196,10 +227,7 @@ def create_app(data_dir: Path) -> Flask:
 
     def job_status(row):
         if row["channel"] == "jobsdb":
-            state = ledger.status(db(), platform=row["channel"], platform_job_id=row["platform_job_id"],
-                                  include_claims=True)
-            state["needs_verification"] = bool(set(state["claims"]) - state["evidence"].keys())
-            return state
+            return ledger.status(db(), platform=row["channel"], platform_job_id=row["platform_job_id"])
         return None
 
     @app.teardown_appcontext

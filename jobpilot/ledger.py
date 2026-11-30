@@ -196,8 +196,76 @@ def record_evidence(conn, *, platform, platform_job_id, step, evidence, now=None
     return dict(confirmed)
 
 
-def status(conn, *, platform, platform_job_id, include_claims=False):
-    """Read job evidence and platform allowances in one snapshot. A null job selects settings only."""
+def open_attempt(conn, *, platform, platform_job_id, material_sha256, now=None) -> int | None:
+    """Return None when a previous delivery already reached the platform."""
+    _require_text(platform, "platform")
+    _require_text(platform_job_id, "platform_job_id")
+    if not isinstance(material_sha256, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", material_sha256):
+        raise InvalidRequest("Invalid material_sha256")
+    with _write_transaction(conn):
+        row = conn.execute("""
+            INSERT INTO delivery_attempt (platform, platform_job_id, material_sha256, state, started_at)
+            SELECT ?, ?, ?, 'running', coalesce(?, unixepoch())
+            WHERE NOT EXISTS (SELECT 1 FROM delivery_attempt
+                WHERE platform = ? AND platform_job_id = ? AND state = 'delivered')
+            RETURNING id
+        """, (platform, platform_job_id, material_sha256, now, platform, platform_job_id)).fetchone()
+        return row["id"] if row else None
+
+
+def finish_attempt(conn, attempt_id, *, state, stage=None, reason=None, detail=None, now=None):
+    if state not in ("delivered", "failed"):
+        raise InvalidRequest("Expected a terminal state")
+    if state == "failed":
+        if stage not in ("materials", "submit", "reconcile"):
+            raise InvalidRequest("Failure needs a stage")
+        _require_text(reason, "reason")
+    elif stage is not None or reason is not None:
+        raise InvalidRequest("A delivered attempt has no failure stage or reason")
+    if detail is not None and not isinstance(detail, dict):
+        raise InvalidRequest("detail must be a JSON object")
+    encoded = None if detail is None else json.dumps(detail, ensure_ascii=False, sort_keys=True, allow_nan=False)
+    with _write_transaction(conn):
+        row = conn.execute("SELECT * FROM delivery_attempt WHERE id = ?", (attempt_id,)).fetchone()
+        if row is None:
+            raise InvalidRequest("Unknown delivery attempt")
+        if row["state"] != "running":
+            stored = row["detail_json"]
+            if stored is not None:
+                stored = json.dumps(json.loads(stored), ensure_ascii=False, sort_keys=True, allow_nan=False)
+            if (row["state"], row["stage"], row["reason"], stored) != (state, stage, reason, encoded):
+                raise EvidenceConflict("Delivery attempt already has a different outcome")
+            return
+        conn.execute("""
+            UPDATE delivery_attempt SET state=?, stage=?, reason=?, detail_json=?, finished_at=coalesce(?, unixepoch())
+            WHERE id=?
+        """, (state, stage, reason, encoded, now, attempt_id))
+
+
+def _attempt(row):
+    attempt = dict(row)
+    encoded = attempt.pop("detail_json")
+    attempt["detail"] = json.loads(encoded) if encoded else None
+    return attempt
+
+
+def attempt_history(conn, *, platform, platform_job_id) -> list[dict]:
+    return [_attempt(row) for row in conn.execute("""
+        SELECT * FROM delivery_attempt WHERE platform=? AND platform_job_id=?
+        ORDER BY started_at DESC, id DESC
+    """, (platform, platform_job_id))]
+
+
+def status(conn, *, platform, platform_job_id, include_claims=True):
+    """Read step evidence, allowances and delivery history in the same SQLite snapshot."""
+    conn.execute("SAVEPOINT ledger_status")
+    try:
+        return _status(conn, platform, platform_job_id, include_claims)
+    finally:
+        conn.execute("RELEASE ledger_status")
+
+
+def _status(conn, platform, platform_job_id, include_claims):
     rows = conn.execute("""
         WITH actions(action) AS (
             VALUES ('upload'), ('apply')
@@ -218,6 +286,7 @@ def status(conn, *, platform, platform_job_id, include_claims=False):
     claims = {}
     evidence = {}
     material_sha256 = None
+    needs_verification = False
     for row in rows:
         material_sha256 = row["material_sha256"]
         if row["max_outbound"] is not None:
@@ -226,11 +295,12 @@ def status(conn, *, platform, platform_job_id, include_claims=False):
             }
         if row["step"] is not None:
             claims[row["step"]] = row["platform_ref"]
+            needs_verification |= row["evidence_json"] is None
             if include_claims and row["evidence_json"] is not None:
                 evidence[row["step"]] = json.loads(row["evidence_json"])
 
-    resume = "上传结果未明" if "upload" in claims else "尚未上传"
-    application = "结果未明，不要重试" if "apply" in claims else "尚未申请"
+    resume = "材料占位无证据" if "upload" in claims else "尚未上传"
+    application = "提交占位无证据" if "apply" in claims else "尚未申请"
     delivery = "未送达"
     if claims.get("upload"):
         resume = f"已上传（平台编号 {claims['upload']}）"
@@ -238,6 +308,11 @@ def status(conn, *, platform, platform_job_id, include_claims=False):
         application = f"已提交（平台凭据 {claims['apply']}）"
         delivery = "已送达" if claims.get("upload") else "未送达（本次未选简历）"
     projection = {"resume": resume, "application": application, "delivery": delivery, "authorizations": authorizations}
+    attempts = attempt_history(conn, platform=platform, platform_job_id=platform_job_id)
+    projection.update(attempts=attempts, latest_attempt=next(iter(attempts), None),
+                      needs_verification=needs_verification)
+    if any(a["state"] == "delivered" for a in attempts):
+        projection["delivery"] = "已送达"
     if include_claims:
         projection.update(claims=list(claims), evidence=evidence, material_sha256=material_sha256)
     return projection

@@ -1339,12 +1339,12 @@ def test_jobsdb_submission_updates_the_row_and_timeline_from_evidence(client, sa
         ("已发现", "已读取岗位详情。", "past"),
         ("未开始", "等待本机预筛。", "future"),
         ("未开始", "等待确认材料。", "future"),
-        ("已提交", "已上传账户简历并提交一次申请。", "past"),
-        ("已送达", "平台成功页与申请记录已核对。", "past"),
+        ("已提交", "本岗已有申请记录。", "past"),
+        ("已送达", "平台已确认申请。", "past"),
     ]
     assert [visible_text(step.find(".//strong")) for step in steps] == ["发现", "匹配", "备料", "申请", "回执"]
     values = definition_values(detail.find(".//dl[@class='jobsdb-evidence']"))
-    assert values == {"简历": "未选择简历", "申请": "已提交", "送达": "已送达"}
+    assert values == {"简历": "未选择简历", "投递": "已送达"}
     stored_steps = sample_data.execute("SELECT progress FROM vacancy_step WHERE alias_id=? ORDER BY position",
                                        (f"jobsdb-{JOB}",))
     assert [row[0] for row in stored_steps] == ["已发现", "未开始", "未开始", "未开始", "未开始"]
@@ -1363,7 +1363,7 @@ def test_jobsdb_legacy_apply_evidence_without_upload_does_not_show_delivery(clie
     assert visible_text(application.find("./p")) == "已提交一次申请。"
     assert visible_text(receipt.find(".//small")) == "未送达"
     evidence = definition_values(detail.find(".//dl[@class='jobsdb-evidence']"))
-    assert evidence["送达"] == "未送达"
+    assert evidence["投递"] == "未送达（本次未选简历）"
 
 
 def test_jobsdb_upload_evidence_replaces_a_sample_receipt_status(client, sample_data):
@@ -1388,19 +1388,23 @@ def test_jobsdb_pending_claims_appear_first_in_inbox_and_override_the_upload_bad
     if pending == "apply":
         ledger.claim_step(sample_data, **target, step="apply", material_sha256="ab" * 32)
 
+    if pending:
+        stage = {"upload": "materials", "apply": "submit"}[pending]
+        attempt = ledger.open_attempt(sample_data, **target, material_sha256="ab" * 32)
+        ledger.finish_attempt(sample_data, attempt, state="failed", stage=stage, reason="缺少确认证据")
     tickets = page(client, "/inbox").findall(".//article[@class='panel ticket']")
     reminder = page(client, "/").find(".//aside[@class='reminder']/p")
     samples = ["tide-contact", "cedar-material", "field-attachment"]
     if pending:
         ticket, *sample_tickets = tickets
         assert visible_text(reminder) == "有 4 件事等你处理"
-        assert visible_text(ticket.find(".//span")) == {"upload": "上传结果核对", "apply": "申请结果核对"}[pending]
-        assert "已有占位但没有证据，请到 JobsDB 核对，不要重复投递" in visible_text(ticket.find("./p"))
+        assert visible_text(ticket.find(".//span")) == {"upload": "失败 · 停在材料交接", "apply": "失败 · 停在提交"}[pending]
+        assert "缺少确认证据" in visible_text(ticket.find("./p"))
         assert visible_text(ticket.find("./a")) == "查看岗位"
         assert ticket.find("./a").get("href") == live_job
-        badge = ("结果未明别重试", "badge violet")
-        next_step = "到 JobsDB 核对该步，避免重复投递。"
-        timeline = ("结果未明", "请到 JobsDB 核对，不要重复投递。", "current")
+        badge = (visible_text(ticket.find(".//span")), "badge blocked")
+        next_step = "缺少确认证据"
+        timeline = (badge[0], next_step, "current")
     else:
         sample_tickets = tickets
         assert visible_text(reminder) == "有 3 件事等你处理"
@@ -1418,7 +1422,7 @@ def test_jobsdb_pending_claims_appear_first_in_inbox_and_override_the_upload_bad
     application, receipt = detail.findall(".//section[@class='panel timeline']/ol/li")[3:]
     assert (visible_text(application.find(".//small")), visible_text(application.find("./p")),
             application.get("class")) == timeline
-    assert visible_text(receipt.find(".//small")) == "未开始"
+    assert visible_text(receipt.find(".//small")) == ("未送达" if pending else "未开始")
 
 
 def token(client, path):
@@ -1531,9 +1535,9 @@ def test_unknown_claim_and_lock(client, data_dir, sample_data, materials, monkey
     ledger.claim_step(sample_data, platform="jobsdb", platform_job_id=JOB, step="upload", material_sha256="ab" * 32)
     before = snapshot(sample_data)
     response = post_delivery(client).get_data(as_text=True)
-    assert "UNKNOWN" in response and "上传结果未明" in response
+    assert "STOPPED" in response and "材料未在平台留下记录" in response
     for document in (response, client.get(PLATFORM).get_data(as_text=True)):
-        assert "到 JobsDB 核对" in document
+        assert "到 JobsDB 核对" not in document
     assert snapshot(sample_data) == before and materials.actions() == []
 
 
@@ -1591,7 +1595,7 @@ def test_unavailable_delivery_page(client, sample_data, materials, monkeypatch):
     before = snapshot(sample_data)
     response = post_delivery(client)
     assert response.status_code == 200
-    assert "ERROR 浏览器连接失败" in response.get_data(as_text=True)
+    assert "UNKNOWN 对账未完成" in response.get_data(as_text=True)
     assert snapshot(sample_data) == before
 
 
@@ -1600,7 +1604,7 @@ def test_sample_delivery_with_materials_stops_cleanly(client, sample_data, mater
     before = snapshot(sample_data)
     response = post_delivery(client)
     assert response.status_code == 200
-    assert "STOPPED 需要 JobsDB 数字岗位编号" in response.get_data(as_text=True)
+    assert "UNKNOWN 对账未完成" in response.get_data(as_text=True)
     assert snapshot(sample_data) == before
 
 
@@ -1610,7 +1614,7 @@ def test_missing_answers_visible_on_vacancy(client, data_dir, materials, monkeyp
     path.write_text(json.dumps(dict(config, answers={})))
     monkeypatch.setattr(jobsdb_delivery, "JobsDBSource", lambda *_: materials)
     html = post_delivery(client).get_data(as_text=True)
-    assert "缺少可用的问卷选值" in html and "测试问题" in html and "甲 / 乙" in html
+    assert "材料未在平台留下记录" in html and "测试问题" in html and "甲 / 乙" in html
     assert not materials.actions()
 
 
@@ -1684,5 +1688,5 @@ def test_configured_document_missing_on_platform_stops_page_delivery(client, dat
     path.write_text(json.dumps(config))
     monkeypatch.setattr(jobsdb_delivery, "JobsDBSource", lambda *_: materials)
     response = post_delivery(client)
-    assert response.status_code == 200 and "选文档页缺少" in response.get_data(as_text=True)
+    assert response.status_code == 200 and "材料未在平台留下记录" in response.get_data(as_text=True)
     assert materials.actions() == []

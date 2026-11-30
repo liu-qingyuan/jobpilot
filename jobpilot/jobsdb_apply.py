@@ -5,13 +5,18 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import stat
+import sys
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 from urllib.parse import urlsplit
+
+from .jobsdb_documents import RESUME_URL, parse_documents
+from .jobsdb_live import Page
 from uuid import UUID
 
 from . import ledger
@@ -113,6 +118,10 @@ class DeliverySource(Protocol):
     allow_submit: bool
 
     def observe(self) -> Facts:
+        ...
+
+    def reconcile(self, filename, platform_ref) -> dict:
+        """Read application and document records without entering the application flow."""
         ...
 
     def upload(self, filename, content):
@@ -224,34 +233,225 @@ def _check_page(facts, expected):
         raise _Stopped("未取得 JD 文本")
 
 
+def _public_attempt(row):
+    if row:
+        return {k: row[k] for k in ("id", "state", "stage", "reason", "detail")}
+
+
+def delivery_state(conn, *, platform, platform_job_id, now=None):
+    """The caller holds run.lock, so a running row from a prior invocation is interrupted."""
+    key = dict(platform=platform, platform_job_id=platform_job_id)
+    state = ledger.status(conn, **key)
+    interrupted = [a for a in state["attempts"] if a["state"] == "running"]
+    if not interrupted:
+        return state
+    confirmed = "apply" in state["evidence"] and not any(a["state"] == "delivered" for a in state["attempts"])
+    path = Path(conn.execute("PRAGMA database_list").fetchone()["file"])
+    for row in interrupted:
+        if confirmed:
+            ledger.finish_attempt(conn, row["id"], state="delivered", detail={"source": "apply_evidence"}, now=now)
+            confirmed = False
+        else:
+            detail = dict(platform_job_id=platform_job_id, stage="reconcile", judge="run_lock", url=None,
+                          evidence_path=str(path), expected="进程内终态", observed="上次进程已结束",
+                          retry_reconcile=_retry_command(path, platform_job_id, row["id"]))
+            ledger.finish_attempt(conn, row["id"], state="failed", stage="reconcile",
+                                  reason="对账未完成：上次进程中断", detail=detail, now=now)
+    return ledger.status(conn, **key)
+
+
+def skipped_delivery(state):
+    delivered = next((a for a in state["attempts"] if a["state"] == "delivered"), None)
+    if delivered or "apply" in state["evidence"]:
+        return dict(status="SKIPPED", reason="已提交", claims=state["claims"], evidence=state["evidence"],
+                    attempt=_public_attempt(delivered))
+
+
+def read_platform_records(page, number, filename, platform_ref):
+    """Use only detail, account history and library GET navigations on the existing session."""
+    def navigate(url):
+        response = page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        if not response:
+            raise DeliveryStopped("平台未返回页面")
+        def check():
+            reason = Page(page.url, page.content(), response.status,
+                          challenge=response.headers.get("cf-mitigated") == "challenge").stop_reason()
+            if reason or page.url != url:
+                raise DeliveryStopped(reason or "平台页面已重定向")
+        check()
+        return check
+
+    detail_url = f"https://hk.jobsdb.com/job/{number}"
+    check = navigate(detail_url)
+    page.locator('[data-automation="jobAdDetails"]').wait_for(state="visible")
+    account = page.locator('[data-automation="account name"]:visible')
+    applied = page.get_by_text(re.compile(r"^You applied on \d+ \w+ \d{4}[.]?$", re.I)).filter(visible=True)
+    applied.or_(account).first.wait_for(state="visible")
+    check()
+    if applied.count():
+        return dict(applied=True, url=page.url)
+
+    history = "https://hk.jobsdb.com/my-activity/applied-jobs"
+    url = history
+    visited = set()
+    while url not in visited and len(visited) < 20:
+        visited.add(url)
+        check = navigate(url)
+        # The anonymous shell can arrive before the authenticated records.
+        markers = page.get_by_text(re.compile(r"^Applied on (?:Jobsdb )?\d+ \w+ \d{4}$", re.I)).filter(visible=True)
+        empty = page.get_by_text(re.compile(r"^(?:No applied jobs|You haven.t applied for any jobs(?: yet)?)[.!]?$",
+                                            re.I)).filter(visible=True)
+        markers.or_(empty).first.wait_for(state="visible")
+        check()
+        if empty.count():
+            account.first.wait_for(state="visible")
+            check()
+        for marker in markers.all():
+            row = marker.locator("xpath=ancestor::*[self::article or self::li or @role='listitem' "
+                                 "or contains(@data-automation,'applied-job')][.//a[contains(@href,'/job/')]][1]")
+            links = row.locator('a[href*="/job/"]:visible').evaluate_all("(links) => links.map(link => link.href)")
+            numbers = {job_id(link) for link in links}
+            if len(numbers) != 1 or None in numbers:
+                raise DeliveryStopped("申请历史条目无法定位到单一岗位")
+            if number in numbers:
+                return dict(applied=True, url=page.url)
+        if not markers.count() and not empty.count():
+            raise DeliveryStopped("申请历史尚未加载")
+        more = re.compile(r"next|load more|show more", re.I)
+        following = page.locator('a[rel="next"]:visible').or_(page.get_by_role("link", name=more))
+        if following.count():
+            if following.count() != 1:
+                raise DeliveryStopped("申请历史下一页不唯一")
+            url = following.evaluate("a => a.href")
+            if not url.startswith(history + "?"):
+                raise DeliveryStopped("无法确认申请历史下一页地址")
+        elif page.get_by_role("button", name=more).filter(visible=True).count():
+            raise DeliveryStopped("申请历史还有未读取的条目")
+        else:
+            break
+    else:
+        raise DeliveryStopped("申请历史分页未读完")
+
+    check = navigate(RESUME_URL)
+    page.locator('[data-automation="resume-item-list"]').wait_for(state="attached")
+    check()
+    documents = parse_documents(page.content())
+    if not (platform_ref or filename):
+        raise DeliveryStopped("没有可用于匹配简历库的文档编号或文件名")
+    found = any(d["id"] == platform_ref or d["name"] == filename for d in documents)
+    return dict(applied=False, material=found, url=page.url)
+
+
+def _retry_command(db_path, number, attempt_id):
+    return shlex.join([sys.executable, "-m", "jobpilot.jobsdb_apply_cli", "--data-dir", str(db_path.parent),
+                       "--job", number, "--reconcile-only", str(attempt_id)])
+
+
+def _save_diagnostics(db_path, attempt_id, detail):
+    directory = db_path.parent / "evidence" / f"delivery-attempt-{attempt_id}"
+    try:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        detail["evidence_path"] = str(directory)
+        (directory / "result.json").write_text(json.dumps(detail, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError as exc:
+        # The terminal row itself remains available if the auxiliary file cannot be saved.
+        detail.update(evidence_path=str(db_path), log_error=str(exc))
+
+
+def _read_records(source, number, filename, reference):
+    reader = getattr(source, "reconcile", None)
+    if reader is not None:
+        return reader(filename, reference)
+
+    # The existing application adapter imports Facts and Review from this module.
+    from .jobsdb_delivery import JobsDBSource
+
+    if not isinstance(source, JobsDBSource):
+        raise DeliveryStopped("来源未提供只读对账")
+    if not re.fullmatch("[0-9]+", number) or source.number != number:
+        raise DeliveryStopped("需要同一 JobsDB 数字岗位编号")
+    if source.page is None:
+        source._open()
+    return read_platform_records(source.page, number, filename, reference)
+
+
+def _reconcile(source, platform_job_id, filename, existing_document, evidence, judge, last_url,
+               trigger, details, db_path, attempt_id):
+    reference = evidence.get("upload", {}).get("platform_ref", existing_document)
+    detail = dict(platform_job_id=platform_job_id, judge=judge, source="reconcile",
+                  filename=filename, platform_ref=reference,
+                  url=getattr(getattr(source, "page", None), "url", None) or last_url,
+                  evidence_path=str(db_path), expected={"filename": filename, "platform_ref": reference,
+                                                       "application_job_id": platform_job_id},
+                  observed=dict(trigger=trigger, **details))
+    try:
+        if "apply" in evidence:
+            records = dict(applied=True, source="apply_evidence", platform_ref=evidence["apply"]["platform_ref"])
+        else:
+            records = _read_records(source, platform_job_id, filename, reference)
+        detail["observed"]["platform"] = records
+        if records["applied"]:
+            outcome, stage, reason = "delivered", None, None
+        elif records["material"] or "upload" in evidence:
+            outcome, stage, reason = "failed", "submit", "材料已交接、申请未提交"
+            detail["retry"] = "可安全重试：再次执行会开新 attempt"
+        else:
+            outcome, stage, reason = "failed", "materials", "材料未在平台留下记录"
+    except (Exception, KeyboardInterrupt) as read_error:
+        outcome, stage, reason = "failed", "reconcile", f"对账未完成：{str(read_error) or type(read_error).__name__}"
+        detail["observed"]["reconcile_error"] = str(read_error)
+        detail["observed"]["reconcile_url"] = getattr(getattr(source, "page", None), "url", None)
+        detail["retry_reconcile"] = _retry_command(db_path, platform_job_id, attempt_id)
+    detail["stage"] = stage
+    return outcome, stage, reason, detail
+
+
 def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, source: DeliverySource,
-                 filename, now=None, existing_document=None):
-    """显式指定 existing_document 时选用平台 UUID。两种路径都用当前简历字节计算材料指纹。"""
+                 filename, now=None, existing_document=None, reconcile_attempt=None, input_error=None):
     key = dict(platform=platform, platform_job_id=platform_job_id)
 
     def snapshot():
         return ledger.status(conn, **key, include_claims=True)
 
-    def result(status, reason=""):
-        state = snapshot()
-        return dict(status=status, reason=reason, claims=state["claims"], evidence=state["evidence"])
+    if platform != "jobsdb":
+        return dict(status="STOPPED", reason="JobsDB 来源与授权平台不符", attempt=None, claims=[], evidence={})
+    state = delivery_state(conn, **key, now=now)
+    if skipped := skipped_delivery(state):
+        return skipped
+    db_path = Path(conn.execute("PRAGMA database_list").fetchone()["file"])
 
     def content():
         return resume_bytes() if callable(resume_bytes) else bytes(resume_bytes)
 
+    # The full JD and the selected questionnaire values become available only after observation.
+    try:
+        original = content()
+        fingerprint = _material(original, "", answers)
+    except (Exception, KeyboardInterrupt) as exc:
+        input_error = exc
+        fingerprint = hashlib.sha256(filename.encode()).hexdigest()
+    if reconcile_attempt is not None:
+        fingerprint = reconcile_attempt["material_sha256"]
+    attempt_id = ledger.open_attempt(conn, **key, material_sha256=fingerprint, now=now)
+    if attempt_id is None:
+        return skipped_delivery(snapshot())
+
+    last_url = None
+    judge = "judge_upload"
+    details = {"reconcile_attempt_id": reconcile_attempt["id"]} if reconcile_attempt is not None else {}
+
     def observe():
+        nonlocal last_url
         facts = source.observe()
+        last_url = facts.url
         _check_page(facts, platform_job_id)
         return facts
 
     try:
-        if platform != "jobsdb":
-            raise _Stopped("JobsDB 来源与授权平台不符")
-        state = snapshot()
-        if "apply" in state["evidence"]:
-            return result("SKIPPED", "已提交")
-        if set(state["claims"]) - state["evidence"].keys():
-            return result("UNKNOWN", "已有未取证占位")
+        if input_error is not None:
+            raise input_error
+        if reconcile_attempt is not None or state["needs_verification"]:
+            raise _Stopped("仅对账" if reconcile_attempt is not None else "已有未取证占位")
         first = observe()
         original_questions = deepcopy(first.questions)
         original_schema = deepcopy(first.question_schema)
@@ -264,8 +464,8 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
             value = answers.get(name)
             labels = value if isinstance(value, list) else [value]
             if not labels or any(label not in choices for label in labels):
-                return dict(result("STOPPED", "缺少可用的问卷选值"),
-                            questions=first.question_schema or first.questions)
+                details["questions"] = first.question_schema or first.questions
+                raise _Stopped("缺少可用的问卷选值")
             if first.question_schema.get(name, {}).get("type") == "checkbox" and isinstance(value, list):
                 value = [label for label in choices if label in value]
             planned[name] = value
@@ -274,10 +474,12 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
             first = observe()
         if first.selected_answers != planned or not same_questions(first):
             raise _Stopped("问卷选值不匹配")
-        original = content()
         original_jd = first.jd.strip()
         original_answers = deepcopy(planned)
         fingerprint = _material(original, original_jd, original_answers)
+
+        conn.execute("UPDATE delivery_attempt SET material_sha256=? WHERE id=? AND state='running'",
+                     (fingerprint, attempt_id))
 
         def claim_and_verify(step):
             ledger.claim_step(conn, **key, step=step, material_sha256=fingerprint, now=now)
@@ -302,7 +504,6 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
                                    review.other_filenames):
                 raise _Stopped("复核页文件不匹配")
 
-        details = {}
         upload = state["evidence"].get("upload")
         if existing_document is not None:
             _, reason = _library_document(first.options, filename, existing_document)
@@ -317,8 +518,8 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
                 source.upload(filename, data)
                 after_facts = observe()
                 if not same_questions(after_facts) or after_facts.selected_answers != planned:
-                    return dict(result("UNKNOWN", "上传后问卷或选值已变化"),
-                                questions=after_facts.question_schema or after_facts.questions)
+                    details["questions"] = after_facts.question_schema or after_facts.questions
+                    raise _Stopped("上传后问卷或选值已变化")
                 after = after_facts.options
                 value, _ = _new_document(before, after, filename)
             else:
@@ -337,7 +538,7 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
             document_key = "new_document" if existing_document is None else "existing_document"
             details["review"][document_key] = value if existing_document is None else existing_document
             if reason:
-                return dict(result("UNKNOWN", reason), **details)
+                raise _Stopped(reason)
             ledger.record_evidence(conn, **key, step="upload", evidence=upload, now=now)
         else:
             if existing_document is not None and (existing_document != upload["platform_ref"]
@@ -352,27 +553,43 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
             if not source.allow_submit:
                 verify_existing_review(upload)
 
+        judge = "judge_submit"
         if not source.allow_submit:
-            return dict(result("STOPPED", "已到复核页，等待提交批准"), **details)
+            raise _Stopped("已到复核页，等待提交批准")
 
         claim_and_verify("apply")
         verify_existing_review(upload)
         source.submit()
+        details["submit_clicked"] = True
         url, text = source.success_page()
+        last_url = url
         evidence, reason = judge_submit(url, platform_job_id, text)
         details["submit"] = dict(url=url, judge_submit=evidence, reason=reason)
         if reason:
-            return dict(result("UNKNOWN", reason), **details)
+            details["submit"]["visible_text"] = text[:2000]
+            raise _Stopped(reason)
         ledger.record_evidence(conn, **key, step="apply", evidence=evidence, now=now)
-        return dict(result("SUBMITTED"), **details)
-    except ledger.AlreadyClaimed as exc:
-        return result("UNKNOWN", str(exc))
-    except (_Stopped, ledger.MaterialMismatch, ledger.AuthorizationUnavailable,
-            ledger.MissingUploadEvidence) as exc:
-        return result("STOPPED", str(exc))
-    except Exception as exc:
-        # The ledger remains authoritative even if observation fails after a click.
-        state = snapshot()
-        pending = set(state["claims"]) - state["evidence"].keys()
-        status = "STOPPED" if isinstance(exc, DeliveryStopped) else "ERROR"
-        return result("UNKNOWN" if pending else status, str(exc))
+
+    except (Exception, KeyboardInterrupt) as exc:
+        trigger = str(exc) or type(exc).__name__
+        outcome, stage, reason, detail = _reconcile(
+            source, platform_job_id, filename, existing_document, snapshot()["evidence"],
+            judge, last_url, trigger, details, db_path, attempt_id,
+        )
+        _save_diagnostics(db_path, attempt_id, detail)
+        ledger.finish_attempt(conn, attempt_id, state=outcome, stage=stage, reason=reason, detail=detail, now=now)
+        if outcome == "delivered":
+            status, trigger = "SUBMITTED", ""
+        elif stage == "reconcile":
+            status, trigger = "UNKNOWN", reason
+        else:
+            status = "STOPPED"
+    else:
+        detail = dict(source="judge_submit", filename=filename, **details)
+        _save_diagnostics(db_path, attempt_id, detail)
+        ledger.finish_attempt(conn, attempt_id, state="delivered", detail=detail, now=now)
+        status, trigger = "SUBMITTED", ""
+    final = snapshot()
+    attempt = next(a for a in final["attempts"] if a["id"] == attempt_id)
+    return dict(status=status, reason=trigger, attempt=_public_attempt(attempt),
+                claims=final["claims"], evidence=final["evidence"], **details)

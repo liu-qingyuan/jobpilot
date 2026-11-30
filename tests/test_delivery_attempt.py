@@ -1,0 +1,255 @@
+import json
+import shlex
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from apply_worker import FILE, JOB, KEY, URL, Source, deliver
+from jobpilot import jobsdb_apply_cli as cli, ledger, storage
+from test_ledger_migration import snapshot, v6_database
+
+SHA = "ab" * 32
+
+
+@pytest.fixture
+def db(tmp_path):
+    with closing(ledger.connect_writer(storage.initialize(tmp_path))) as conn:
+        yield conn
+
+
+def test_v9_backfill_is_atomic_and_repeatable(tmp_path):
+    path = v6_database(tmp_path)
+    sql = Path(storage.__file__).parent
+    with closing(storage.connect(path)) as db:
+        for version in (7, 8):
+            db.executescript((sql / f"ledger_v{version}.sql").read_text())
+        for job in ("96183421", "96135071", "96186090"):
+            db.execute("INSERT INTO attempt VALUES ('jobsdb', ?, ?, 20)", (job, SHA))
+            receipt = '{"platform_ref":"doc"}' if job == "96183421" else None
+            db.execute("INSERT INTO claim VALUES ('jobsdb', ?, 'upload', ?, 21)", (job, receipt))
+        db.execute("""INSERT INTO claim VALUES ('jobsdb','96183421','apply','{"platform_ref":"sent"}',33)""")
+        before = snapshot(db, ("attempt", "claim", "authorization"))
+    storage.initialize(tmp_path)
+    with closing(storage.connect(path)) as db:
+        after = snapshot(db, (*before, "delivery_attempt", "sqlite_sequence"))
+        assert all(after[k] == v for k, v in before.items())
+        assert [tuple(r) for r in db.execute("""
+            SELECT platform_job_id,state,stage,reason,started_at,finished_at
+            FROM delivery_attempt ORDER BY platform_job_id
+        """)] == [
+            ("96135071", "failed", "materials", "材料交接后未取得确认", 21, 21),
+            ("96183421", "delivered", None, None, 21, 33),
+            ("96186090", "failed", "materials", "材料交接后未取得确认", 21, 21),
+        ]
+        db.executescript((sql / "ledger_v9.sql").read_text())
+        storage.initialize(tmp_path)
+        assert snapshot(db, after) == after
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+
+
+def test_v9_new_database(db):
+    assert db.execute("PRAGMA user_version").fetchone()[0] == 9
+    assert not ledger.attempt_history(db, **KEY)
+    assert db.execute("PRAGMA table_list(delivery_attempt)").fetchone()["strict"]
+
+
+def test_terminal_transition_is_idempotent(db):
+    first = ledger.open_attempt(db, **KEY, material_sha256=SHA, now=1)
+    failed = dict(state="failed", stage="submit", reason="未提交", detail={"observed": "未提交"})
+    ledger.finish_attempt(db, first, **failed, now=2)
+    original = ledger.attempt_history(db, **KEY)
+    ledger.finish_attempt(db, first, **failed, now=3)
+    assert ledger.attempt_history(db, **KEY) == original
+    for change in ({"reason": "另一原因"}, {"detail": {}}, {"stage": "reconcile"}):
+        with pytest.raises(ledger.EvidenceConflict):
+            ledger.finish_attempt(db, first, **(failed | change))
+    with pytest.raises(ledger.EvidenceConflict):
+        ledger.finish_attempt(db, first, state="delivered")
+    later = ledger.open_attempt(db, **KEY, material_sha256=SHA, now=1)
+    assert [a["id"] for a in ledger.status(db, **KEY)["attempts"]] == [later, first]
+
+
+@pytest.mark.parametrize("invalid", [dict(state="running"), dict(state="failed"), dict(state="failed", stage="submit"),
+                                     dict(state="delivered", reason="未提交"), dict(state="failed", stage="other")])
+def test_invalid_finish_preserves_running_row(db, invalid):
+    attempt = ledger.open_attempt(db, **KEY, material_sha256=SHA)
+    with pytest.raises(ledger.InvalidRequest):
+        ledger.finish_attempt(db, attempt, **invalid)
+    assert ledger.status(db, **KEY)["latest_attempt"]["state"] == "running"
+
+
+def test_one_delivered_per_job_even_with_two_open_attempts(db):
+    first, second = [ledger.open_attempt(db, **KEY, material_sha256=SHA) for _ in range(2)]
+    ledger.finish_attempt(db, second, state="delivered")
+    with pytest.raises(sqlite3.IntegrityError):
+        ledger.finish_attempt(db, first, state="delivered")
+    assert ledger.open_attempt(db, **KEY, material_sha256=SHA) is None
+    assert db.execute("SELECT count(*) FROM delivery_attempt WHERE state='delivered'").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("case,status,state,stage,reason", [
+    ("applied", "SUBMITTED", "delivered", None, None),
+    ("document", "STOPPED", "failed", "submit", "材料已交接、申请未提交"),
+    ("absent", "STOPPED", "failed", "materials", "材料未在平台留下记录"),
+    ("offline", "UNKNOWN", "failed", "reconcile", "对账未完成：验证码"),
+])
+def test_reconcile_pending_claim_has_no_action_rights(db, tmp_path, monkeypatch, case, status, state, stage, reason):
+    db.execute("INSERT INTO attempt VALUES ('jobsdb', ?, ?, 1)", (JOB, SHA))
+    db.execute("INSERT INTO claim VALUES ('jobsdb', ?, 'upload', NULL, 2)", (JOB,))
+    before = snapshot(db, ("claim", "authorization", "attempt"))
+    reads = []
+
+    class ReadOnly:
+        def reconcile(self, filename, platform_ref):
+            reads.append(filename)
+            if case == "offline":
+                raise RuntimeError("验证码")
+            return dict(applied=case == "applied", material=case == "document", url=URL)
+
+    monkeypatch.setattr(ledger, "claim_step", lambda *a, **kw: pytest.fail("对账进行了占位"))
+    result = deliver(db, ReadOnly())
+    attempt = result["attempt"]
+    assert [result["status"], attempt["state"], attempt["stage"], attempt["reason"]] == [status, state, stage, reason]
+    assert reads == [FILE] and snapshot(db, before) == before
+    projection = ledger.status(db, **KEY, include_claims=True)
+    assert projection["needs_verification"] and not projection["evidence"]
+    detail = attempt["detail"]
+    assert detail["source"] == "reconcile" and detail["platform_job_id"] == JOB
+    assert {"judge", "url", "evidence_path", "expected", "observed", "stage"} <= detail.keys()
+    assert json.loads((Path(detail["evidence_path"]) / "result.json").read_text()) == detail
+    if case == "document":
+        assert "再次执行会开新 attempt" in detail["retry"]
+    if case == "offline":
+        argv = shlex.split(detail["retry_reconcile"])[3:]
+        class Recovered(ReadOnly):
+            def __enter__(self):
+                return self
+            def __exit__(self, *_):
+                pass
+            def reconcile(self, *args):
+                return dict(applied=True, url=URL)
+        monkeypatch.setattr(cli, "JobsDBSource", lambda *a, **kw: Recovered())
+        assert cli.main(argv) == 0
+        latest, original = ledger.attempt_history(db, **KEY)
+        assert latest["id"] != original["id"] and latest["state"] == "delivered"
+        assert original == projection["latest_attempt"] and snapshot(db, before) == before
+    assert not db.execute("SELECT 1 FROM delivery_attempt WHERE state='running'").fetchone()
+
+
+def test_lost_submit_response_reconciles_without_forging_receipt(db, tmp_path, monkeypatch):
+    calls = []
+    claim = ledger.claim_step
+    def tracked(*args, **kwargs):
+        calls.append(kwargs["step"])
+        return claim(*args, **kwargs)
+    monkeypatch.setattr(ledger, "claim_step", tracked)
+    for action in ("upload", "apply"):
+        ledger.set_authorization(db, platform="jobsdb", action=action, max_outbound=2, expires_at=4102444800)
+    class LostResponse(Source):
+        def success_page(self):
+            raise ConnectionError("连接已断开")
+    source = LostResponse(tmp_path)
+    result = deliver(db, source)
+    assert result["status"] == "SUBMITTED" and result["attempt"]["detail"]["source"] == "reconcile"
+    assert calls == source.actions() == ["upload", "apply"]
+    assert list(result["evidence"]) == ["upload"]
+    assert deliver(db, object())["status"] == "SKIPPED"
+    assert len(ledger.attempt_history(db, **KEY)) == 1
+
+
+def test_retry_after_failure_keeps_the_original(db, tmp_path):
+    source = Source(tmp_path)
+    first = deliver(db, source)["attempt"]
+    assert first["state"] == "failed"
+    before = ledger.attempt_history(db, **KEY)
+    result = deliver(db, source)["attempt"]
+    latest, original = ledger.attempt_history(db, **KEY)
+    assert result["id"] == latest["id"] != first["id"]
+    assert original == before[0] and latest["state"] == "failed"
+    assert not source.actions()
+
+
+def test_cli_skip_does_not_construct_source_or_read_files(db, tmp_path, monkeypatch, capsys):
+    attempt = ledger.open_attempt(db, **KEY, material_sha256=SHA)
+    ledger.finish_attempt(db, attempt, state="delivered")
+    before = snapshot(db, ("delivery_attempt", "claim", "authorization"))
+    monkeypatch.setattr(cli, "JobsDBSource", lambda *a, **kw: pytest.fail("启动了浏览器来源"))
+    assert cli.main(["--data-dir", str(tmp_path), "--job", JOB,
+                     "--resume", "unavailable", "--answers", "unavailable"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "SKIPPED" and result["attempt"]["id"] == attempt
+    assert snapshot(db, before) == before
+
+
+@pytest.fixture(scope="module")
+def offline_dom():
+    """Exercise Playwright selectors against inline HTML. The page has no network access."""
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as pw, pw.chromium.launch() as browser:
+        context = browser.new_context(offline=True)
+        page = context.new_page()
+        page.set_default_timeout(300)
+        yield page
+
+
+@pytest.mark.parametrize("case,applied,material", [
+    ("detail", True, None), ("history", True, None), ("page2", True, None), ("filename", False, True),
+    ("ref", False, True), ("absent", False, False), ("captcha", None, None), ("unknown-row", None, None),
+])
+def test_read_platform_records_uses_only_expected_pages(offline_dom, case, applied, material):
+    from types import SimpleNamespace
+    from jobpilot.jobsdb_apply import DeliveryStopped, read_platform_records
+    from jobpilot.jobsdb_documents import RESUME_URL
+    from test_jobsdb_documents import FIRST, item, library
+
+    history = "https://hk.jobsdb.com/my-activity/applied-jobs"
+    account = '<span data-automation="account name">Account</span>'
+    def record(job):
+        return f'<li><a href="{URL.rsplit("/", 1)[0]}/{job}">Position</a><p>Applied on Jobsdb 30 Nov 2026</p></li>'
+    html = {URL: account + '<p data-automation="jobAdDetails">Description</p>',
+            history: account + record("666") + f'<a href="{URL}">Recommended job</a>',
+            RESUME_URL: library(item(FIRST, "Example.pdf", "Added today"), 1)}
+    if case == "detail":
+        html[URL] += "<p>You applied on 30 Nov 2026</p>"
+    elif case == "history":
+        html[history] += record(JOB)
+    elif case == "page2":
+        html[history] += f'<a rel="next" href="{history}?page=2">Next</a>'
+        html[history + "?page=2"] = record(JOB)
+    elif case == "captcha":
+        html[history] = "<h1>Just a moment...</h1>"
+    elif case == "unknown-row":
+        html[history] = f"<p>Applied on Jobsdb 30 Nov 2026</p><aside><a href='{URL}'>Recommended</a></aside>"
+
+    visited = []
+    class InlinePage:
+        def goto(self, url, **_):
+            self.url = url
+            visited.append(url)
+            offline_dom.set_content(html[url])
+            return SimpleNamespace(status=200, headers={})
+        def __getattr__(self, name):
+            return getattr(offline_dom, name)
+
+    page = InlinePage()
+    if applied is None:
+        with pytest.raises(DeliveryStopped):
+            read_platform_records(page, JOB, FILE, None)
+    else:
+        result = read_platform_records(page, JOB, "Example.pdf" if case == "filename" else FILE,
+                                       FIRST if case == "ref" else None)
+        assert result["applied"] is applied and result.get("material") is material
+    assert visited[0] == URL and (RESUME_URL in visited) == (applied is False)
+
+
+def test_interrupted_form_is_reconciled_before_return(db, tmp_path):
+    class Interrupted(Source):
+        def observe(self):
+            raise KeyboardInterrupt
+    result = deliver(db, Interrupted(tmp_path))
+    assert result["status"] == "STOPPED" and result["reason"] == "KeyboardInterrupt"
+    attempt, = ledger.attempt_history(db, **KEY)
+    assert attempt["state"] == "failed" and attempt["stage"] == "materials"

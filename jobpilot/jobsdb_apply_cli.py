@@ -5,12 +5,13 @@ import json
 import re
 import sys
 from contextlib import closing, redirect_stdout
+from functools import partial
 from pathlib import Path
 
 from . import ledger, storage
 from .jobsdb_delivery import JobsDBSource
-from .jobsdb_apply import (RunLocked, configured_document, job_id, read_json, read_resume,
-                           run_delivery, run_lock, validate_answers)
+from .jobsdb_apply import (RunLocked, configured_document, delivery_state, job_id, read_json, read_resume,
+                           run_delivery, run_lock, skipped_delivery, validate_answers)
 
 
 class _Parser(argparse.ArgumentParser):
@@ -22,9 +23,11 @@ def main(argv=None):
     parser = _Parser(allow_abbrev=False)
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--job", required=True)
-    parser.add_argument("--resume", type=Path, required=True)
-    parser.add_argument("--answers", type=Path, required=True)
-    parser.add_argument("--submit", action="store_true", help="提交一次申请；不加时到复核页停止")
+    parser.add_argument("--resume", type=Path)
+    parser.add_argument("--answers", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--reconcile-only", type=int, metavar="ATTEMPT_ID", help="只读复核指定投递记录")
+    mode.add_argument("--submit", action="store_true", help="提交一次申请；不加时到复核页停止")
     try:
         args = parser.parse_args(argv)
         target = args.job if re.fullmatch("[0-9]+", args.job) else job_id(args.job)
@@ -32,18 +35,40 @@ def main(argv=None):
             raise ValueError("需要 JobsDB 岗位 URL 或编号")
         db = storage.initialize(args.data_dir)
         with run_lock(db.parent), closing(ledger.connect_writer(db)) as conn:
-            config = db.parent / "delivery.json"
-            document = configured_document(read_json(config)) if config.exists() else None
-            read_resume(args.resume)
-            with JobsDBSource(target, db.parent, allow_submit=args.submit) as source, redirect_stdout(sys.stderr):
-                result = run_delivery(conn, platform="jobsdb", platform_job_id=target,
-                                      filename=args.resume.name, resume_bytes=lambda: read_resume(args.resume),
-                                      answers=validate_answers(read_json(args.answers)), source=source,
-                                      existing_document=document)
+            state = delivery_state(conn, platform="jobsdb", platform_job_id=target)
+            result = skipped_delivery(state)
+            if result is None:
+                input_error = None
+                previous = None
+                if args.reconcile_only is not None:
+                    previous = next((a for a in state["attempts"] if a["id"] == args.reconcile_only), None)
+                    if previous is None:
+                        raise ValueError("该岗位没有可对账的投递记录")
+                    detail = previous["detail"] or {}
+                    upload = state["evidence"].get("upload", {})
+                    filename = detail.get("filename") or upload.get("filename", "")
+                    document = detail.get("platform_ref") or upload.get("platform_ref")
+                    resume, answers = b"", {}
+                else:
+                    if args.resume is None or args.answers is None:
+                        raise ValueError("投递需要 --resume 和 --answers")
+                    filename, resume = args.resume.name, partial(read_resume, args.resume)
+                    document, answers = None, {}
+                    try:
+                        config = db.parent / "delivery.json"
+                        document = configured_document(read_json(config)) if config.exists() else None
+                        answers = validate_answers(read_json(args.answers))
+                    except (OSError, ValueError, RecursionError) as exc:
+                        input_error = exc
+                with redirect_stdout(sys.stderr), JobsDBSource(target, db.parent, allow_submit=args.submit) as source:
+                    result = run_delivery(conn, platform="jobsdb", platform_job_id=target, filename=filename,
+                                          resume_bytes=resume, answers=answers, source=source,
+                                          existing_document=document, reconcile_attempt=previous,
+                                          input_error=input_error)
         code = 0 if result["status"] in ("SUBMITTED", "SKIPPED") else 1
     except Exception as exc:
         code = 2 if isinstance(exc, RunLocked) else 1
-        result = dict(status="ERROR", reason=str(exc), claims=[], evidence={})
+        result = dict(status="ERROR", reason=str(exc), attempt=None, claims=[], evidence={})
     print(json.dumps(result, ensure_ascii=False))
     return code
 

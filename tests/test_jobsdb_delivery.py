@@ -159,6 +159,8 @@ class Solver:
 def deliver(tmp_path, form, answers=None, browser=None):
     with live.JobsDBSource(JOB, tmp_path, browser=browser) as source:
         source.page = form
+        source.reconcile = lambda filename, ref: dict(applied=False, material=any(
+            d['name'] == filename for d in form.docs), url=URL)
         with closing(ledger.connect_writer(storage.initialize(tmp_path))) as db:
             for step in ('upload', 'apply'):
                 ledger.set_authorization(db, platform='jobsdb', action=step, max_outbound=1, expires_at=4102444800)
@@ -211,7 +213,7 @@ def test_verified_bytes_new_document_and_review(tmp_path, review_id):
         assert result['status'] == 'STOPPED'
         assert result['evidence']['upload']['platform_ref'] == 'new'
     else:
-        assert result['status'] == 'UNKNOWN' and result['evidence'] == {}
+        assert result['status'] == 'STOPPED' and result['evidence'] == {}
     assert form.actions == ['open chooser', 'upload', 'select new', 'Continue', 'Continue', 'Continue']
     assert form.url == URL + '/apply/review'
 
@@ -234,17 +236,17 @@ def test_review_without_radios_uses_document_selection(tmp_path, files, verified
         assert review['judge_upload'] == result['evidence']['upload'] == {
             'platform_ref': 'new', 'filename': CV}
     else:
-        assert result['status'] == 'UNKNOWN' and result['evidence'] == {}
+        assert result['status'] == 'STOPPED' and result['evidence'] == {}
         assert review['judge_upload'] is None and review['reason'] == '复核页文件不匹配'
 
 
 def test_timeout_reports_no_new_document_and_never_retries(tmp_path):
     form = Form(timeout=True)
     result = deliver(tmp_path, form)
-    assert result['status'] == 'UNKNOWN' and result['reason'] == '没有新增选项'
+    assert result['status'] == 'STOPPED' and result['reason'] == '没有新增选项'
     assert result['claims'] == ['upload'] and result['review']['judge_upload'] is None
     assert form.actions == ['open chooser', 'upload']
-    assert deliver(tmp_path, form)['status'] == 'UNKNOWN'
+    assert deliver(tmp_path, form)['status'] == 'STOPPED'
     assert form.actions == ['open chooser', 'upload']
 
 def test_inline_question_blocks_upload_on_empty_answers(tmp_path):

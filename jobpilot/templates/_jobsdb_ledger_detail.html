@@ -3,6 +3,20 @@
 {%- endmacro %}
 
 {% macro ledger_detail(status) %}
+  <table aria-label="投递尝试历史">
+    <caption>投递尝试历史</caption>
+    <thead><tr><th>开始时间</th><th>状态</th><th>阶段</th><th>原因</th><th>证据目录或日志</th></tr></thead>
+    <tbody>
+      {% for a in status.attempts %}
+        <tr><td>{{ utc_time(a.started_at) }}</td><td>{{ attempt_label(a) }}</td>
+          <td>{{ {'materials':'材料交接', 'submit':'提交', 'reconcile':'只读对账'}.get(a.stage, '—') }}</td>
+          <td>{{ public_reason(a.reason) or '—' }}</td><td>{{ (a.detail or {}).get('evidence_path', 'jobpilot.sqlite3') }}</td></tr>
+      {% else %}
+        <tr><td colspan="5">尚无投递记录</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <details><summary>内部账目</summary>
   <dl aria-label="内部账目">
     <dt>简历</dt><dd>{{ status.resume }}</dd>
     <dt>申请</dt><dd>{{ status.application }}</dd>
@@ -11,4 +25,5 @@
       <dt>{{ label }}</dt><dd>{{ authorization_amount(auth) if auth else '待授权' }}</dd>
     {% endfor %}
   </dl>
+  </details>
 {% endmacro %}

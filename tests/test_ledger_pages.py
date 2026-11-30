@@ -10,7 +10,6 @@ from test_pages import definition_values, page, visible_text
 DOCUMENT_ID = "12345678-abcd-4000-8000-000000000000"
 APPLICATION_URL = "https://hk.jobsdb.com/job/42/apply/success"
 RESUME_FILENAME = "示例简历.pdf"
-UNCERTAIN = "结果未明，请到 JobsDB 核对"
 LIMITS = {
     "上传": "上限 4 次 · 已用 2 次 · 有效余量 0 次 · 到期 1970-01-01 00:01:40 UTC",
     "提交": "上限 5 次 · 已用 1 次 · 有效余量 4 次 · 到期 2100-01-01 00:00:00 UTC",
@@ -32,10 +31,10 @@ def projection(client):
     selector = ".//dl[@class='jobsdb-evidence']"
     fields = definition_values(item.find(selector))
     assert fields == definition_values(detail.find(selector))
-    assert list(fields) == ["简历", "申请", "送达"]
+    assert list(fields) == ["简历", "投递"]
     listing_advanced = item.find(".//details")
     vacancy_advanced = detail.find(".//details[@id='advanced']")
-    ledger_selector = "./dl[@aria-label='内部账目']"
+    ledger_selector = "./details/dl[@aria-label='内部账目']"
     internal = definition_values(vacancy_advanced.find(ledger_selector))
     assert internal == definition_values(listing_advanced.find(ledger_selector))
     for advanced in (vacancy_advanced, listing_advanced):
@@ -53,18 +52,18 @@ def projection(client):
 def test_empty_ledger_projects_pending_authorization(workbench):
     client, _ = workbench
     assert projection(client) == (
-        {"简历": "未选择简历", "申请": "尚未申请", "送达": "未送达"},
+        {"简历": "未选择简历", "投递": "未送达"},
         {"简历": "尚未上传", "申请": "尚未申请", "上传": "待授权", "提交": "待授权"},
     )
 
 
 @pytest.mark.parametrize(("upload", "apply", "public", "internal"), [
-    (None, "absent", (UNCERTAIN, "尚未申请", "未送达"), ("上传结果未明", "尚未申请")),
-    (DOCUMENT_ID, None, (RESUME_FILENAME, UNCERTAIN, "未送达"),
-     (f"已上传（平台编号 {DOCUMENT_ID}）", "结果未明，不要重试")),
-    (DOCUMENT_ID, APPLICATION_URL, (RESUME_FILENAME, "已提交", "已送达"),
+    (None, "absent", ("未选择简历", "未送达"), ("材料占位无证据", "尚未申请")),
+    (DOCUMENT_ID, None, (RESUME_FILENAME, "未送达"),
+     (f"已上传（平台编号 {DOCUMENT_ID}）", "提交占位无证据")),
+    (DOCUMENT_ID, APPLICATION_URL, (RESUME_FILENAME, "已送达"),
      (f"已上传（平台编号 {DOCUMENT_ID}）", f"已提交（平台凭据 {APPLICATION_URL}）")),
-    ("absent", APPLICATION_URL, ("未选择简历", "已提交", "未送达"),
+    ("absent", APPLICATION_URL, ("未选择简历", "未送达（本次未选简历）"),
      ("尚未上传", f"已提交（平台凭据 {APPLICATION_URL}）")),
 ])
 def test_both_pages_project_job_evidence_after_expiry(workbench, upload, apply, public, internal):
@@ -81,12 +80,12 @@ def test_both_pages_project_job_evidence_after_expiry(workbench, upload, apply, 
         encoded = json.dumps(evidence) if ref is not None else None
         db.execute("INSERT INTO claim VALUES ('jobsdb', 'cedar-001', ?, ?, 11)", (step, encoded))
     assert projection(client) == (
-        dict(zip(("简历", "申请", "送达"), public, strict=True)),
+        dict(zip(("简历", "投递"), public, strict=True)),
         {"简历": internal[0], "申请": internal[1], **LIMITS},
     )
     untouched = page(client, "/vacancies/jobsdb-naze").find(".//dl[@class='jobsdb-evidence']")
     assert definition_values(untouched)["简历"] == "未选择简历"
-    assert definition_values(untouched)["申请"] == "尚未申请"
+    assert definition_values(untouched)["投递"] == "未送达"
 
     limits = page(client, "/platforms/jobsdb").find(".//aside/details")
     assert "open" not in limits.attrib
@@ -105,3 +104,37 @@ def test_other_platform_shows_own_settings_without_job_projection(workbench):
     assert definition_values(page(client, "/platforms/jobsdb").find(".//aside/details/dl[@class='authorization']")) == {
         "动作授权": "待授权"
     }
+
+
+def test_both_pages_show_latest_attempt_and_keep_previous_failure(workbench):
+    from jobpilot import ledger
+
+    client, db = workbench
+    key = dict(platform="jobsdb", platform_job_id="cedar-001", material_sha256="ab" * 32)
+    first = ledger.open_attempt(db, **key)
+    ledger.finish_attempt(db, first, state="failed", stage="submit", reason="材料已交接、申请未提交",
+                          detail=dict(observed=dict(submit_clicked=True), evidence_path="evidence/first"))
+    assert projection(client)[0] == {"简历": "未选择简历", "投递": "失败 · 停在提交点击后"}
+    second = ledger.open_attempt(db, **key)
+    ledger.finish_attempt(db, second, state="delivered", detail={"source": "reconcile"})
+    assert projection(client)[0] == {"简历": "未选择简历", "投递": "已送达"}
+    for route in ("/vacancies/jobsdb-cedar", "/platforms/jobsdb"):
+        doc = page(client, route)
+        table = next(t for t in doc.findall(".//table") if "evidence/first" in visible_text(t))
+        assert table.find("caption").text == "投递尝试历史"
+        rows = table.findall("./tbody/tr")
+        assert len(rows) == 2
+        assert "已送达" in visible_text(rows[0])
+        assert "失败 · 停在提交点击后" in visible_text(rows[1])
+        assert "材料已交接、申请未提交" in visible_text(rows[1])
+
+
+def test_migrated_material_evidence_without_submission_shows_submit_stage(workbench):
+    from jobpilot import ledger
+
+    client, db = workbench
+    key = dict(platform="jobsdb", platform_job_id="cedar-001", material_sha256="ab" * 32)
+    attempt = ledger.open_attempt(db, **key)
+    ledger.finish_attempt(db, attempt, state="failed", stage="submit", reason="材料已交接、申请未取得确认",
+                          detail=dict(source="migration_v9", observed="有材料证据，无提交证据"))
+    assert projection(client)[0]["投递"] == "失败 · 停在提交"

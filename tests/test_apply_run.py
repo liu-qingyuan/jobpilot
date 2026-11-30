@@ -50,8 +50,8 @@ def test_delivery_projects_two_receipts(tmp_path, db):
 
 
 @pytest.mark.parametrize("mode,code,actions,expected", [
-    ("before-click", 81, [], "UNKNOWN"),
-    ("after-click", 82, ["upload"], "UNKNOWN"),
+    ("before-click", 81, [], "STOPPED"),
+    ("after-click", 82, ["upload"], "STOPPED"),
     ("after-evidence", 83, ["upload", "apply"], "SKIPPED"),
 ])
 def test_process_restart(tmp_path, db, mode, code, actions, expected):
@@ -63,8 +63,9 @@ def test_process_restart(tmp_path, db, mode, code, actions, expected):
     for restarted in (False, True):
         if restarted:
             proc = worker(tmp_path, "reopen")
-            assert proc.returncode == int(expected == "UNKNOWN"), proc.stderr
+            assert proc.returncode == int(expected == "STOPPED"), proc.stderr
             assert json.loads(proc.stdout)["status"] == expected
+            assert not db.execute("SELECT 1 FROM delivery_attempt WHERE state='running'").fetchone()
         assert usage(db) == {"upload": 1, "apply": int(expected == "SKIPPED")}
         assert Source(tmp_path).actions() == actions
         assert list(map(tuple, db.execute("SELECT * FROM claim"))) == claims
@@ -95,7 +96,7 @@ def test_material_changed_after_claim(tmp_path, db, change, step):
     assert step in result["claims"] and step not in result["evidence"]
     counts = {"upload": 1, "apply": int(step == "apply")}
     assert usage(db) == counts
-    assert deliver(db, source)["status"] == "UNKNOWN"
+    assert deliver(db, source)["status"] == "STOPPED"
     assert usage(db) == counts
     assert source.actions() == ([] if step == "upload" else ["upload"])
 
@@ -105,7 +106,7 @@ def test_unknown_upload_blocks_apply(tmp_path, db):
     digest = db.execute("SELECT material_sha256 FROM attempt").fetchone()[0]
     with pytest.raises(ledger.MissingUploadEvidence):
         ledger.claim_step(db, **KEY, step="apply", material_sha256=digest)
-    assert deliver(db, Source(tmp_path))["status"] == "UNKNOWN"
+    assert deliver(db, Source(tmp_path))["status"] == "STOPPED"
     assert usage(db) == {"upload": 1, "apply": 0}
     assert Source(tmp_path).actions() == ["upload"]
 
@@ -240,14 +241,14 @@ def test_absent_library_document_never_claims_or_uploads(tmp_path, db):
 
 
 @pytest.mark.parametrize("occurrences", [0, 2])
-def test_library_document_ambiguous_review_stays_unknown(tmp_path, db, occurrences):
+def test_library_document_ambiguous_review_reconciles(tmp_path, db, occurrences):
     class Ambiguous(LibrarySource):
         def review(self, filename):
             return replace(super().review(filename), filename_count=occurrences)
 
     source = Ambiguous(tmp_path)
     result = deliver(db, source, existing_document=LIBRARY_ID)
-    assert result["status"] == "UNKNOWN" and result["claims"] == ["upload"]
+    assert result["status"] == "STOPPED" and result["claims"] == ["upload"]
     assert not result["evidence"] and source.actions() == []
 
 
@@ -255,6 +256,9 @@ def test_library_document_owned_by_another_claim_preserves_quota(tmp_path, db):
     source = LibrarySource(tmp_path)
     assert deliver(db, source, existing_document=LIBRARY_ID)["status"] == "SUBMITTED"
     class OtherJob(LibrarySource):
+        def reconcile(self, filename, platform_ref):
+            return dict(applied=False, material=True, url=URL + "0")
+
         def observe(self):
             return replace(super().observe(), url=URL + "0")
 

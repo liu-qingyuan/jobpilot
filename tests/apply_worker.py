@@ -35,6 +35,9 @@ class Source:
         path = self.directory / "actions"
         return path.read_text().splitlines() if path.exists() else []
 
+    def reconcile(self, filename, platform_ref):
+        return dict(applied="apply" in self.actions(), material="upload" in self.actions(), url=URL)
+
     def observe(self):
         self.reads += 1
         if self.window == "before-click" and self.reads == 3:

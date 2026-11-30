@@ -51,7 +51,7 @@
             <button type="submit">投递</button>
           </form>
           {% if result %}
-            <p>本次投递结果：{{ result.status }} {{ result.reason }}</p>
+            <p>本次投递结果：{{ result.status }} {{ public_reason(result.attempt.reason) if result.attempt and result.attempt.state == "failed" else result.reason }}</p>
             {% if result.questions %}
               <ul aria-label="岗位问卷">
                 {% for name, question in result.questions.items() %}
@@ -85,10 +85,10 @@
         {% if job.ledger_status %}
           {{ ledger_detail(job.ledger_status) }}
           {% set upload = job.ledger_status.evidence.get('upload') %}
-          <dl aria-label="平台文档">
+          <details><summary>平台文档</summary><dl aria-label="平台文档">
             <dt>本岗使用的平台文档</dt>
             <dd>{% if upload %}{% if upload.filename %}{{ upload.filename }} · {% endif %}{{ upload.platform_ref }}{% else %}尚无取证的上传{% endif %}</dd>
-          </dl>
+          </dl></details>
         {% endif %}
       </details>
     </div>

@@ -20,14 +20,17 @@ def args(tmp_path):
 
 @pytest.mark.parametrize("raw", ['{"q":"x","q":"y"}', '[]', '{"q":""}', '{"q":[]}', '{"q":1}',
                                  '{"q":null}', '{"q":["x","x"]}', '{"q":[{}]}', '{"":"x"}', '{'])
-def test_invalid_answers(args, tmp_path, raw, capsys):
+def test_invalid_answers(args, tmp_path, raw, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "JobsDBSource", lambda *a, **kw: Source(tmp_path))
     (tmp_path / "answers").write_text(raw)
     assert cli.main(args) == 1
-    assert json.loads(capsys.readouterr().out)["status"] == "ERROR"
-
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "STOPPED" and result["attempt"]["stage"] == "materials"
+    assert result["claims"] == []
 
 @pytest.mark.parametrize("kind", ["directory", "link", "fifo"])
-def test_nonregular_resume(args, tmp_path, kind, capsys):
+def test_nonregular_resume(args, tmp_path, kind, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "JobsDBSource", lambda *a, **kw: Source(tmp_path))
     resume = tmp_path / "cv"
     resume.unlink()
     if kind == "directory":
@@ -59,8 +62,10 @@ def test_unavailable_browser(args, capsys, monkeypatch):
         raise RuntimeError("浏览器连接失败")
     monkeypatch.setattr(cli.JobsDBSource, "_open", unavailable)
     assert cli.main(args) == 1
-    assert json.loads(capsys.readouterr().out) == dict(status="ERROR", claims=[], evidence={},
-                                                      reason="浏览器连接失败")
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "UNKNOWN" and result["reason"] == "对账未完成：浏览器连接失败"
+    assert result["attempt"]["state"] == "failed" and result["attempt"]["stage"] == "reconcile"
+    assert result["claims"] == [] and result["evidence"] == {}
 
 
 @pytest.mark.parametrize("last", [[], ["wrong"], ["https://example.org/job/123"]])
