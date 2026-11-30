@@ -12,6 +12,8 @@ JobsDB 已接入真实岗位读取、账户简历库同步和单岗投递。登�
 ./.venv/bin/python -m jobpilot --data-dir /tmp/jobpilot-live --port 5055
 ```
 
+打开 `/profile` 可查看只读的「公共简历」汇总页。
+
 静态原型保留为设计参考，可用 `open prototype/index.html` 打开。
 
 ## 目录导航

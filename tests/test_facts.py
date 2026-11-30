@@ -102,17 +102,18 @@ def test_invalid_second_row_rolls_back_import(tmp_path, invalid, reason):
         assert not conn.in_transaction
 
 
-def test_home_renders_public_facts_as_label_and_value_only(tmp_path):
+@pytest.mark.parametrize("path", ["/", "/profile"])
+def test_public_facts_render_as_label_and_value_only(tmp_path, path):
     client = create_app(tmp_path).test_client()
-    empty_home = page(client, "/")
-    section = empty_home.find(".//section[@class='profile-facts']")
-    assert [item.tag for item in section] == ["p"]
-    assert visible_text(section) == EMPTY_MESSAGE
+    empty_page = page(client, path)
+    section = empty_page.find(".//section[@class='profile-facts']")
+    assert [item.tag for item in section] == (["p"] if path == "/" else ["h2", "p"])
+    assert visible_text(section.find("p")) == EMPTY_MESSAGE
 
     with closing(storage.connect(tmp_path / "jobpilot.sqlite3")) as conn:
         import_facts(conn, SAMPLE)
-    home = page(client, "/")
-    section = home.find(".//section[@class='profile-facts']")
+    document = page(client, path)
+    section = document.find(".//section[@class='profile-facts']")
     assert visible_text(section.find("h2")) == "公共资料"
     cards = section.findall(".//article")
     assert [visible_text(card.find("h3")) for card in cards] == TITLES
@@ -124,11 +125,11 @@ def test_home_renders_public_facts_as_label_and_value_only(tmp_path):
             [entry["label"], entry["value"]] for entry in sample_rows if entry["group"] == group
         ]
     assert visible_text(cards[-1].find("p")) == "未填写"
-    assert all(word not in visible_text(home) for word in (
+    assert all(word not in visible_text(document) for word in (
         "identity", "contact", "grp", "updated_at", "UNKNOWN", "EVIDENCED", "SUBMITTED",
     ))
     assert all(node.tag not in {"a", "form", "input", "button", "iframe", "base"} for node in section.iter())
-    assert [link.get("href") for link in home.iter("a")] == [link.get("href") for link in empty_home.iter("a")]
+    assert [link.get("href") for link in document.iter("a")] == [link.get("href") for link in empty_page.iter("a")]
 
 
 def run_import(path, data_dir):

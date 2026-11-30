@@ -1,6 +1,9 @@
 <section class="profile-facts" aria-label="公共资料">
-  {% if profile_facts | selectattr("rows") | first %}
+  {% set has_facts = profile_facts | selectattr("rows") | first %}
+  {% if has_facts or show_empty_heading %}
     <h2>公共资料</h2>
+  {% endif %}
+  {% if has_facts %}
     <div class="profile-fact-grid">
       {% for group in profile_facts %}
         <article class="panel profile-fact-card">

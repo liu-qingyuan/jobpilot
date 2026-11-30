@@ -152,10 +152,10 @@ a.platform-card:hover { border-color: var(--forest); }
 .badge.blocked { color: #775016; background: #f9edcf; }
 .badge.done { color: #225940; background: #e1eee5; }
 .badge.violet { color: #553d73; background: #eee6f7; }
-.document-library { margin-top: 1.5rem; overflow-wrap: anywhere; }
-.document-library ul { margin: 0; padding: 0; list-style: none; }
-.document-library li { padding: .65rem 0; border-top: 1px solid var(--line); }
-.document-library .meta { margin: .25rem 0 0; }
+.document-library, .profile-resumes, .delivery-summary { margin-top: 1.5rem; overflow-wrap: anywhere; }
+.document-library ul, .profile-resumes ul { margin: 0; padding: 0; list-style: none; }
+.document-library li, .profile-resumes li { padding: .65rem 0; border-top: 1px solid var(--line); }
+.document-library .meta, .profile-resumes .meta { margin: .25rem 0 0; }
 .settings { padding: 1rem; }
 .settings-note { margin-top: .75rem; font-size: .9rem; }
 dl { margin: .65rem 0 0; }

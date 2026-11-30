@@ -1,7 +1,9 @@
 import json
+import os
 import re
 import sqlite3
 from contextlib import closing
+from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -106,6 +108,114 @@ def definition_values(facts):
 
 def detail_facts(detail):
     return definition_values(detail.find(".//details/dl"))
+
+
+def test_profile_shows_a_read_only_summary(client, app):
+    profile = page(client, "/profile")
+    assert visible_text(profile.find(".//h1")) == "公共简历"
+    assert [visible_text(heading) for heading in profile.findall(".//h2")] == [
+        "公共资料", "本机简历", "平台简历库", "当前投递材料",
+    ]
+    assert [(visible_text(link), link.get("href"), link.get("aria-current"))
+            for link in profile.findall(".//nav/a")] == [
+        ("工作台", "/", None), ("公共简历", "/profile", "page"), ("待处理", "/inbox", None),
+    ]
+    assert profile.find(".//footer/a[@href='/'][.='返回工作台']") is not None
+    assert all(node.tag not in {"form", "input", "button", "textarea", "select", "script"}
+               and "action" not in node.attrib for node in profile.iter())
+    assert {rule.rule for rule in app.url_map.iter_rules() if "POST" in rule.methods} == {
+        "/vacancies/<alias_id>/deliver", "/platforms/<channel>/authorization",
+    }
+
+
+def test_profile_lists_only_regular_local_resume_metadata(client, data_dir):
+    selector = ".//section[@aria-labelledby='local-resumes-heading']"
+    assert "还没有本机简历" in visible_text(page(client, "/profile").find(selector))
+    resumes = data_dir / "resumes"
+    resumes.mkdir()
+    assert "还没有本机简历" in visible_text(page(client, "/profile").find(selector))
+
+    resume = resumes / "示例.pdf"
+    resume.write_bytes(b"private resume bytes".ljust(71066, b" "))
+    stamp = datetime(2025, 2, 3, 14, 25).timestamp()
+    os.utime(resume, (stamp, stamp))
+    (resumes / "linked.pdf").symlink_to(resume)
+    (resumes / "subdirectory").mkdir()
+    os.mkfifo(resumes / "named-pipe")
+
+    section = page(client, "/profile").find(selector)
+    assert [visible_text(row) for row in section.findall("./ul/li")] == ["示例.pdf 69.4 KiB · 2025-02-03 14:25"]
+    assert not section.findall(".//a")
+    assert "private resume bytes" not in visible_text(section)
+
+
+def test_profile_summarizes_delivery_materials(client, data_dir, sample_data, monkeypatch):
+    resume = data_dir / "简历.pdf"
+    resume.write_bytes(b"private resume content")
+    document = "00000000-1111-2222-3333-444444444444"
+    config = {"resume": str(resume), "document": document,
+              "answers": {"private question": "private answer", "choices": ["first", "second"]}}
+    path = data_dir / "delivery.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+
+    def reject_resume_open(file, *args, **kwargs):
+        assert file != resume, "The profile page opened a resume"
+        return original_open(file, *args, **kwargs)
+
+    original_open = Path.open
+    monkeypatch.setattr(Path, "open", reject_resume_open)
+    monkeypatch.setattr(jobsdb_apply, "read_resume", reject_resume_open)
+    selector = ".//section[@aria-labelledby='delivery-materials-heading']"
+    profile = page(client, "/profile")
+    fields = definition_values(profile.find(selector + "/dl"))
+    assert str(resume) in fields["简历路径"] and "存在，可读取的常规文件" in fields["简历路径"]
+    assert document in fields["平台文档"] and "不在平台简历库中" in fields["平台文档"]
+    assert fields["问卷答案"] == "2 条"
+    assert all(secret not in visible_text(profile) for secret in (
+        "private resume content", "private question", "private answer", "choices", "first", "second",
+    ))
+
+    sample_data.execute("INSERT INTO jobsdb_document VALUES (?,?,?,?,?,?)",
+                        (document, "示例.pdf", 1, 0, "Added today", 3))
+    fields = definition_values(page(client, "/profile").find(selector + "/dl"))
+    assert fields["平台文档"] == document
+
+    del config["document"]
+    path.write_text(json.dumps(config), encoding="utf-8")
+    fields = definition_values(page(client, "/profile").find(selector + "/dl"))
+    assert fields["平台文档"] == "未指定（将上传新文件）"
+
+
+@pytest.mark.parametrize(("contents", "message"), [
+    (None, "找不到 delivery.json"),
+    ("{", "JSON 格式无效"),
+    ('{"resume": 12, "answers": {}}', "resume 须为有效的绝对路径字符串"),
+    ('{"resume": "/sample.pdf", "answers": []}', "答案必须是 JSON 对象"),
+    ('{"resume": "/sample.pdf", "answers": {}, "document": 12}', "document 需要平台文档 UUID"),
+    ('{"resume": "/\\ud800.pdf", "answers": {}}', "resume 包含无效字符"),
+])
+def test_profile_reports_delivery_configuration_errors(client, data_dir, contents, message):
+    if contents is not None:
+        (data_dir / "delivery.json").write_text(contents, encoding="utf-8")
+    profile = page(client, "/profile")
+    section = profile.find(".//section[@aria-labelledby='delivery-materials-heading']")
+    assert message in visible_text(section)
+
+
+def test_profile_checks_delivery_resume_paths_without_following_symlinks(client, data_dir):
+    resume = data_dir / "configured.pdf"
+    (data_dir / "delivery.json").write_text(json.dumps({"resume": str(resume), "answers": {}}), encoding="utf-8")
+    selector = ".//section[@aria-labelledby='delivery-materials-heading']/dl"
+    assert "不存在" in definition_values(page(client, "/profile").find(selector))["简历路径"]
+
+    resume.mkdir()
+    assert "存在，不可用（非常规文件）" in definition_values(page(client, "/profile").find(selector))["简历路径"]
+
+    resume.rmdir()
+    target = data_dir / "target.pdf"
+    target.write_bytes(b"sample")
+    resume.symlink_to(target)
+    assert "存在，不可用（符号链接）" in definition_values(page(client, "/profile").find(selector))["简历路径"]
 
 
 def test_home_shows_three_platform_links_and_a_disabled_website_card(client):
@@ -854,7 +964,7 @@ def test_navigation_assets_and_forms_stay_local(client):
         page_ids[path] = {element.attrib["id"] for element in document.iter() if "id" in element.attrib}
         nav_links = document.findall(".//nav/a")
         assert [(visible_text(link), link.attrib["href"]) for link in nav_links] == [
-            ("工作台", "/"), ("待处理", "/inbox"),
+            ("工作台", "/"), ("公共简历", "/profile"), ("待处理", "/inbox"),
         ]
         assert not any(element.tag in {"iframe", "base"}
                        for element in document.iter())
@@ -897,7 +1007,7 @@ def test_navigation_assets_and_forms_stay_local(client):
         assert "default-src 'none'" in policy and "form-action 'self'" in policy
 
     assert visited == {
-        "/", "/inbox", "/platforms/boss", "/platforms/jobsdb", "/platforms/offertoday",
+        "/", "/profile", "/inbox", "/platforms/boss", "/platforms/jobsdb", "/platforms/offertoday",
         "/vacancies/boss-shio", "/vacancies/jobsdb-cedar",
         "/vacancies/boss-tide", "/vacancies/jobsdb-field",
         "/vacancies/boss-kita", "/vacancies/jobsdb-naze", "/vacancies/offertoday-isle",
@@ -1221,21 +1331,28 @@ def test_missing_answers_visible_on_vacancy(client, data_dir, materials, monkeyp
 
 
 def test_jobsdb_document_library_is_read_only(client, sample_data):
-    listing = page(client, "/platforms/jobsdb")
+    paths = ("/platforms/jobsdb", "/profile")
     section = ".//section[@aria-label='平台简历库']"
-    assert "尚未同步（运行 python -m jobpilot.jobsdb_documents_cli）" in "".join(listing.find(section).itertext())
+    for path in paths:
+        library = page(client, path).find(section)
+        assert "尚未同步（运行 python -m jobpilot.jobsdb_documents_cli）" in "".join(library.itertext())
     assert page(client, "/platforms/boss").find(section) is None
     sample_data.executemany("INSERT INTO jobsdb_document VALUES (?,?,?,?,?,?)", [
-        ("11111111-abcd", "<新>.pdf", 1, 1, "Added today", 3),
-        ("22222222-abcd", "旧.docx", 0, 0, "Added yesterday", 3),
+        ("33333333-abcd", "a.docx", 0, 0, "Added yesterday", 3),
+        ("22222222-abcd", "a.docx", 0, 1, "Added last week", 3),
+        ("44444444-abcd", "b.docx", 0, 0, "Added last month", 3),
+        ("11111111-abcd", "<默认>.pdf", 1, 1, "Added today", 3),
     ])
-    listing = page(client, "/platforms/jobsdb")
-    library = listing.find(section)
-    assert [visible_text(row) for row in library.findall("./ul/li")] == [
-        "<新>.pdf 默认 对雇主可见 Added today · 11111111", "旧.docx Added yesterday · 22222222",
-    ]
-    assert not any(node.tag in {"form", "input", "button", "a", "script"} for node in library.iter())
-    assert [form.get("action") for form in listing.iter("form")] == ["/platforms/jobsdb/authorization"]
+    for path in paths:
+        listing = page(client, path)
+        library = listing.find(section)
+        assert [visible_text(row) for row in library.findall("./ul/li")] == [
+            "<默认>.pdf 默认 对雇主可见 Added today · 11111111", "a.docx 对雇主可见 Added last week · 22222222",
+            "a.docx Added yesterday · 33333333", "b.docx Added last month · 44444444",
+        ]
+        assert not any(node.tag in {"form", "input", "button", "a", "script"} for node in library.iter())
+        expected_forms = ["/platforms/jobsdb/authorization"] if path == "/platforms/jobsdb" else []
+        assert [form.get("action") for form in listing.iter("form")] == expected_forms
 
 
 def test_advanced_document_comes_from_this_jobs_upload(client, sample_data):

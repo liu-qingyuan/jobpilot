@@ -10,6 +10,7 @@ from flask import Flask, abort, g, redirect, render_template, request, session, 
 
 from . import jobsdb_apply, jobsdb_delivery, ledger, storage
 from .facts import grouped_facts
+from .profile import delivery_summary, local_resumes
 
 
 JOB_ROWS = """
@@ -91,6 +92,13 @@ def read_todos(db):
         ORDER BY t.priority, t.id
     """).fetchall()
     return pending + samples
+
+
+def read_documents(db):
+    return db.execute("""
+        SELECT id, name, is_default, is_public, updated_at FROM jobsdb_document
+        ORDER BY is_default DESC, name, id
+    """).fetchall()
 
 
 def delivery_materials(directory):
@@ -198,6 +206,14 @@ def create_app(data_dir: Path) -> Flask:
             profile_facts=grouped_facts(db()),
         )
 
+    @app.get("/profile")
+    def profile():
+        documents = read_documents(db())
+        return render_template(
+            "profile.html", profile_facts=grouped_facts(db()), documents=documents,
+            resumes=local_resumes(database.parent), delivery=delivery_summary(database.parent, documents),
+        )
+
     @app.get("/platforms/<channel>")
     def platform(channel):
         platform = db().execute("""
@@ -222,10 +238,7 @@ def create_app(data_dir: Path) -> Flask:
             jobs_by_list[row["list_name"]].append(job)
         groups = [(entry["name"], jobs_by_list[entry["name"]]) for entry in lists]
         settings = ledger.status(db(), platform=channel, platform_job_id=None)
-        documents = db().execute("""
-            SELECT id, name, is_default, is_public, updated_at FROM jobsdb_document
-            ORDER BY is_default DESC, name, id
-        """).fetchall() if channel == "jobsdb" else []
+        documents = read_documents(db()) if channel == "jobsdb" else []
         return render_template(
             "platform.html", platform=platform, groups=groups, count=len(rows), live_count=sum(map(is_live_job, rows)),
             authorizations=settings["authorizations"], documents=documents,

@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% set title = "公共简历" %}
+{% block content %}
+  <h1>{{ title }}</h1>
+  {% with show_empty_heading=true %}
+    {% include "profile_facts.html" %}
+  {% endwith %}
+  <section class="profile-resumes" aria-labelledby="local-resumes-heading">
+    <h2 id="local-resumes-heading">本机简历</h2>
+    {% if resumes %}
+      <ul>
+        {% for resume in resumes %}
+          <li>
+            <strong>{{ resume.name }}</strong>
+            <p class="meta">{{ resume.size }} · {{ resume.modified_at }}</p>
+          </li>
+        {% endfor %}
+      </ul>
+    {% else %}
+      <p class="meta">还没有本机简历</p>
+    {% endif %}
+  </section>
+  {% include "_document_library.html" %}
+  <section class="delivery-summary" aria-labelledby="delivery-materials-heading">
+    <h2 id="delivery-materials-heading">当前投递材料</h2>
+    {% if delivery.error %}
+      <p class="meta">{{ delivery.error }}</p>
+    {% else %}
+      <dl>
+        <dt>简历路径</dt>
+        <dd><code>{{ delivery.resume }}</code> · {{ delivery.resume_status }}</dd>
+        <dt>平台文档</dt>
+        <dd>
+          {% if delivery.document %}
+            <code>{{ delivery.document }}</code>
+            {% if delivery.document_missing %} · 此 UUID 不在平台简历库中{% endif %}
+          {% else %}
+            未指定（将上传新文件）
+          {% endif %}
+        </dd>
+        <dt>问卷答案</dt>
+        <dd>{{ delivery.answer_count }} 条</dd>
+      </dl>
+    {% endif %}
+  </section>
+  <footer class="return">
+    <a href="{{ url_for('home') }}">返回工作台</a>
+  </footer>
+{% endblock %}
