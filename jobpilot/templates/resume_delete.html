@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% set title = "删除 JobsDB 简历" %}
+{% block content %}
+  <p class="crumb"><a href="{{ url_for('platform', channel='jobsdb', _anchor='resumes') }}">JobsDB 简历库</a> ／ 删除</p>
+  <h1>{{ title }}</h1>
+  <section class="panel settings document-library">
+    <dl>
+      <dt>文件名</dt><dd>{{ document.name }}</dd>
+      <dt>UUID</dt><dd><code>{{ document.id }}</code></dd>
+    </dl>
+    <p class="resume-notice">删除不可逆。取消勾选后将直接删除，且不会保存本机备份。</p>
+    <form class="resume-delete-form" method="post" action="{{ url_for('delete_jobsdb_resume', document=document.id) }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <input type="hidden" name="confirm" value="1">
+      <input type="checkbox" name="backup" value="1" id="backup-before-delete" checked>
+      <label for="backup-before-delete">先下载备份再删除</label>
+      <div class="resume-actions">
+        <button class="delete-with-backup" type="submit">备份并删除</button>
+        <button class="delete-without-backup" type="submit">不备份直接删除</button>
+        <a href="{{ url_for('platform', channel='jobsdb', _anchor='resumes') }}">返回简历库</a>
+      </div>
+    </form>
+  </section>
+{% endblock %}

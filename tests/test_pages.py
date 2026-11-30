@@ -133,6 +133,9 @@ def test_profile_shows_local_management_and_platform_summary(client, app):
         "upload_resume": "/profile/resumes",
         "delete_resume": "/profile/resumes/delete",
         "set_delivery": "/profile/delivery",
+        "upload_jobsdb_resume": "/platforms/jobsdb/resumes/upload",
+        "download_jobsdb_resume": "/platforms/jobsdb/resumes/<document>/download",
+        "delete_jobsdb_resume": "/platforms/jobsdb/resumes/<document>/delete",
     }
 
 
@@ -1231,7 +1234,7 @@ def test_navigation_assets_and_forms_stay_local(client):
         forms = document.findall(".//form")
         expected = []
         if path == "/platforms/jobsdb":
-            expected = [path + "/authorization"]
+            expected = [path + "/authorization", path + "/resumes/upload"]
         elif path == "/profile":
             expected = ["/profile/facts"] * 6 + ["/profile/resumes"]
         elif path.startswith("/vacancies/jobsdb-"):
@@ -1609,13 +1612,13 @@ def test_missing_answers_visible_on_vacancy(client, data_dir, materials, monkeyp
     assert not materials.actions()
 
 
-def test_jobsdb_document_library_is_read_only(client, sample_data):
+def test_jobsdb_document_library_and_public_profile_summary(client, sample_data):
     path = "/platforms/jobsdb"
     section = ".//section[@id='resumes']"
     library = page(client, path).find(section)
     assert library is not None
     assert visible_text(library.find("h2")) == "JobsDB 简历库"
-    assert "尚未同步（运行 python -m jobpilot.jobsdb_documents_cli）" in "".join(library.itertext())
+    assert "当前快照没有简历" in "".join(library.itertext())
     for channel in ("boss", "offertoday"):
         assert page(client, f"/platforms/{channel}").find(".//section[@class='document-library']") is None
     profile = page(client, "/profile")
@@ -1629,19 +1632,20 @@ def test_jobsdb_document_library_is_read_only(client, sample_data):
     }
     assert summary.find(".//a[@href='/platforms/jobsdb#resumes']") is not None
     sample_data.executemany("INSERT INTO jobsdb_document VALUES (?,?,?,?,?,?)", [
-        ("33333333-abcd", "a.docx", 0, 0, "Added yesterday", 3),
-        ("22222222-abcd", "a.docx", 0, 1, "Added last week", 3),
-        ("44444444-abcd", "b.docx", 0, 0, "Added last month", 3),
-        ("11111111-abcd", "<默认>.pdf", 1, 1, "Added today", 3),
+        ("33333333-abcd-4000-8000-000000000000", "a.docx", 0, 0, "Added yesterday", 3),
+        ("22222222-abcd-4000-8000-000000000000", "a.docx", 0, 1, "Added last week", 3),
+        ("44444444-abcd-4000-8000-000000000000", "b.docx", 0, 0, "Added last month", 3),
+        ("11111111-abcd-4000-8000-000000000000", "<默认>.pdf", 1, 1, "Added today", 3),
     ])
     listing = page(client, path)
     library = listing.find(section)
     assert [visible_text(row) for row in library.findall("./ul/li")] == [
-        "<默认>.pdf 默认 对雇主可见 Added today · 11111111", "a.docx 对雇主可见 Added last week · 22222222",
-        "a.docx Added yesterday · 33333333", "b.docx Added last month · 44444444",
+        "<默认>.pdf 默认 对雇主可见 Added today · 11111111 下载备份 删除",
+        "a.docx 对雇主可见 Added last week · 22222222 下载备份 删除",
+        "a.docx Added yesterday · 33333333 下载备份 删除", "b.docx Added last month · 44444444 下载备份 删除",
     ]
-    assert not any(node.tag in {"form", "input", "button", "a", "script"} for node in library.iter())
-    assert [form.get("action") for form in listing.iter("form")] == ["/platforms/jobsdb/authorization"]
+    assert len(library.findall(".//form")) == 5
+    assert library.find(".//script") is None
     profile = page(client, "/profile")
     summary = profile.find(".//section[@aria-labelledby='platform-resumes-heading']")
     assert definition_values(summary.find("dl"))["JobsDB"] == "4 份 · 查看 JobsDB 简历库"

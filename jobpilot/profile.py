@@ -48,12 +48,16 @@ def _resume_folder(directory, *, create=False, write=False):
         os.close(fd)
 
 
-def upload_local_resume(directory, name, stream):
+def _validate_resume_upload_name(name):
     _validate_resume_name(name)
     if len(name) > MAX_RESUME_NAME:
         raise ValueError(f"文件名最多 {MAX_RESUME_NAME} 个字符")
     if Path(name).suffix.lower() not in RESUME_EXTENSIONS:
         raise ValueError("仅支持 PDF、DOC、DOCX、TXT、RTF 简历")
+
+
+def upload_local_resume(directory, name, stream):
+    _validate_resume_upload_name(name)
     contents = stream.read(MAX_RESUME_BYTES + 1)
     if len(contents) > MAX_RESUME_BYTES:
         raise ValueError("单份简历不能超过 5 MiB")
@@ -69,6 +73,22 @@ def upload_local_resume(directory, name, stream):
         except BaseException:
             os.unlink(name, dir_fd=folder)
             raise
+
+
+def read_local_resume(directory, name):
+    _validate_resume_upload_name(name)
+    with _resume_folder(directory) as folder:
+        fd = os.open(name, READ_FILE_FLAGS, dir_fd=folder)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("简历必须是本机目录中的常规文件")
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                contents = stream.read(MAX_RESUME_BYTES + 1)
+        finally:
+            os.close(fd)
+    if len(contents) > MAX_RESUME_BYTES:
+        raise ValueError("单份简历不能超过 5 MiB")
+    return contents
 
 
 def _unique_fields(pairs):

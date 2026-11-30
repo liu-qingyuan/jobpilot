@@ -172,6 +172,10 @@ a.platform-card:hover { border-color: var(--forest); }
 .profile-resumes li { justify-content: space-between; }
 .resume-upload { margin-block: .75rem; }
 .resume-upload input { max-width: 100%; }
+.document-library .resume-upload label, .document-library .resume-upload select { max-width: 100%; }
+.document-library .resume-actions, .document-library h3, .resume-delete-form { margin-top: .65rem; }
+.resume-delete-form input[name="backup"]:checked ~ .resume-actions .delete-without-backup,
+.resume-delete-form input[name="backup"]:not(:checked) ~ .resume-actions .delete-with-backup { display: none; }
 .resume-notice { margin-top: .65rem; padding: .55rem .75rem; border-radius: .4rem; background: var(--tint); }
 .settings { padding: 1rem; }
 .settings-note { margin-top: .75rem; font-size: .9rem; }

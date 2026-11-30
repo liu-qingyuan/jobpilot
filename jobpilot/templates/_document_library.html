@@ -1,5 +1,28 @@
 <section class="document-library" id="resumes" aria-labelledby="jobsdb-resumes-heading">
   <h2 id="jobsdb-resumes-heading">JobsDB 简历库</h2>
+  {% for message in get_flashed_messages(category_filter=['jobsdb-resumes']) %}
+    <p class="resume-notice" role="status">{{ message }}</p>
+  {% endfor %}
+  {% set full = documents|length >= resume_limit %}
+  <p class="meta">{{ documents|length }}/{{ resume_limit }} · 平台最多 {{ resume_limit }} 份</p>
+  <p class="meta">平台不支持重命名或编辑。删除不可逆，请先下载备份。</p>
+  <form class="resume-upload" method="post" action="{{ url_for('upload_jobsdb_resume') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <label>本机简历
+      <select name="name" required{% if full or not resumes %} disabled{% endif %}>
+        <option value="">请选择</option>
+        {% for resume in resumes %}<option value="{{ resume.name }}">{{ resume.name }}</option>{% endfor %}
+      </select>
+    </label>
+    <label><input name="confirm" type="checkbox" value="1" required{% if full or not resumes %} disabled{% endif %}> 确认上传</label>
+    <button type="submit"{% if full or not resumes %} disabled{% endif %}>上传到 JobsDB</button>
+  </form>
+  {% if full %}
+    <p class="meta">简历库已满，请先删除一份。</p>
+  {% endif %}
+  {% if not resumes %}
+    <p class="meta">请先在<a href="{{ url_for('profile', _anchor='local-resumes') }}">本机简历</a>上传文件。</p>
+  {% endif %}
   {% if documents %}
     <ul>
       {% for doc in documents %}
@@ -8,10 +31,33 @@
           {% if doc.is_default %}<span class="badge done">默认</span>{% endif %}
           {% if doc.is_public %}<span class="badge waiting">对雇主可见</span>{% endif %}
           <p class="meta">{{ doc.updated_at }} · <code>{{ doc.id[:8] }}</code></p>
+          <div class="resume-actions">
+            <form method="post" action="{{ url_for('download_jobsdb_resume', document=doc.id) }}">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <button type="submit">下载备份</button>
+            </form>
+            <a href="{{ url_for('confirm_delete_jobsdb_resume', document=doc.id) }}">删除</a>
+          </div>
         </li>
       {% endfor %}
     </ul>
   {% else %}
-    <p class="meta">尚未同步（运行 <code>python -m jobpilot.jobsdb_documents_cli</code>）</p>
+    <p class="meta">当前快照没有简历。可运行 <code>python -m jobpilot.jobsdb_documents_cli</code> 同步。</p>
+  {% endif %}
+  <h3>最近简历操作</h3>
+  {% if resume_actions %}
+    {% set actions = {'upload': '上传', 'download': '下载备份', 'delete': '删除'} %}
+    {% set results = {'ok': '成功', 'failed': '失败', 'unknown': '结果未明'} %}
+    <ul>
+      {% for entry in resume_actions %}
+        <li>
+          <strong>{{ entry.name }}</strong>
+          <p class="meta"><time datetime="{{ entry.at }}">{{ entry.at|replace('T', ' ')|replace('+00:00', ' UTC') }}</time>
+            · {{ actions[entry.action] }} · {{ results[entry.result] }}</p>
+        </li>
+      {% endfor %}
+    </ul>
+  {% else %}
+    <p class="meta">暂无操作。</p>
   {% endif %}
 </section>

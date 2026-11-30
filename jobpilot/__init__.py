@@ -1,16 +1,16 @@
 import re
 import secrets
 from collections import Counter, defaultdict
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import UTC, date, datetime, time
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from flask import Flask, abort, flash, g, redirect, render_template, request, session, url_for
 
-from . import facts, jobsdb_apply, jobsdb_delivery, ledger, storage
+from . import facts, jobsdb_apply, jobsdb_delivery, jobsdb_documents, jobsdb_resume, ledger, storage
 from .profile import (
-    RESUME_EXTENSIONS, delete_local_resume, delivery_summary, local_resumes, prepare_delivery_lock,
+    RESUME_EXTENSIONS, delete_local_resume, delivery_summary, local_resumes, prepare_delivery_lock, read_local_resume,
     set_local_delivery, upload_local_resume, validate_delivery_config,
 )
 
@@ -169,6 +169,7 @@ def create_app(data_dir: Path) -> Flask:
         if request.method != "POST" or request.endpoint not in {
             "authorization", "deliver", "save_fact", "delete_fact",
             "upload_resume", "delete_resume", "set_delivery",
+            "upload_jobsdb_resume", "download_jobsdb_resume", "delete_jobsdb_resume",
         }:
             return
         try:
@@ -336,11 +337,87 @@ def create_app(data_dir: Path) -> Flask:
             jobs_by_list[row["list_name"]].append(job)
         groups = [(entry["name"], jobs_by_list[entry["name"]]) for entry in lists]
         settings = ledger.status(db(), platform=channel, platform_job_id=None)
-        documents = read_documents(db()) if channel == "jobsdb" else []
+        resume_library = {}
+        if channel == "jobsdb":
+            resume_library = dict(
+                documents=read_documents(db()), resumes=local_resumes(database.parent, None),
+                resume_actions=jobsdb_resume.recent_actions(database.parent), resume_limit=jobsdb_resume.RESUME_LIMIT,
+            )
         return render_template(
             "platform.html", platform=platform, groups=groups, count=len(rows), live_count=sum(map(is_live_job, rows)),
-            authorizations=settings["authorizations"], documents=documents,
+            authorizations=settings["authorizations"], **resume_library,
         )
+
+    def find_jobsdb_resume(document):
+        if not jobsdb_documents.UUID.fullmatch(document):
+            abort(404, "JobsDB 简历不存在")
+        row = db().execute("SELECT id, name FROM jobsdb_document WHERE id = ?", (document,)).fetchone()
+        if row is None:
+            abort(404, "JobsDB 简历不存在")
+        return row
+
+    def resume_library_redirect():
+        return redirect(url_for("platform", channel="jobsdb", _anchor="resumes"), code=303)
+
+    @contextmanager
+    def resume_write(*, error_status=None):
+        try:
+            with jobsdb_apply.run_lock(database.parent):
+                yield
+        except jobsdb_apply.RunLocked:
+            message = "正在投递或管理 JobsDB 简历，请等当前操作结束"
+            flash(message, "jobsdb-resumes")
+            abort(409, message)
+        except OSError:
+            abort(400, "无法取得本机投递锁，请检查数据目录")
+        except jobsdb_resume.ResumeActionError as error:
+            flash(str(error), "jobsdb-resumes")
+            status = error.status or error_status
+            if status:
+                abort(status, str(error))
+
+    @app.post("/platforms/jobsdb/resumes/upload")
+    def upload_jobsdb_resume():
+        if request.form.get("confirm") != "1":
+            abort(400, "请确认上传到 JobsDB")
+        name = request.form.get("name", "")
+        with resume_write(error_status=400):
+            try:
+                contents = read_local_resume(database.parent, name)
+            except ValueError as error:
+                raise jobsdb_resume.ResumeActionError(str(error)) from None
+            except OSError:
+                raise jobsdb_resume.ResumeActionError("无法读取本机简历，请选择简历目录中的常规文件") from None
+            jobsdb_resume.upload(database.parent, name, contents)
+            flash(f"已上传到 JobsDB：{name}", "jobsdb-resumes")
+        return resume_library_redirect()
+
+    @app.post("/platforms/jobsdb/resumes/<document>/download")
+    def download_jobsdb_resume(document):
+        resume = find_jobsdb_resume(document)
+        with resume_write():
+            path = jobsdb_resume.backup(database.parent, resume["id"], resume["name"])
+            flash(f"已保存备份：{path.relative_to(database.parent)}", "jobsdb-resumes")
+        return resume_library_redirect()
+
+    @app.get("/platforms/jobsdb/resumes/<document>/delete")
+    def confirm_delete_jobsdb_resume(document):
+        return render_template("resume_delete.html", document=find_jobsdb_resume(document))
+
+    @app.post("/platforms/jobsdb/resumes/<document>/delete")
+    def delete_jobsdb_resume(document):
+        resume = find_jobsdb_resume(document)
+        if request.form.get("confirm") != "1":
+            abort(400, "请确认从 JobsDB 删除简历")
+        with resume_write():
+            result = jobsdb_resume.delete(
+                database.parent, resume["id"], resume["name"], backup=request.form.get("backup") == "1",
+            )
+            message = f"已从 JobsDB 删除：{resume['name']}"
+            if result["backup"]:
+                message += f"。备份已保存到 {result['backup']}"
+            flash(message, "jobsdb-resumes")
+        return resume_library_redirect()
 
     @app.post("/platforms/<channel>/authorization")
     def authorization(channel):
