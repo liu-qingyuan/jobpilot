@@ -24,6 +24,7 @@ def main(argv=None):
     parser.add_argument("--job", required=True)
     parser.add_argument("--resume", type=Path, required=True)
     parser.add_argument("--answers", type=Path, required=True)
+    parser.add_argument("--submit", action="store_true", help="提交一次申请；不加时到复核页停止")
     try:
         args = parser.parse_args(argv)
         target = args.job if re.fullmatch("[0-9]+", args.job) else job_id(args.job)
@@ -34,7 +35,7 @@ def main(argv=None):
             config = db.parent / "delivery.json"
             document = configured_document(read_json(config)) if config.exists() else None
             read_resume(args.resume)
-            with JobsDBSource(target, db.parent) as source, redirect_stdout(sys.stderr):
+            with JobsDBSource(target, db.parent, allow_submit=args.submit) as source, redirect_stdout(sys.stderr):
                 result = run_delivery(conn, platform="jobsdb", platform_job_id=target,
                                       filename=args.resume.name, resume_bytes=lambda: read_resume(args.resume),
                                       answers=validate_answers(read_json(args.answers)), source=source,
