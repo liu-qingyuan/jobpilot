@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import mimetypes
 import re
 from pathlib import Path
@@ -9,11 +10,14 @@ from tempfile import NamedTemporaryFile
 from time import monotonic
 from urllib.parse import urljoin, urlsplit
 
+from patchright.sync_api import TimeoutError as PatchrightTimeout
 from playwright.sync_api import TimeoutError as BrowserTimeout
 
 from .jobsdb_apply import DeliveryStopped, Facts, Review, job_id, read_resume
 from .jobsdb_live import CHALLENGE, LOGIN, Page
 from .jobsdb_stealth import Browser
+
+logger = logging.getLogger(__name__)
 
 MAX_SOLVES = 2
 WAIT_FORM_SECONDS = 30
@@ -207,10 +211,20 @@ class JobsDBSource:
     def _step_button(self, name):
         return self.page.locator(STEPS).get_by_role('button', name=name, exact=True)
 
-    def _switch(self, button):
+    def _switch(self, button, *, dom_fallback=True):
         self._editable()
         step = self._step()
-        button.click()
+        if dom_fallback:
+            button.scroll_into_view_if_needed()
+            try:
+                button.click(timeout=3000, no_wait_after=True)
+            except (PatchrightTimeout, BrowserTimeout):
+                self._editable()
+                if self._step() == step:
+                    logger.warning('JobsDB 岗位 %s 从 %s 切换步骤时使用 DOM 级兜底点击', self.number, step)
+                    button.evaluate('el => el.click()')
+        else:
+            button.click()
         self._wait_form(previous=step)
 
     def _question_facts(self):
@@ -401,7 +415,7 @@ class JobsDBSource:
             elif step != PROFILE:
                 raise DeliveryStopped('未识别可继续的申请步骤')
             button = self.page.get_by_role('button', name=re.compile(r'^(?:Continue|Next)[\s\u2060]*$', re.I))
-            self._switch(button)
+            self._switch(button, dom_fallback=False)
         raise DeliveryStopped('未到达复核页')
 
     def submit(self):

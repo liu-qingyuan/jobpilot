@@ -10,7 +10,7 @@
     "requirements.txt",
     "tests/fixtures/profile_sample.json"
   ],
-  "fingerprint": "sha256:3cfb43543afbf4fd1fab69bbdda40fc1a978677ac9a7cea82c6256a00a545a28"
+  "fingerprint": "sha256:585f89b85d7d4b2f4aec9587826ebc2c61787b023adf05600fae49f60a715308"
 }
 ---
 
@@ -30,6 +30,8 @@
 - 页面写入口包括岗位投递 `POST /vacancies/<alias_id>/deliver`、平台授权 `POST /platforms/<channel>/authorization` 和五个本机写入口。公共资料使用 `POST /profile/facts` 与 `POST /profile/facts/delete`，本机简历使用 `POST /profile/resumes`、`POST /profile/resumes/delete` 和 `POST /profile/delivery`。所有写入口都核对表单隐藏 CSRF token 和签名会话，逐一校验请求中出现的 Origin 和 Referer，要求协议、本机主机及端口同源。缺少来源头时仍须通过 CSRF 校验。校验失败返回 403。五个本机入口保存成功后均以 303 返回「公共简历」页。
 - 将投递材料配置保存在数据目录的 `delivery.json`，例如 `{"resume":"/tmp/sample.pdf","answers":{"示例单选":"甲","示例多选":["乙","丙"]}}`。简历路径必须绝对且指向可读取的常规文件，答案沿用命令行校验。材料缺失或格式错误返回 400，保留原有用量。CLI 和岗位页都读取可选的 `document` 字段，值为平台已有简历的完整 UUID。简历文件仍参与材料指纹计算。
 - 单岗命令 `python -m jobpilot.jobsdb_apply_cli --data-dir DIR --job 岗位URL或编号 --resume 简历文件 --answers 答案JSON文件` 在数据目录独占 `run.lock`。锁被占用时退出码为 2。命令输出 JSON，已提交或已完成退出 0，停止、对账失败及入口错误退出 1。JSON 含本次 attempt。对账自身失败时 CLI 返回 UNKNOWN，attempt 为 failed/reconcile，其诊断含只读重试命令。
+- 只读对账在每页申请历史先等账号标识，再等申请日期或空态标记，各最多 30 秒。缺少所需标记时重新导航当前页一次。仍无法确认时记录「申请历史结构未识别」，本次对账保持未完成。
+- 通过进度条切换选文档或雇主问卷步骤时，先将按钮滚入视野，再尝试一次最多 3 秒的常规点击。若点击超时且仍在原步骤，对同一按钮执行一次 DOM 级点击并记日志。点击后沿用 30 秒的步骤切换验证。
 - `run_delivery` 使用调用方的写连接，在上传和提交前分别占位、重算材料指纹。上传判定 `judge_upload` 核对新增文档编号、文件名、选中值和复核页；提交判定 `judge_submit` 核对同岗 URL 和成功文案行。非成功退出时在同一进程复读同岗详情、申请历史和简历库。确认已申请时登记送达，其余结果记录失败阶段。只读对账不取得动作权或补写 claim 证据。已取证材料可复用原文档。具体判据见 [ADR 0003](../adr/0003-delivery-attempt-model.md)。
 - CLI 与页面使用真实投递来源，用 Scrapling + Patchright 启动与读取命令共用 profile 的可见真实 Chrome，本次命令结束时关闭该窗口。同一 profile 同时只能由一个 Chrome 使用；读取窗口开着时投递报告资料被占用，不抢占。导航遇到 Cloudflare 验证时只在提交点击前自动求解，最多两次；提交点击后遇到验证进入只读对账，不求解、不重放。来源以详情页的 Quick apply 链接进入选文档页，按页面步骤读取问卷，缺答案时在占位前返回问题和完整选项。申请步骤以地址为准（`/apply`、`/apply/profile`、`/apply/role-requirements`、`/apply/review`）；更新资料页仍高亮上一步，切换最多等 30 秒。上传使用数据目录中经 SHA-256 复读的副本，通过简历旁的 Upload 按钮打开原生文件选择器，核对其关联输入框后按原文件名交付。30 秒内未见新编号时复读文档列表，保留未取证占位。复核页须恰好显示一次目标文件名，出现其他文件名时保留占位并对账。有文档 radio 时读该页选中值，无 radio 时使用离开选文档页前读回的选中值。判定详情记录确认值的来源，新上传时，确认值与唯一新增编号一致才记上传证据。指定已有文档时，选文档页须有唯一的指定 UUID 且标签与文件名相符。复核通过后，upload 证据保存 UUID、文件名和 `source: platform_library`，扣一次简历披露额度。账本中已由其他占位取证的编号无法再次使用。真实来源默认 `allow_submit=False`。CLI 显式加 `--submit` 才提交一次申请，默认不加时仍停在复核页、申请占位前；页面写入口不带提交能力。投递依赖 `scrapling[fetchers]==0.4.15` 与 `patchright==1.63.0`；Cloudflare 求解入口是 Scrapling 的私有方法，由固定版本与单点调用约束，见 [ADR 0002](../adr/0002-jobsdb-scrapling-delivery.md)。
 - 运行 `python -m jobpilot.jobsdb_read_cli --data-dir DIR`（或显式加 `--launch`）使用正式 Chrome 和 `DIR/profile/chrome`。系统同时启用手动 HTTP 和 HTTPS 代理时，该 Chrome 读取系统端点，令 JobsDB、SEEK 与 SEEK CDN 的指定域名直连，S3 文档存储经代理访问。其他代理配置沿用系统设置。默认从本机端口 9222 启动 CDP，可复用属于该 profile 且代理启动参数一致的监听进程，其他服务占用端口时顺延，并打印实际端口与版本。也可用 `--attach http://127.0.0.1:端口` 接管已打开的专用 Chrome，该模式沿用它的网络设置。

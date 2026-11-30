@@ -3,9 +3,10 @@
 from contextlib import closing, nullcontext
 from hashlib import sha256
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
+from patchright.sync_api import TimeoutError as PatchrightTimeout
 from playwright.sync_api import TimeoutError as BrowserTimeout
 
 from jobpilot import jobsdb_delivery as live, ledger, storage
@@ -104,7 +105,7 @@ class Form:
         elif role == 'radio':
             loc.count.return_value = 0
         else:
-            def click():
+            def click(**_):
                 if name == 'Upload':
                     self.actions.append('open chooser')
                 elif name == live.DOCUMENTS or name == live.EMPLOYER:
@@ -133,6 +134,72 @@ class Form:
         assert arg == [live.DOC, ['old']]
         if self.timeout:
             raise BrowserTimeout('no change')
+
+
+@pytest.fixture
+def employer_step(tmp_path, monkeypatch):
+    form = Form(question=True)
+    source = live.JobsDBSource(JOB, tmp_path)
+    source.page = form
+    get_by_role = form.get_by_role
+    button = source._step_button(live.EMPLOYER)
+
+    def with_employer_button(role, *, name, **kwargs):
+        if name == live.EMPLOYER:
+            return button
+        return get_by_role(role, name=name, **kwargs)
+
+    monkeypatch.setattr(form, 'get_by_role', with_employer_button)
+    return source, form, button
+
+
+def test_observe_clicks_employer_step_once(employer_step, caplog):
+    source, form, button = employer_step
+    assert Q in source.observe().question_schema
+    assert form.step == 'Employer questions'
+    assert button.mock_calls == [call.scroll_into_view_if_needed(), call.click(timeout=3000, no_wait_after=True)]
+    button.evaluate.assert_not_called()
+    assert 'DOM 级兜底点击' not in caplog.text
+
+
+@pytest.mark.parametrize('timeout_error', [PatchrightTimeout, BrowserTimeout], ids=['patchright', 'playwright'])
+def test_observe_uses_one_dom_click_when_employer_step_is_intercepted(employer_step, caplog, timeout_error):
+    source, form, button = employer_step
+    advance = button.click.side_effect
+    button.click.side_effect = timeout_error('<li> intercepts pointer events')
+    button.evaluate.side_effect = lambda script: advance()
+    assert Q in source.observe().question_schema
+    assert form.step == 'Employer questions'
+    button.click.assert_called_once_with(timeout=3000, no_wait_after=True)
+    button.evaluate.assert_called_once_with('el => el.click()')
+    assert 'DOM 级兜底点击' in caplog.text
+
+
+def test_observe_stops_when_dom_click_does_not_switch_steps(employer_step, monkeypatch):
+    source, form, button = employer_step
+    button.click.side_effect = PatchrightTimeout('<li> intercepts pointer events')
+    monkeypatch.setattr(live, 'WAIT_FORM_SECONDS', 0)
+    with pytest.raises(live.DeliveryStopped, match='申请步骤未加载'):
+        source.observe()
+    assert form.step == live.DOCUMENTS
+    button.click.assert_called_once_with(timeout=3000, no_wait_after=True)
+    button.evaluate.assert_called_once_with('el => el.click()')
+
+
+def test_observe_skips_dom_click_if_step_changed_before_click_timeout(employer_step, caplog):
+    source, form, button = employer_step
+    advance = button.click.side_effect
+
+    def advance_then_timeout(**kwargs):
+        advance()
+        raise PatchrightTimeout('click timed out after dispatch')
+
+    button.click.side_effect = advance_then_timeout
+    assert Q in source.observe().question_schema
+    assert form.step == 'Employer questions'
+    button.click.assert_called_once_with(timeout=3000, no_wait_after=True)
+    button.evaluate.assert_not_called()
+    assert 'DOM 级兜底点击' not in caplog.text
 
 
 class Solver:

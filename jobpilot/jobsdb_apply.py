@@ -15,6 +15,9 @@ from pathlib import Path
 from typing import Protocol
 from urllib.parse import urlsplit
 
+from patchright.sync_api import TimeoutError as PatchrightTimeout
+from playwright.sync_api import TimeoutError as BrowserTimeout
+
 from .jobsdb_documents import RESUME_URL, parse_documents
 from .jobsdb_live import Page
 from uuid import UUID
@@ -292,20 +295,30 @@ def read_platform_records(page, number, filename, platform_ref):
         return dict(applied=True, url=page.url)
 
     history = "https://hk.jobsdb.com/my-activity/applied-jobs"
+    markers = page.get_by_text(re.compile(r"^Applied on (?:Jobsdb )?\d+ \w+ \d{4}$", re.I)).filter(visible=True)
+    empty = page.get_by_text(re.compile(r"^(?:No applied jobs|You haven.t applied for any jobs(?: yet)?)[.!]?$",
+                                        re.I)).filter(visible=True)
     url = history
     visited = set()
     while url not in visited and len(visited) < 20:
         visited.add(url)
-        check = navigate(url)
-        # The anonymous shell can arrive before the authenticated records.
-        markers = page.get_by_text(re.compile(r"^Applied on (?:Jobsdb )?\d+ \w+ \d{4}$", re.I)).filter(visible=True)
-        empty = page.get_by_text(re.compile(r"^(?:No applied jobs|You haven.t applied for any jobs(?: yet)?)[.!]?$",
-                                            re.I)).filter(visible=True)
-        markers.or_(empty).first.wait_for(state="visible")
-        check()
-        if empty.count():
-            account.first.wait_for(state="visible")
+        for retry in (False, True):
+            check = navigate(url)
+            # The anonymous shell can arrive before the authenticated records.
+            try:
+                account.first.wait_for(state="visible", timeout=30000)
+                check()
+                markers.or_(empty).first.wait_for(state="visible", timeout=30000)
+            except (PatchrightTimeout, BrowserTimeout) as exc:
+                check()
+                if retry:
+                    raise DeliveryStopped("申请历史结构未识别") from exc
+                continue
             check()
+            if account.count() and (markers.count() or empty.count()):
+                break
+        else:
+            raise DeliveryStopped("申请历史结构未识别")
         for marker in markers.all():
             row = marker.locator("xpath=ancestor::*[self::article or self::li or @role='listitem' "
                                  "or contains(@data-automation,'applied-job')][.//a[contains(@href,'/job/')]][1]")
@@ -315,8 +328,8 @@ def read_platform_records(page, number, filename, platform_ref):
                 raise DeliveryStopped("申请历史条目无法定位到单一岗位")
             if number in numbers:
                 return dict(applied=True, url=page.url)
-        if not markers.count() and not empty.count():
-            raise DeliveryStopped("申请历史尚未加载")
+        if not account.count() or (not markers.count() and not empty.count()):
+            raise DeliveryStopped("申请历史结构未识别")
         more = re.compile(r"next|load more|show more", re.I)
         following = page.locator('a[rel="next"]:visible').or_(page.get_by_role("link", name=more))
         if following.count():

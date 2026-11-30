@@ -3,8 +3,11 @@ import shlex
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+from patchright.sync_api import TimeoutError as PatchrightTimeout
 
 from apply_worker import FILE, JOB, KEY, URL, Source, deliver
 from jobpilot import jobsdb_apply_cli as cli, ledger, storage
@@ -197,10 +200,10 @@ def offline_dom():
 
 @pytest.mark.parametrize("case,applied,material", [
     ("detail", True, None), ("history", True, None), ("page2", True, None), ("filename", False, True),
-    ("ref", False, True), ("absent", False, False), ("captcha", None, None), ("unknown-row", None, None),
+    ("ref", False, True), ("absent", False, False), ("empty", False, False),
+    ("captcha", None, None), ("unknown-row", None, None),
 ])
 def test_read_platform_records_uses_only_expected_pages(offline_dom, case, applied, material):
-    from types import SimpleNamespace
     from jobpilot.jobsdb_apply import DeliveryStopped, read_platform_records
     from jobpilot.jobsdb_documents import RESUME_URL
     from test_jobsdb_documents import FIRST, item, library
@@ -218,11 +221,13 @@ def test_read_platform_records_uses_only_expected_pages(offline_dom, case, appli
         html[history] += record(JOB)
     elif case == "page2":
         html[history] += f'<a rel="next" href="{history}?page=2">Next</a>'
-        html[history + "?page=2"] = record(JOB)
+        html[history + "?page=2"] = account + record(JOB)
+    elif case == "empty":
+        html[history] = account + "<p>No applied jobs</p>"
     elif case == "captcha":
         html[history] = "<h1>Just a moment...</h1>"
     elif case == "unknown-row":
-        html[history] = f"<p>Applied on Jobsdb 30 Nov 2026</p><aside><a href='{URL}'>Recommended</a></aside>"
+        html[history] = account + f"<p>Applied on Jobsdb 30 Nov 2026</p><aside><a href='{URL}'>Recommended</a></aside>"
 
     visited = []
     class InlinePage:
@@ -243,6 +248,90 @@ def test_read_platform_records_uses_only_expected_pages(offline_dom, case, appli
                                        FIRST if case == "ref" else None)
         assert result["applied"] is applied and result.get("material") is material
     assert visited[0] == URL and (RESUME_URL in visited) == (applied is False)
+    if case == "page2":
+        assert visited == [URL, history, history + "?page=2"]
+    elif case in {"absent", "empty"}:
+        assert visited == [URL, history, RESUME_URL]
+
+
+@pytest.mark.parametrize("history_rounds,applied", [
+    pytest.param(("target",), True, id="account-before-marker"),
+    pytest.param(("missing", "target"), True, id="retry-recovers"),
+    pytest.param(("missing", "missing"), None, id="authenticated-without-markers"),
+    pytest.param(("anonymous", "anonymous"), None, id="anonymous-shell"),
+])
+def test_read_platform_records_waits_for_history_hydration(history_rounds, applied):
+    from jobpilot.jobsdb_apply import DeliveryStopped, read_platform_records
+
+    history = "https://hk.jobsdb.com/my-activity/applied-jobs"
+    account_selector = '[data-automation="account name"]:visible'
+    events = []
+    rounds = iter(history_rounds)
+    state = None
+    account_visible = False
+    markers_visible = False
+    page = Mock()
+    page.content.return_value = "<main></main>"
+    detail, account, detail_applied, markers, empty = (Mock() for _ in range(5))
+    page.locator.side_effect = {account_selector: account, '[data-automation="jobAdDetails"]': detail}.__getitem__
+
+    def navigate(url, **kwargs):
+        nonlocal state, account_visible, markers_visible
+        assert url in (URL, history), url
+        page.url = url
+        events.append(url)
+        state = next(rounds) if url == history else None
+        account_visible = markers_visible = False
+        return SimpleNamespace(status=200, headers={})
+
+    def text_locator(pattern):
+        for text, locator in (("You applied on 30 Nov 2026", detail_applied),
+                              ("Applied on Jobsdb 30 Nov 2026", markers), ("No applied jobs", empty)):
+            if pattern.fullmatch(text):
+                return locator
+        pytest.fail(f"unexpected text locator {pattern}")
+
+    def wait_for_account(**kwargs):
+        nonlocal account_visible
+        assert kwargs == dict(state="visible", timeout=30000)
+        events.append("account")
+        if state == "anonymous":
+            raise PatchrightTimeout("account not visible")
+        account_visible = True
+
+    def wait_for_markers(**kwargs):
+        nonlocal markers_visible
+        assert account_visible
+        assert kwargs == dict(state="visible", timeout=30000)
+        events.append("markers")
+        if state != "target":
+            raise PatchrightTimeout("neither history marker visible")
+        markers_visible = True
+
+    page.goto.side_effect = navigate
+    page.get_by_text.side_effect = text_locator
+    detail_applied.filter.return_value.count.return_value = 0
+    account.first.wait_for.side_effect = wait_for_account
+    account.count.side_effect = lambda: int(account_visible)
+    visible_markers = markers.filter.return_value
+    visible_markers.or_.return_value.first.wait_for.side_effect = wait_for_markers
+    visible_markers.count.side_effect = lambda: int(markers_visible)
+    empty.filter.return_value.count.return_value = 0
+    record = Mock()
+    record.locator.return_value.locator.return_value.evaluate_all.return_value = [URL]
+    visible_markers.all.return_value = [record]
+
+    if applied:
+        assert read_platform_records(page, JOB, FILE, None) == dict(applied=True, url=history)
+    else:
+        with pytest.raises(DeliveryStopped, match="^申请历史结构未识别$"):
+            read_platform_records(page, JOB, FILE, None)
+    expected = [URL]
+    for outcome in history_rounds:
+        expected += [history, "account"]
+        if outcome != "anonymous":
+            expected += ["markers"]
+    assert events == expected
 
 
 def test_interrupted_form_is_reconciled_before_return(db, tmp_path):
