@@ -26,6 +26,8 @@ FILE = 'input[type="file"]#resume-fileFile'
 QUESTIONS = '[name^="questionnaire."]'
 STEPS = 'nav[aria-label="Progress bar"]'
 FINAL = re.compile(r'^(?:submit(?: application)?|apply(?: now)?|提交(?:申请|申請)?|确认申请|確認申請)[\s\u2060]*$', re.I)
+CONTINUE = re.compile(r'^(?:Continue|Next)[\s\u2060]*$', re.I)
+BACK = re.compile(r'^Back[\s\u2060]*$', re.I)
 DOCUMENTS = 'Choose documents'
 PROFILE = 'Update Jobsdb Profile'
 REVIEW = 'Review and submit'
@@ -88,6 +90,7 @@ class JobsDBSource:
         self._schema = {}
         self._answers = {}
         self._inline = False
+        self._separate_questions_observed = False
         self._observed_documents = []
         self._document_selection = ''
         self._jd = ''
@@ -208,9 +211,6 @@ class JobsDBSource:
         step = self.page.locator(STEPS + ' [aria-current="step"]')
         return step.inner_text().strip() if step.count() == 1 else ''
 
-    def _step_button(self, name):
-        return self.page.locator(STEPS).get_by_role('button', name=name, exact=True)
-
     def _switch(self, button, *, dom_fallback=True):
         self._editable()
         step = self._step()
@@ -263,33 +263,30 @@ class JobsDBSource:
         if (not {DOCUMENTS, REVIEW} <= set(steps) or
                 any(s not in (DOCUMENTS, PROFILE, REVIEW) and not EMPLOYER.fullmatch(s) for s in steps)):
             raise DeliveryStopped('未识别申请步骤')
-        if EMPLOYER.fullmatch(step):
-            self._switch(self._step_button(DOCUMENTS))
-            step = self._step()
-        options = []
         if step == DOCUMENTS:
             self.page.locator(FILE).wait_for(state='attached')
-            options = self._documents()
+            self._observed_documents = self._documents()
             self._inline = bool(self.page.locator(QUESTIONS).count())
             if any(EMPLOYER.fullmatch(s) for s in steps):
                 if self._inline:
                     raise DeliveryStopped('雇主问卷分布在多个步骤，无法核对完整问卷')
-                self._switch(self._step_button(EMPLOYER))
-                step = self._step()
-        schema, selected = {}, {}
-        if (step == DOCUMENTS and self._inline) or EMPLOYER.fullmatch(step):
-            schema, selected = self._question_facts()
-        elif step == REVIEW and self._schema:
-            # 隐藏问卷不能证明复核时的选值。
-            schema, selected = _schema(self.page)
-            if schema != self._schema:
-                raise DeliveryStopped('复核时无法确认问卷')
+                if not self._separate_questions_observed:
+                    self._switch(self.page.get_by_role('button', name=CONTINUE))
+                    step = self._step()
+                    if not EMPLOYER.fullmatch(step):
+                        raise DeliveryStopped('未进入同岗问卷步骤')
+            else:
+                self._separate_questions_observed = False
+                self._schema, self._answers = self._question_facts() if self._inline else ({}, {})
+        # 独立问卷只在首次观察进入，答题后更新选值，复核途中再核对实际控件。
+        if EMPLOYER.fullmatch(step):
+            if not self._separate_questions_observed:
+                self._schema, self._answers = self._question_facts()
+                self._separate_questions_observed = True
         elif step not in (DOCUMENTS, REVIEW):
             raise DeliveryStopped('未进入选文档或问卷步骤')
-        self._observed_documents = options
-        self._schema, self._answers = schema, selected
-        return Facts(self.page.url, self._jd, {k: q['options'] for k, q in schema.items()},
-                     selected, options, question_schema=schema)
+        return Facts(self.page.url, self._jd, {k: q['options'] for k, q in self._schema.items()},
+                     self._answers, self._observed_documents, question_schema=self._schema)
 
     def _check_inline_answers(self):
         present = bool(self.page.locator(QUESTIONS).count())
@@ -299,10 +296,10 @@ class JobsDBSource:
     def _to_documents(self):
         self._editable()
         if EMPLOYER.fullmatch(self._step()):
-            self._switch(self._step_button(DOCUMENTS))
-        self.page.locator(FILE).wait_for(state='attached')
+            self._switch(self.page.get_by_role('button', name=BACK), dom_fallback=False)
         if self._step() != DOCUMENTS:
             raise DeliveryStopped('未进入选文档步骤')
+        self.page.locator(FILE).wait_for(state='attached')
         self._editable()
 
     def upload(self, filename, content):
@@ -414,7 +411,7 @@ class JobsDBSource:
                     raise DeliveryStopped('问卷或选值已变化')
             elif step != PROFILE:
                 raise DeliveryStopped('未识别可继续的申请步骤')
-            button = self.page.get_by_role('button', name=re.compile(r'^(?:Continue|Next)[\s\u2060]*$', re.I))
+            button = self.page.get_by_role('button', name=CONTINUE)
             self._switch(button, dom_fallback=False)
         raise DeliveryStopped('未到达复核页')
 

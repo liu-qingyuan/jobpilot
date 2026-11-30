@@ -2,6 +2,7 @@
 
 from contextlib import closing, nullcontext
 from hashlib import sha256
+from json import loads
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -19,6 +20,7 @@ JD = ('Sample responsibilities. ' * 10).strip()
 DETAIL = (f'<h1 data-automation="job-detail-title">Engineer</h1>'
           f'<span data-automation="advertiser-name">Company</span><div data-automation="jobAdDetails">{JD}</div>')
 Q = 'questionnaire.q1'
+LIBRARY_ID = '12345678-1234-4321-8765-123456789abc'
 
 
 class Form:
@@ -45,6 +47,12 @@ class Form:
     def content(self):
         return DETAIL if self.url == URL else '<main></main>'
 
+    def move(self, step):
+        self.step = step
+        suffix = {live.DOCUMENTS: '', 'Employer questions': '/role-requirements',
+                  live.PROFILE: '/profile', live.REVIEW: '/review'}
+        self.url = URL + '/apply' + suffix[step]
+
     def evaluate(self, script, url):
         assert url == URL
         return [URL, DETAIL, 200, None]
@@ -62,7 +70,7 @@ class Form:
         elif selector == live.STEPS + ' button':
             loc.all_inner_texts.return_value = self.steps
         elif selector == live.STEPS:
-            loc.get_by_role.side_effect = self.get_by_role
+            loc.get_by_role.side_effect = AssertionError('进度条不可点击')
         elif selector == live.FILE:
             loc.locator.return_value.get_by_role.side_effect = self.get_by_role
         elif selector == '[data-testid$="-upload"]:visible':
@@ -70,10 +78,12 @@ class Form:
         elif selector == live.DOC:
             loc.count.return_value = 0 if self.step == live.REVIEW and self.review_id is None else len(self.docs)
             loc.evaluate_all.return_value = self.docs.copy()
-        elif selector == live.DOC + '[value="new"]':
+        elif selector.startswith(live.DOC + '[value='):
             def check():
-                self.selected = 'new'
-                self.actions.append('select new')
+                value = loads(selector[len(live.DOC + '[value='):-1])
+                assert self.step == live.DOCUMENTS and any(d['value'] == value for d in self.docs)
+                self.selected = value
+                self.actions.append('select ' + value)
             loc.check.side_effect = check
         elif selector == live.DOC + ':checked':
             loc.count.return_value = int(self.step != live.REVIEW or bool(self.review_id))
@@ -107,15 +117,19 @@ class Form:
         else:
             def click(**_):
                 if name == 'Upload':
+                    assert self.step == live.DOCUMENTS
                     self.actions.append('open chooser')
-                elif name == live.DOCUMENTS or name == live.EMPLOYER:
-                    self.step = live.DOCUMENTS if name == live.DOCUMENTS else 'Employer questions'
+                    return
+                if name.fullmatch('Back'):
+                    assert self.step == 'Employer questions'
+                    self.actions.append('Back')
+                    target = live.DOCUMENTS
                 else:
                     assert name.fullmatch('Continue') and not name.search('Submit application')
                     self.actions.append('Continue')
-                    self.step = self.steps[self.steps.index(self.step) + 1]
-                if self.step == live.REVIEW:
-                    self.url = URL + '/apply/review'
+                    target = self.steps[self.steps.index(self.step) + 1]
+                if self.step != 'Employer questions' or self.answer:
+                    self.move(target)
             loc.click.side_effect = click
         return loc
 
@@ -142,10 +156,10 @@ def employer_step(tmp_path, monkeypatch):
     source = live.JobsDBSource(JOB, tmp_path)
     source.page = form
     get_by_role = form.get_by_role
-    button = source._step_button(live.EMPLOYER)
+    button = form.get_by_role('button', name=live.CONTINUE)
 
     def with_employer_button(role, *, name, **kwargs):
-        if name == live.EMPLOYER:
+        if name == live.CONTINUE:
             return button
         return get_by_role(role, name=name, **kwargs)
 
@@ -153,7 +167,7 @@ def employer_step(tmp_path, monkeypatch):
     return source, form, button
 
 
-def test_observe_clicks_employer_step_once(employer_step, caplog):
+def test_observe_clicks_continue_once(employer_step, caplog):
     source, form, button = employer_step
     assert Q in source.observe().question_schema
     assert form.step == 'Employer questions'
@@ -163,7 +177,7 @@ def test_observe_clicks_employer_step_once(employer_step, caplog):
 
 
 @pytest.mark.parametrize('timeout_error', [PatchrightTimeout, BrowserTimeout], ids=['patchright', 'playwright'])
-def test_observe_uses_one_dom_click_when_employer_step_is_intercepted(employer_step, caplog, timeout_error):
+def test_observe_uses_one_dom_click_when_continue_is_intercepted(employer_step, caplog, timeout_error):
     source, form, button = employer_step
     advance = button.click.side_effect
     button.click.side_effect = timeout_error('<li> intercepts pointer events')
@@ -223,16 +237,121 @@ class Solver:
         pass
 
 
-def deliver(tmp_path, form, answers=None, browser=None):
-    with live.JobsDBSource(JOB, tmp_path, browser=browser) as source:
+def deliver(tmp_path, form, answers=None, browser=None, *, existing_document=None, allow_submit=False):
+    with live.JobsDBSource(JOB, tmp_path, browser=browser, allow_submit=allow_submit) as source:
         source.page = form
         source.reconcile = lambda filename, ref: dict(applied=False, material=any(
             d['name'] == filename for d in form.docs), url=URL)
+        source.submit = Mock(side_effect=live.DeliveryStopped('测试停在提交前'))
         with closing(ledger.connect_writer(storage.initialize(tmp_path))) as db:
             for step in ('upload', 'apply'):
                 ledger.set_authorization(db, platform='jobsdb', action=step, max_outbound=1, expires_at=4102444800)
             return run_delivery(db, platform='jobsdb', platform_job_id=JOB, source=source,
-                                filename=CV, resume_bytes=b'checked bytes', answers=answers or {})
+                                filename=CV, resume_bytes=b'checked bytes', answers=answers or {},
+                                existing_document=existing_document)
+
+
+def test_observe_reads_documents_and_questions_and_stays_on_questionnaire(tmp_path):
+    form = Form(question=True)
+    source = live.JobsDBSource(JOB, tmp_path)
+    source.page = form
+    questions = Mock(wraps=source._question_facts)
+    source._question_facts = questions
+
+    first = source.observe()
+    assert first.url == URL + '/apply/role-requirements'
+    assert first.options == form.docs
+    assert first.questions == {Q: ['Yes', 'No']}
+    assert first.selected_answers == {}
+    assert source.observe() == first
+    questions.assert_called_once_with()
+    assert form.actions == ['Continue']
+
+    assert source.answer({Q: 'No'}) == {Q: 'No'}
+    questions.reset_mock()
+    assert source.observe().selected_answers == {Q: 'No'}
+    assert source.observe().selected_answers == {Q: 'No'}
+    questions.assert_not_called()
+    assert form.actions == ['Continue']
+
+
+@pytest.mark.parametrize('button,error', [
+    ('Continue', '未进入同岗问卷步骤'),
+    ('Back', '未进入选文档步骤'),
+])
+def test_rejects_unexpected_questionnaire_navigation(tmp_path, monkeypatch, button, error):
+    form = Form(question=True)
+    source = live.JobsDBSource(JOB, tmp_path)
+    source.page = form
+    if button == 'Back':
+        source.observe()
+        source.answer({Q: 'Yes'})
+        action = lambda: source.select_document('old')
+    else:
+        action = source.observe
+    move = form.move
+    monkeypatch.setattr(form, 'move', lambda step: move(live.PROFILE))
+
+    with pytest.raises(live.DeliveryStopped, match=error):
+        action()
+    assert form.actions[-1] == button
+    assert form.step == live.PROFILE
+
+
+@pytest.mark.parametrize('answers', [{}, {Q: 'Yes'}], ids=['missing', 'complete'])
+def test_delivery_uses_continue_with_noninteractive_progress_bar(tmp_path, answers):
+    form = Form(question=True, review_id=None)
+    form.docs.append(dict(name=CV, value=LIBRARY_ID))
+    result = deliver(tmp_path, form, answers, existing_document=LIBRARY_ID)
+
+    assert result['status'] == 'STOPPED' and form.payload is None
+    if not answers:
+        assert result['reason'] == '缺少可用的问卷选值'
+        assert result['claims'] == []
+        assert form.actions == ['Continue']
+        assert form.step == 'Employer questions'
+    else:
+        assert result['reason'] == '已到复核页，等待提交批准'
+        assert result['claims'] == ['upload']
+        assert result['evidence']['upload']['platform_ref'] == LIBRARY_ID
+        assert form.actions == ['Continue', 'Back', 'select ' + LIBRARY_ID,
+                                'Continue', 'Continue', 'Continue']
+        assert form.answer == 'Yes' and form.url == URL + '/apply/review'
+
+
+@pytest.mark.parametrize('reuse_evidence', [False, True], ids=['at-review', 'at-documents'])
+def test_apply_claim_verifies_questionnaire_without_reopening_it(tmp_path, reuse_evidence):
+    if reuse_evidence:
+        dry_run = Form(question=True, review_id=None)
+        dry_run.docs.append(dict(name=CV, value=LIBRARY_ID))
+        assert deliver(tmp_path, dry_run, {Q: 'Yes'}, existing_document=LIBRARY_ID)['reason'] == (
+            '已到复核页，等待提交批准')
+    form = Form(question=True, review_id=None)
+    form.docs.append(dict(name=CV, value=LIBRARY_ID))
+    result = deliver(tmp_path, form, {Q: 'Yes'}, existing_document=LIBRARY_ID, allow_submit=True)
+    assert result['status'] == 'STOPPED' and result['reason'] == '测试停在提交前'
+    assert set(result['claims']) == {'upload', 'apply'}
+    assert result['evidence'] == {'upload': {
+        'platform_ref': LIBRARY_ID, 'filename': CV, 'source': 'platform_library'}}
+    assert form.actions == ['Continue', 'Back', 'select ' + LIBRARY_ID,
+                            'Continue', 'Continue', 'Continue']
+    assert form.payload is None and form.url == URL + '/apply/review'
+
+
+def test_review_stops_if_answer_is_lost_after_back(tmp_path):
+    form = Form(question=True)
+    source = live.JobsDBSource(JOB, tmp_path)
+    source.page = form
+
+    source.observe()
+    source.answer({Q: 'Yes'})
+    assert source.select_document('old') == 'old'
+    form.answer = ''
+
+    with pytest.raises(live.DeliveryStopped, match='问卷或选值已变化'):
+        source.review(CV)
+    assert form.step == 'Employer questions'
+    assert form.actions == ['Continue', 'Back', 'select old', 'Continue']
 
 
 @pytest.mark.parametrize('landing,reason', [
@@ -262,7 +381,7 @@ def test_missing_answers_lists_entire_schema(tmp_path):
     result = deliver(tmp_path, form)
     assert result['questions'] == {Q: dict(label='Work eligibility?', type='select-one', options=['Yes', 'No'])}
     assert form.step == 'Employer questions'
-    assert not result['claims'] and not form.actions
+    assert not result['claims'] and form.actions == ['Continue']
 
 
 @pytest.mark.parametrize('review_id', ['old', 'new', ''])
@@ -281,7 +400,8 @@ def test_verified_bytes_new_document_and_review(tmp_path, review_id):
         assert result['evidence']['upload']['platform_ref'] == 'new'
     else:
         assert result['status'] == 'STOPPED' and result['evidence'] == {}
-    assert form.actions == ['open chooser', 'upload', 'select new', 'Continue', 'Continue', 'Continue']
+    assert form.actions == ['Continue', 'Back', 'open chooser', 'upload', 'select new',
+                            'Continue', 'Continue', 'Continue']
     assert form.url == URL + '/apply/review'
 
 
@@ -350,8 +470,6 @@ def test_already_applied_never_enters_flow(tmp_path):
 @pytest.mark.parametrize('kind,answer', [('radio', 'One year'), ('checkbox', ['One year', 'Five years'])])
 def test_answer_matches_whole_option_labels_and_reads_controls(tmp_path, kind, answer):
     form = Form(question=True)
-    form.url = URL + '/apply/role-requirements'
-    form.step = 'Employer questions'
     controls = []
     for label in ('One year', 'One year or less', 'Five years'):
         control = Mock()
@@ -385,32 +503,17 @@ def test_changed_question_before_answer_leaves_controls_untouched(tmp_path):
         form.locator = changed
         with pytest.raises(live.DeliveryStopped, match='答题前问卷已变化'):
             source.answer({Q: 'Yes'})
-    assert not form.answer and not form.actions
+    assert not form.answer and form.actions == ['Continue']
 
 
 def test_review_for_selected_library_radio_without_upload(tmp_path):
-    document = "12345678-1234-4321-8765-123456789abc"
     form = Form(review_id=None)
-    form.docs.append({"name": CV, "value": document})
-    locator = form.locator
-
-    def controls(selector):
-        if selector == live.DOC + f'[value="{document}"]':
-            radio = Mock()
-            radio.check.side_effect = lambda: setattr(form, "selected", document)
-            return radio
-        return locator(selector)
-
-    form.locator = controls
-    with live.JobsDBSource(JOB, tmp_path) as source, closing(ledger.connect_writer(storage.initialize(tmp_path))) as db:
-        source.page = form
-        ledger.set_authorization(db, platform="jobsdb", action="upload", max_outbound=1, expires_at=4102444800)
-        result = run_delivery(db, platform="jobsdb", platform_job_id=JOB, source=source, existing_document=document,
-                              filename=CV, resume_bytes=b"checked bytes", answers={})
+    form.docs.append({"name": CV, "value": LIBRARY_ID})
+    result = deliver(tmp_path, form, existing_document=LIBRARY_ID)
     assert result["review"]["review_source"] == "choose_documents"
-    assert result["review"]["review_selected"] == document
-    assert result["evidence"]["upload"] == {"platform_ref": document, "filename": CV, "source": "platform_library"}
-    assert form.actions == ["Continue", "Continue"] and form.payload is None
+    assert result["review"]["review_selected"] == LIBRARY_ID
+    assert result["evidence"]["upload"] == {"platform_ref": LIBRARY_ID, "filename": CV, "source": "platform_library"}
+    assert form.actions == ["select " + LIBRARY_ID, "Continue", "Continue"] and form.payload is None
 
 
 def test_challenge_is_solved_before_documents(tmp_path):
