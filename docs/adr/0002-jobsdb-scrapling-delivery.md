@@ -16,5 +16,5 @@
 
 - 新增两个仅 JobsDB 投递使用的直接依赖；读取命令仍用 Playwright 连接本机 CDP 的专用 Chrome。
 - 投递与读取不能同时打开同一 profile。投递会关闭自己启动的窗口；读取窗口开着时投递报告资料被占用，不抢占。
-- 投递仍是单岗、单次、可见窗口。~~页面写入口仍不带提交能力。~~ [#21](https://github.com/liu-qingyuan/jobpilot/issues/21) 已取代此限制。岗位页与 CLI 共用投递链路，通过检查并取得 apply 占位后自动提交。
+- 投递仍是单岗、单次、可见窗口。~~页面写入口仍不带提交能力。~~ 此限制已由 [ADR 0007](0007-automatic-submission-and-ai-boundary.md) 取代。用户从岗位页或 CLI 显式发起后，共用的投递流程在通过检查并取得 apply 占位后自动提交一次。
 - 真实投递验收见 [platform-facts](../platform-facts.md#2026-11-30-真实投递-96183421)。

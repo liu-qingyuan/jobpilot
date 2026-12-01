@@ -612,7 +612,10 @@ def test_platform_settings_show_read_only_examples(
 def test_jobsdb_settings_show_real_capabilities_and_no_sample_settings(client):
     listing = page(client, "/platforms/jobsdb")
     panel = listing.find(".//aside[@class='panel settings']")
-    assert "真实数据（登录与投递由命令行完成）" in visible_text(panel)
+    assert (
+        "真实数据。可从岗位页或命令行发起投递。"
+        "两个入口都在通过检查后自动提交一次，已送达的岗位会跳过。"
+    ) in visible_text(panel)
     assert definition_values(panel.find("./dl")) == {
         "连接": "已接入", "允许动作": "读取岗位、单岗申请（内含简历）", "限制": "打招呼和独立发送简历不支持",
     }

@@ -57,7 +57,7 @@
     </div>
     <aside class="panel settings" aria-labelledby="settings-heading">
       <h2 id="settings-heading">平台设置</h2>
-      <p class="meta">{% if platform.id == 'jobsdb' %}真实数据（登录与投递由命令行完成）{% else %}本地样本（未接入）{% endif %}</p>
+      <p class="meta">{% if platform.id == 'jobsdb' %}真实数据。可从岗位页或命令行发起投递。两个入口都在通过检查后自动提交一次，已送达的岗位会跳过。{% else %}本地样本（未接入）{% endif %}</p>
       <dl>
         {% if platform.id == 'jobsdb' %}
           <dt>连接</dt><dd>已接入</dd>
