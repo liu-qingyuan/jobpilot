@@ -35,7 +35,13 @@ def main(argv=None):
             raise ValueError("需要 JobsDB 岗位 URL 或编号")
         db = storage.initialize(args.data_dir)
         with run_lock(db.parent), closing(ledger.connect_writer(db)) as conn:
-            state = delivery_state(conn, platform="jobsdb", platform_job_id=target)
+            key = dict(platform="jobsdb", platform_job_id=target)
+            if args.reconcile_only is not None and any(
+                attempt["id"] == args.reconcile_only and (attempt["detail"] or {}).get("source") == "job_gate"
+                for attempt in ledger.attempt_history(conn, **key)
+            ):
+                raise ValueError("门控停手记录不能对账")
+            state = delivery_state(conn, **key)
             result = skipped_delivery(state)
             if result is None:
                 input_error = None

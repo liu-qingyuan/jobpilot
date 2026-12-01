@@ -14,7 +14,7 @@ from patchright.sync_api import TimeoutError as PatchrightTimeout
 from playwright.sync_api import TimeoutError as BrowserTimeout
 
 from .jobsdb_apply import DeliveryStopped, Facts, Review, job_id, read_resume
-from .jobsdb_live import CHALLENGE, LOGIN, Page
+from .jobsdb_live import CHALLENGE, LOGIN, Job, Page
 from .jobsdb_stealth import Browser
 
 logger = logging.getLogger(__name__)
@@ -154,14 +154,25 @@ class JobsDBSource:
         if self._final().count():
             raise DeliveryStopped('页面已出现提交按钮，只观察')
 
-    def _start(self):
+    def read_job(self) -> Job:
+        if not re.fullmatch('[0-9]+', self.number):
+            raise DeliveryStopped('需要 JobsDB 数字岗位编号')
+        if self.page is None:
+            self._open()
+        elif job_id(self.page.url) == self.number:
+            self._guard(application=False)
+            if self._final().count():
+                raise DeliveryStopped('页面已出现提交按钮，只观察')
         self.page.goto(self.detail, wait_until='domcontentloaded')
         self._guard(application=False)
         self.page.locator('[data-automation="jobAdDetails"]').wait_for()
         detail = self._guard(application=False).job(self.number)
         if not detail:
             raise DeliveryStopped('岗位详情不完整或 JD 已截断')
-        self._jd = detail.jd
+        return detail
+
+    def _start(self):
+        self._jd = self.read_job().jd
         link = self.page.locator('a[data-automation="job-detail-apply"]:visible')
         if link.count() != 1:
             raise DeliveryStopped('未识别唯一申请入口')
@@ -249,10 +260,6 @@ class JobsDBSource:
         if self.page is None:
             self._open()
         if not self._jd:
-            if job_id(self.page.url) == self.number:
-                self._guard(application=False)
-                if self._final().count():
-                    raise DeliveryStopped('页面已出现提交按钮，只观察')
             self._start()
         else:
             self._guard()

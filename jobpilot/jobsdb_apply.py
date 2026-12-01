@@ -8,9 +8,9 @@ import re
 import shlex
 import stat
 import sys
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Protocol
 from urllib.parse import urlsplit
@@ -19,11 +19,17 @@ from patchright.sync_api import TimeoutError as PatchrightTimeout
 from playwright.sync_api import TimeoutError as BrowserTimeout
 
 from .jobsdb_documents import RESUME_URL, parse_documents
-from .jobsdb_live import Page
+from .jobsdb_live import Job, Page, save_job
 from uuid import UUID
 
-from . import ledger
+from . import job_gate, ledger
+from .ai_provider import AIConfig, CodexProvider
+from .facts import grouped_facts
 from .jobsdb_url import platform_job_id as parse_job_id
+
+
+_DEFAULT_GATE_THRESHOLD = 70
+_NO_CLAIM_TO_RECONCILE = "未取得任何动作权，无法据平台状态对账"
 
 
 def _unique_fields(pairs):
@@ -119,6 +125,10 @@ class DeliverySource(Protocol):
     """observe 返回同岗事实。allow_submit 控制是否进入申请占位。"""
 
     allow_submit: bool
+
+    def read_job(self) -> Job:
+        """Read the vacancy details without entering the application flow."""
+        ...
 
     def observe(self) -> Facts:
         ...
@@ -223,6 +233,12 @@ class _Stopped(Exception):
     pass
 
 
+class _GateStopped(Exception):
+    def __init__(self, reason, *, log_error=None):
+        super().__init__(reason)
+        self.log_error = log_error
+
+
 class DeliveryStopped(Exception):
     pass
 
@@ -241,6 +257,33 @@ def _public_attempt(row):
         return {k: row[k] for k in ("id", "state", "stage", "reason", "detail")}
 
 
+def _attempt_claims(conn, state, attempt):
+    detail = attempt["detail"] or {}
+    claims = set(state["claims"])
+    if "claims_at_start" in detail or "reconcile_claims" in detail:
+        acquired = claims.difference(detail.get("claims_at_start", claims))
+        return acquired | claims.intersection(detail.get("reconcile_claims", ()))
+
+    # Older rows have only the job's material fingerprint and second-resolution timestamps.
+    if not claims or detail.get("source") == "job_gate" or attempt["material_sha256"] != state["material_sha256"]:
+        return set()
+
+    def covers(row, claimed_at):
+        return row["started_at"] <= claimed_at and (row["finished_at"] is None or claimed_at <= row["finished_at"])
+
+    claimed_steps = set()
+    for row in conn.execute("""
+        SELECT step, claimed_at FROM claim WHERE platform = ? AND platform_job_id = ?
+    """, (attempt["platform"], attempt["platform_job_id"])):
+        claimed_at = row["claimed_at"]
+        if covers(attempt, claimed_at) and not any(
+            other["id"] != attempt["id"] and other["material_sha256"] == attempt["material_sha256"]
+            and covers(other, claimed_at) for other in state["attempts"]
+        ):
+            claimed_steps.add(row["step"])
+    return claimed_steps
+
+
 def delivery_state(conn, *, platform, platform_job_id, now=None):
     """The caller holds run.lock, so a running row from a prior invocation is interrupted."""
     key = dict(platform=platform, platform_job_id=platform_job_id)
@@ -251,15 +294,22 @@ def delivery_state(conn, *, platform, platform_job_id, now=None):
     confirmed = "apply" in state["evidence"] and not any(a["state"] == "delivered" for a in state["attempts"])
     path = Path(conn.execute("PRAGMA database_list").fetchone()["file"])
     for row in interrupted:
-        if confirmed:
-            ledger.finish_attempt(conn, row["id"], state="delivered", detail={"source": "apply_evidence"}, now=now)
+        claims = _attempt_claims(conn, state, row)
+        gate = _load_gate_summary(path.parent, row["id"])
+        detail = {"gate": gate} if gate is not None else {}
+        detail["reconcile_claims"] = sorted(claims)
+        if confirmed and "apply" in claims:
+            detail["source"] = "apply_evidence"
+            ledger.finish_attempt(conn, row["id"], state="delivered", detail=detail, now=now)
             confirmed = False
         else:
-            detail = dict(platform_job_id=platform_job_id, stage="reconcile", judge="run_lock", url=None,
-                          evidence_path=str(path), expected="进程内终态", observed="上次进程已结束",
-                          retry_reconcile=_retry_command(path, platform_job_id, row["id"]))
-            ledger.finish_attempt(conn, row["id"], state="failed", stage="reconcile",
-                                  reason="对账未完成：上次进程中断", detail=detail, now=now)
+            stage = "reconcile" if claims else "materials"
+            reason = "对账未完成：上次进程中断" if claims else f"上次进程中断。{_NO_CLAIM_TO_RECONCILE}"
+            detail.update(platform_job_id=platform_job_id, stage=stage, judge="run_lock", url=None,
+                          evidence_path=str(path), expected="进程内终态", observed="上次进程已结束")
+            if claims:
+                detail["retry_reconcile"] = _retry_command(path, platform_job_id, row["id"])
+            ledger.finish_attempt(conn, row["id"], state="failed", stage=stage, reason=reason, detail=detail, now=now)
     return ledger.status(conn, **key)
 
 
@@ -371,6 +421,54 @@ def _save_diagnostics(db_path, attempt_id, detail):
         detail.update(evidence_path=str(db_path), log_error=str(exc))
 
 
+@contextmanager
+def _gate_directory(data_dir, attempt_id, *, create=False):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        directory = os.open(data_dir, flags)
+        stack.callback(os.close, directory)
+        for name in ("evidence", str(attempt_id)):
+            if create:
+                try:
+                    os.mkdir(name, mode=0o700, dir_fd=directory)
+                except FileExistsError:
+                    pass  # The next open verifies it is a real directory.
+            directory = os.open(name, flags, dir_fd=directory)
+            stack.callback(os.close, directory)
+        yield directory
+
+
+def _save_gate(data_dir, attempt_id, gate):
+    content = json.dumps(gate, ensure_ascii=False, indent=2).encode("utf-8")
+    with _gate_directory(data_dir, attempt_id, create=True) as directory:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        fd = os.open("gate.json", flags, 0o600, dir_fd=directory)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
+
+
+def _gate_summary(gate):
+    return {key: value for key, value in gate.items() if key not in ("gaps", "evidence")}
+
+
+def _load_gate_summary(data_dir, attempt_id):
+    try:
+        with _gate_directory(data_dir, attempt_id) as directory:
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            fd = os.open("gate.json", flags, dir_fd=directory)
+            with os.fdopen(fd, encoding="utf-8") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    return None
+                gate = json.load(stream)
+        if isinstance(gate, dict):
+            summary = _gate_summary(gate)
+            # A partial or invalid auxiliary file must not block ledger recovery.
+            json.dumps(summary, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            return summary
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
 def _read_records(source, number, filename, reference):
     reader = getattr(source, "reconcile", None)
     if reader is not None:
@@ -389,14 +487,18 @@ def _read_records(source, number, filename, reference):
 
 
 def _reconcile(source, platform_job_id, filename, existing_document, evidence, judge, last_url,
-               trigger, details, db_path, attempt_id):
+               trigger, details, db_path, attempt_id, claims):
     reference = evidence.get("upload", {}).get("platform_ref", existing_document)
     detail = dict(platform_job_id=platform_job_id, judge=judge, source="reconcile",
-                  filename=filename, platform_ref=reference,
-                  url=getattr(getattr(source, "page", None), "url", None) or last_url,
+                  filename=filename, platform_ref=reference, reconcile_claims=sorted(claims),
+                  url=last_url,
                   evidence_path=str(db_path), expected={"filename": filename, "platform_ref": reference,
                                                        "application_job_id": platform_job_id},
                   observed=dict(trigger=trigger, **details))
+    if not claims:
+        detail["stage"] = "materials"
+        return "failed", "materials", f"{trigger}。{_NO_CLAIM_TO_RECONCILE}", detail
+    detail["url"] = getattr(getattr(source, "page", None), "url", None) or last_url
     try:
         if "apply" in evidence:
             records = dict(applied=True, source="apply_evidence", platform_ref=evidence["apply"]["platform_ref"])
@@ -419,8 +521,27 @@ def _reconcile(source, platform_job_id, filename, existing_document, evidence, j
     return outcome, stage, reason, detail
 
 
+def _job_for_gate(conn, platform_job_id, source):
+    row = conn.execute("""
+        SELECT v.title, v.company, d.jd
+        FROM vacancy_alias a
+        JOIN vacancy v ON v.id = a.vacancy_id
+        JOIN jobsdb_description d ON d.alias_id = a.id
+        WHERE a.channel = 'jobsdb' AND a.platform_job_id = ?
+    """, (platform_job_id,)).fetchone()
+    if row and row["jd"].strip():
+        return dict(title=row["title"], company=row["company"]), row["jd"]
+    job = source.read_job()
+    if job.number != platform_job_id:
+        raise DeliveryStopped("详情不属于该岗位")
+    save_job(conn, job)
+    return dict(title=job.title, company=job.company), job.jd
+
+
 def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, source: DeliverySource,
-                 filename, now=None, existing_document=None, reconcile_attempt=None, input_error=None):
+                 filename, now=None, existing_document=None, reconcile_attempt=None, input_error=None,
+                 ai_provider: job_gate.CompletionProvider | None = None):
+    """Run a delivery with an optional completion provider and the data directory's gate threshold."""
     key = dict(platform=platform, platform_job_id=platform_job_id)
 
     def snapshot():
@@ -436,7 +557,7 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
     def content():
         return resume_bytes() if callable(resume_bytes) else bytes(resume_bytes)
 
-    # The full JD and the selected questionnaire values become available only after observation.
+    # The delivery fingerprint is finalized once the live JD and selected answers are verified.
     try:
         original = content()
         fingerprint = _material(original, "", answers)
@@ -445,13 +566,24 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
         fingerprint = hashlib.sha256(filename.encode()).hexdigest()
     if reconcile_attempt is not None:
         fingerprint = reconcile_attempt["material_sha256"]
-    attempt_id = ledger.open_attempt(conn, **key, material_sha256=fingerprint, now=now)
+        previous = next((a for a in state["attempts"] if a["id"] == reconcile_attempt["id"]), None)
+        reconcile_claims = _attempt_claims(conn, state, previous) if previous is not None else set()
+    else:
+        previous = None
+        reconcile_claims = set(state["claims"]) if input_error is None and state["needs_verification"] else set()
+    # Under run.lock, new claim rows since this snapshot belong to the running attempt.
+    attempt_id = ledger._open_attempt(conn, **key, material_sha256=fingerprint, now=now, detail={
+        "claims_at_start": state["claims"], "reconcile_claims": sorted(reconcile_claims),
+    })
     if attempt_id is None:
         return skipped_delivery(snapshot())
 
     last_url = None
     judge = "judge_upload"
     details = {"reconcile_attempt_id": reconcile_attempt["id"]} if reconcile_attempt is not None else {}
+    gate = {}
+    gate_summary = None
+    evaluating_gate = False
 
     def observe():
         nonlocal last_url
@@ -460,12 +592,48 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
         _check_page(facts, platform_job_id)
         return facts
 
+    def check_reviewed_jd(current, reviewed):
+        if current.jd.strip() != reviewed.strip():
+            raise _GateStopped("门控不可用：受评 JD 与当前 JD 不一致，请更新岗位资料后重试")
+
     try:
         if input_error is not None:
             raise input_error
         if reconcile_attempt is not None or state["needs_verification"]:
             raise _Stopped("仅对账" if reconcile_attempt is not None else "已有未取证占位")
+
+        evaluating_gate = True
+        try:
+            if ai_provider is None:
+                ai_provider = CodexProvider(db_path.parent, default_threshold=_DEFAULT_GATE_THRESHOLD)
+                config = ai_provider.config
+            else:
+                config = AIConfig.load(db_path.parent, default_threshold=_DEFAULT_GATE_THRESHOLD)
+            gate["threshold"] = config.threshold
+            job, jd = _job_for_gate(conn, platform_job_id, source)
+            assessment = job_gate.review(job, jd, grouped_facts(conn), provider=ai_provider)
+            gate.update(asdict(assessment))
+            unmet = [item.name for item in assessment.constraints if item.status == "unsatisfied"]
+            if unmet:
+                gate["reason"] = "门控未通过：未满足 " + "、".join(unmet)
+            elif assessment.escalation is not None:
+                gate["reason"] = "AI 升级：" + assessment.escalation
+            elif assessment.score < config.threshold:
+                gate["reason"] = f"门控未通过：{assessment.score} 分，低于阈值 {config.threshold}"
+            else:
+                gate_summary = _gate_summary(gate)
+        except Exception as exc:
+            gate["reason"] = f"门控不可用：{str(exc) or type(exc).__name__}"
+        try:
+            _save_gate(db_path.parent, attempt_id, gate)
+        except Exception as exc:
+            raise _GateStopped("门控不可用：无法保存评审证据", log_error=str(exc)) from exc
+        if "reason" in gate:
+            raise _GateStopped(gate["reason"])
+        evaluating_gate = False
+
         first = observe()
+        check_reviewed_jd(first, jd)
         original_questions = deepcopy(first.questions)
         original_schema = deepcopy(first.question_schema)
 
@@ -485,6 +653,7 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
         if first.selected_answers != planned:
             source.answer(planned)
             first = observe()
+            check_reviewed_jd(first, jd)
         if first.selected_answers != planned or not same_questions(first):
             raise _Stopped("问卷选值不匹配")
         original_jd = first.jd.strip()
@@ -581,12 +750,31 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
             raise _Stopped(reason)
         ledger.record_evidence(conn, **key, step="apply", evidence=evidence, now=now)
 
+    except _GateStopped as exc:
+        status, trigger = "STOPPED", str(exc)
+        gate["reason"] = trigger
+        detail = dict(source="job_gate", gate=gate)
+        if exc.log_error is None:
+            detail["evidence_path"] = str(db_path.parent / "evidence" / str(attempt_id))
+        else:
+            detail.update(evidence_path=str(db_path), log_error=exc.log_error)
+        ledger.finish_attempt(conn, attempt_id, state="failed", stage="materials", reason=trigger, detail=detail, now=now)
     except (Exception, KeyboardInterrupt) as exc:
+        if evaluating_gate and isinstance(exc, KeyboardInterrupt):
+            raise
         trigger = str(exc) or type(exc).__name__
+        current = snapshot()
+        running = next(a for a in current["attempts"] if a["id"] == attempt_id)
+        claims = _attempt_claims(conn, current, running)
         outcome, stage, reason, detail = _reconcile(
-            source, platform_job_id, filename, existing_document, snapshot()["evidence"],
-            judge, last_url, trigger, details, db_path, attempt_id,
+            source, platform_job_id, filename, existing_document, current["evidence"],
+            judge, last_url, trigger, details, db_path, attempt_id, claims,
         )
+        if not claims and previous is not None:
+            detail["observed"].update(reconcile_attempt_reason=previous["reason"],
+                                      reconcile_attempt_evidence_path=(previous["detail"] or {}).get("evidence_path"))
+        if gate_summary is not None:
+            detail["gate"] = gate_summary
         _save_diagnostics(db_path, attempt_id, detail)
         ledger.finish_attempt(conn, attempt_id, state=outcome, stage=stage, reason=reason, detail=detail, now=now)
         if outcome == "delivered":
@@ -595,8 +783,10 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
             status, trigger = "UNKNOWN", reason
         else:
             status = "STOPPED"
+            if reconcile_attempt is not None and not claims:
+                trigger = reason
     else:
-        detail = dict(source="judge_submit", filename=filename, **details)
+        detail = dict(source="judge_submit", filename=filename, gate=gate_summary, **details)
         _save_diagnostics(db_path, attempt_id, detail)
         ledger.finish_attempt(conn, attempt_id, state="delivered", detail=detail, now=now)
         status, trigger = "SUBMITTED", ""

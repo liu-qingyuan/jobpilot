@@ -6,9 +6,9 @@
     {% for todo in todos %}
       <article class="panel ticket" id="{{ todo.id }}">
         <div class="ticket-heading">
-          {% if todo.alias_id is not none %}
+          {% if todo.title %}
             <div>
-              <p class="meta">{{ todo.company }} · {{ todo.platform_name }}</p>
+              <p class="meta">{% if todo.company %}{{ todo.company }} · {% endif %}{{ todo.platform_name }}</p>
               <h2>{{ todo.title }}</h2>
             </div>
           {% else %}
@@ -17,6 +17,11 @@
           <span class="badge blocked">{{ todo.label }}</span>
         </div>
         <p>{{ todo.prompt }}</p>
+        {% if todo.advice %}
+          <ul aria-label="补强建议">
+            {% for advice in todo.advice %}<li>{{ advice }}</li>{% endfor %}
+          </ul>
+        {% endif %}
         {% if todo.alias_id is not none %}
           <a href="{{ url_for('vacancy', alias_id=todo.alias_id) }}">{{ todo.link_text }}</a>
         {% else %}

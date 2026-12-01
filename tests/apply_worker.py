@@ -6,7 +6,8 @@ import sys
 from contextlib import closing
 from pathlib import Path
 
-from jobpilot import ledger, storage
+from jobpilot import jobsdb_apply, jobsdb_live, ledger, storage
+from jobpilot.ai_provider import AIConfig
 from jobpilot.jobsdb_apply import Facts, Review, run_delivery, run_lock
 
 JOB = "12345678"
@@ -14,6 +15,36 @@ URL = "https://hk.jobsdb.com/job/" + JOB
 FILE = "sample.pdf"
 KEY = dict(platform="jobsdb", platform_job_id=JOB)
 ANSWERS = {"测试问题": "甲"}
+
+
+def write_ai_config(directory, *, threshold=70):
+    (directory / "ai.json").write_text(json.dumps(dict(provider="codex", model="test-model", threshold=threshold)))
+
+
+def save_gate_job(db, *, number=JOB, jd="合成 JD"):
+    url = f"https://hk.jobsdb.com/job/{number}"
+    jobsdb_live.save_job(db, jobsdb_live.Job(number, url, "测试岗位", "测试公司", "香港", jd))
+
+
+def fake_codex(monkeypatch):
+    def load(directory, *, default_threshold=None):
+        provider = FakeAI()
+        provider.config = AIConfig.load(directory, default_threshold=default_threshold)
+        return provider
+
+    monkeypatch.setattr(jobsdb_apply, "CodexProvider", load)
+
+
+class FakeAI:
+    def __init__(self, **fields):
+        self.response = json.dumps(dict(
+            dict(score=85, constraints=[], gaps=[], evidence=[], advice=[], escalation=None), **fields,
+        ), ensure_ascii=False)
+        self.messages = []
+
+    def complete(self, messages):
+        self.messages.append(messages)
+        return self.response
 
 
 class Source:
@@ -27,7 +58,9 @@ class Source:
     def __init__(self, directory, window=""):
         self.directory = directory
         self.window = window
+        self.job_reads = 0
         self.reads = 0
+        self.reconciles = 0
         self.selected_answers = {}
         self.selected = ""
 
@@ -35,7 +68,12 @@ class Source:
         path = self.directory / "actions"
         return path.read_text().splitlines() if path.exists() else []
 
+    def read_job(self):
+        self.job_reads += 1
+        return jobsdb_live.Job(JOB, URL, "测试岗位", "测试公司", "香港", "合成 JD")
+
     def reconcile(self, filename, platform_ref):
+        self.reconciles += 1
         return dict(applied="apply" in self.actions(), material="upload" in self.actions(), url=URL)
 
     def observe(self):
@@ -73,6 +111,7 @@ class Source:
 
 
 def deliver(db, source, **kwargs):
+    kwargs.setdefault("ai_provider", FakeAI())
     return run_delivery(db, **KEY, resume_bytes=kwargs.pop("resume_bytes", b"sample"),
                         filename=FILE, answers=ANSWERS, source=source, **kwargs)
 
@@ -86,6 +125,7 @@ def main():
             print("locked", flush=True)
             sys.stdin.readline()
             return
+        write_ai_config(directory)
         result = deliver(db, Source(directory, window))
         if window == "after-evidence" and result["status"] == "SUBMITTED":
             os._exit(83)

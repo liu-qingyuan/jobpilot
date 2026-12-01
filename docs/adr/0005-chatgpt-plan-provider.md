@@ -16,7 +16,7 @@ Ticket #17 通过本机已登录的 Codex CLI 使用 ChatGPT 订阅。接口为 
 codex exec --ignore-user-config --ephemeral --skip-git-repo-check --sandbox read-only --color never -m <model> -o <answer_file> -
 ```
 
-- `ai.json` 必须包含 `provider: "codex"`、非空 `model` 和 0–100 的数值 `threshold`。`timeout` 可省略，默认 180 秒。省略必填项、字段非法或指定其他 provider 时返回配置错误。
+- `ai.json` 必须包含 `provider: "codex"` 和非空 `model`。`threshold` 的有效范围为 0–100。JobsDB 门控省略 `threshold` 时使用 70。独立 AI CLI 仍要求提供 `threshold`。`timeout` 可省略，默认 180 秒。省略必填项、字段非法或指定其他 provider 时返回配置错误。
 - 从 `PATH` 查找 `codex`。只有 `codex login status` 退出 0 且输出包含独立一行 `Logged in using ChatGPT` 时才启动补全。退出 0 但缺少该标记时，`status` 返回 `LOGGED_OUT`，补全提示运行 `codex login`。这也涵盖只配置 API key 的情况。`status` 通过 `codex --version` 和同一登录检查返回路径、版本和状态。
 - 每次启动子进程都从继承环境中移除以下覆盖项。这样可以避免环境凭据顶替本机登录，以及 OAuth 刷新等认证请求被重定向。保留 `CODEX_HOME`、`PATH` 和代理设置。
   - 凭据来源为 `OPENAI_API_KEY`、`CODEX_API_KEY`、`CODEX_ACCESS_TOKEN`。

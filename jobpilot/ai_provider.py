@@ -70,7 +70,7 @@ class AIConfig:
     timeout: float = 180
 
     @classmethod
-    def load(cls, data_dir: Path) -> "AIConfig":
+    def load(cls, data_dir: Path, *, default_threshold: float | None = None) -> "AIConfig":
         try:
             data = json.loads((data_dir / "ai.json").read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -82,12 +82,13 @@ class AIConfig:
 
         if not isinstance(data, dict):
             raise ConfigError("ai.json 须为 JSON 对象")
-        missing = [field for field in ("provider", "model", "threshold") if field not in data]
+        required = ("provider", "model", "threshold") if default_threshold is None else ("provider", "model")
+        missing = [field for field in required if field not in data]
         if missing:
             raise ConfigError(f"ai.json 缺少字段 {'、'.join(missing)}")
 
         provider, model = data["provider"], data["model"]
-        threshold, timeout = data["threshold"], data.get("timeout", cls.timeout)
+        threshold, timeout = data.get("threshold", default_threshold), data.get("timeout", cls.timeout)
         if not isinstance(provider, str) or not provider.strip():
             raise ConfigError("ai.json 的 provider 须为非空字符串")
         if provider != "codex":
@@ -218,8 +219,8 @@ def _run_codex(command, timeout, *, cwd=None, prompt=None):
 
 
 class CodexProvider:
-    def __init__(self, data_dir: Path):
-        self.config = AIConfig.load(data_dir)
+    def __init__(self, data_dir: Path, *, default_threshold: float | None = None):
+        self.config = AIConfig.load(data_dir, default_threshold=default_threshold)
 
     def _check_login(self, codex):
         result = _run_codex([codex, "login", "status"], self.config.timeout)

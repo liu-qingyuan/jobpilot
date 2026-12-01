@@ -64,6 +64,27 @@
           {% endif %}
         </section>
       {% endif %}
+      {% if gate_review %}
+        <section class="panel settings" aria-label="最近一次门控评审">
+          <h2>最近一次门控评审</h2>
+          <p>匹配分 {{ gate_review.score }} / 100 · 通过阈值 {{ gate_review.threshold }}</p>
+          {% if gate_review.jd_truncated %}<p>JD 已截断（仅评审前 12,000 字符）。</p>{% endif %}
+          {% if gate_review.escalation %}<p>AI 升级：{{ gate_review.escalation }}</p>{% endif %}
+          {% set unmet = gate_review.constraints | selectattr('status', 'equalto', 'unsatisfied') | list %}
+          {% if unmet %}
+            <h3>未满足的硬约束</h3>
+            <ul>
+              {% for constraint in unmet %}<li>{{ constraint.name }} · {{ constraint.evidence }}</li>{% endfor %}
+            </ul>
+          {% endif %}
+          {% if gate_review.advice %}
+            <h3>补强建议</h3>
+            <ul>
+              {% for advice in gate_review.advice %}<li>{{ advice }}</li>{% endfor %}
+            </ul>
+          {% endif %}
+        </section>
+      {% endif %}
       <details class="panel more" id="advanced">
         <summary>高级 · 岗位细节</summary>
         <dl id="job-facts">

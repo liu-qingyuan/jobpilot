@@ -9,7 +9,7 @@ from unittest.mock import Mock
 import pytest
 from patchright.sync_api import TimeoutError as PatchrightTimeout
 
-from apply_worker import FILE, JOB, KEY, URL, Source, deliver
+from apply_worker import FILE, JOB, KEY, URL, Source, deliver, write_ai_config
 from jobpilot import jobsdb_apply_cli as cli, ledger, storage
 from test_ledger_migration import snapshot, v6_database
 
@@ -18,6 +18,7 @@ SHA = "ab" * 32
 
 @pytest.fixture
 def db(tmp_path):
+    write_ai_config(tmp_path)
     with closing(ledger.connect_writer(storage.initialize(tmp_path))) as conn:
         yield conn
 

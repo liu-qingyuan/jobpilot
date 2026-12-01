@@ -10,7 +10,8 @@ import pytest
 from patchright.sync_api import TimeoutError as PatchrightTimeout
 from playwright.sync_api import TimeoutError as BrowserTimeout
 
-from jobpilot import jobsdb_delivery as live, ledger, storage
+from apply_worker import FakeAI, write_ai_config
+from jobpilot import create_app, jobsdb_delivery as live, ledger, storage
 from jobpilot.jobsdb_apply import run_delivery
 
 JOB = '123456'
@@ -238,6 +239,7 @@ class Solver:
 
 
 def deliver(tmp_path, form, answers=None, browser=None, *, existing_document=None, allow_submit=False):
+    write_ai_config(tmp_path)
     with live.JobsDBSource(JOB, tmp_path, browser=browser, allow_submit=allow_submit) as source:
         source.page = form
         source.reconcile = lambda filename, ref: dict(applied=False, material=any(
@@ -248,7 +250,7 @@ def deliver(tmp_path, form, answers=None, browser=None, *, existing_document=Non
                 ledger.set_authorization(db, platform='jobsdb', action=step, max_outbound=1, expires_at=4102444800)
             return run_delivery(db, platform='jobsdb', platform_job_id=JOB, source=source,
                                 filename=CV, resume_bytes=b'checked bytes', answers=answers or {},
-                                existing_document=existing_document)
+                                existing_document=existing_document, ai_provider=FakeAI())
 
 
 def test_observe_reads_documents_and_questions_and_stays_on_questionnaire(tmp_path):
@@ -464,7 +466,7 @@ def test_already_applied_never_enters_flow(tmp_path):
         return loc
     form.locator = controls
     result = deliver(tmp_path, form)
-    assert result['reason'] == '岗位已申请' and not result['claims'] and not form.actions
+    assert result['reason'] == '门控不可用：岗位已申请' and not result['claims'] and not form.actions
 
 
 @pytest.mark.parametrize('kind,answer', [('radio', 'One year'), ('checkbox', ['One year', 'Five years'])])
@@ -559,3 +561,55 @@ def test_step_uses_application_url_when_nav_is_stale(tmp_path, suffix, expected)
     with live.JobsDBSource(JOB, tmp_path) as source:
         source.page = form
         assert source._step() == expected
+
+
+def test_gate_for_unseen_job_visits_only_detail_and_appears_in_inbox(tmp_path):
+    form = Form()
+    form.goto = Mock(wraps=form.goto)
+    provider = FakeAI(score=50, advice=["补充项目经历"])
+    write_ai_config(tmp_path)
+    with closing(ledger.connect_writer(storage.initialize(tmp_path))) as db:
+        with live.JobsDBSource(JOB, tmp_path) as source:
+            source.page = form
+            source.reconcile = Mock(side_effect=AssertionError("门控停手进入对账"))
+            result = run_delivery(db, platform="jobsdb", platform_job_id=JOB, source=source,
+                                  filename=CV, resume_bytes=b"sample", answers={}, ai_provider=provider)
+            source.reconcile.assert_not_called()
+
+    assert form.goto.call_args_list == [call(URL, wait_until="domcontentloaded")]
+    assert form.actions == [] and result["claims"] == []
+    assert result["attempt"]["stage"] == "materials" and result["reason"].startswith("门控未通过：")
+    payload = loads(provider.messages[0][-1]["content"])
+    assert payload["job"] == {"title": "Engineer", "company": "Company"} and payload["jd"] == JD
+    client = create_app(tmp_path).test_client()
+    inbox = client.get("/inbox").get_data(as_text=True)
+    assert "门控未通过：50 分" in inbox and "补充项目经历" in inbox
+    assert f'href="/vacancies/jobsdb-{JOB}"' in inbox
+    detail = client.get(f"/vacancies/jobsdb-{JOB}").get_data(as_text=True)
+    assert "50 / 100" in detail and "补充项目经历" in detail
+
+
+def test_gate_keeps_bound_tab_on_review_when_final_button_is_present(tmp_path):
+    form = Form()
+    form.move(live.REVIEW)
+    form.goto = Mock(side_effect=AssertionError("禁止离开提交复核页"))
+
+    result = deliver(tmp_path, form)
+
+    assert result["status"] == "STOPPED" and result["reason"] == "门控不可用：页面已出现提交按钮，只观察"
+    assert result["claims"] == [] and form.actions == []
+    form.goto.assert_not_called()
+
+
+def test_gate_for_unseen_job_shows_missing_config_in_inbox_without_browser(tmp_path):
+    with closing(ledger.connect_writer(storage.initialize(tmp_path))) as db:
+        with live.JobsDBSource(JOB, tmp_path) as source:
+            source._open = Mock(side_effect=AssertionError("缺少 AI 配置时不得启动浏览器"))
+            result = run_delivery(db, platform="jobsdb", platform_job_id=JOB, source=source,
+                                  filename=CV, resume_bytes=b"sample", answers={})
+            source._open.assert_not_called()
+    assert result["attempt"]["stage"] == "materials" and result["claims"] == []
+
+    inbox = create_app(tmp_path).test_client().get("/inbox").get_data(as_text=True)
+    assert f"岗位 {JOB}" in inbox
+    assert "门控不可用：数据目录缺少 ai.json" in inbox

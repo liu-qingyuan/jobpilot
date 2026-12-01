@@ -4,7 +4,7 @@ from contextlib import closing
 
 import pytest
 
-from apply_worker import ANSWERS, FILE, JOB, KEY, URL, Source
+from apply_worker import ANSWERS, FILE, JOB, KEY, URL, FakeAI, Source, deliver, fake_codex, write_ai_config
 from jobpilot import ledger, storage
 from jobpilot import jobsdb_apply_cli as cli
 
@@ -57,14 +57,16 @@ def test_job_and_exit_code(args, job, status, code, monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out)["status"] == status
 
 
-def test_unavailable_browser(args, capsys, monkeypatch):
+def test_unavailable_browser(args, tmp_path, capsys, monkeypatch):
+    write_ai_config(tmp_path)
+    fake_codex(monkeypatch)
     def unavailable(self):
         raise RuntimeError("浏览器连接失败")
     monkeypatch.setattr(cli.JobsDBSource, "_open", unavailable)
     assert cli.main(args) == 1
     result = json.loads(capsys.readouterr().out)
-    assert result["status"] == "UNKNOWN" and result["reason"] == "对账未完成：浏览器连接失败"
-    assert result["attempt"]["state"] == "failed" and result["attempt"]["stage"] == "reconcile"
+    assert result["status"] == "STOPPED" and result["reason"] == "门控不可用：浏览器连接失败"
+    assert result["attempt"]["state"] == "failed" and result["attempt"]["stage"] == "materials"
     assert result["claims"] == [] and result["evidence"] == {}
 
 
@@ -73,6 +75,35 @@ def test_unavailable_browser(args, capsys, monkeypatch):
 def test_invalid_arguments(args, last, capsys, submit):
     assert cli.main(args[:-1] + last + (["--submit"] if submit else [])) == 1
     assert json.loads(capsys.readouterr().out)["status"] == "ERROR"
+
+
+@pytest.mark.parametrize("newer_state", [None, "running", "delivered"], ids=["alone", "running", "delivered"])
+def test_reconcile_only_rejects_gate_attempt_before_any_ledger_change(tmp_path, capsys, monkeypatch, newer_state):
+    class AlreadyApplied(Source):
+        def reconcile(self, filename, platform_ref):
+            self.reconciles += 1
+            return dict(applied=True, url=URL)
+
+    source = AlreadyApplied(tmp_path)
+    monkeypatch.setattr(cli, "JobsDBSource", lambda *a, **kw: source)
+    write_ai_config(tmp_path)
+    db = storage.initialize(tmp_path)
+    with closing(ledger.connect_writer(db)) as conn:
+        rejected = deliver(conn, source, ai_provider=FakeAI(score=55))["attempt"]
+        assert rejected["detail"]["source"] == "job_gate"
+        if newer_state is not None:
+            newer = ledger.open_attempt(conn, **KEY, material_sha256="a" * 64)
+            if newer_state == "delivered":
+                ledger.finish_attempt(conn, newer, state="delivered")
+        before = ledger.status(conn, **KEY)
+
+    argv = ["--data-dir", str(tmp_path), "--job", JOB, "--reconcile-only", str(rejected["id"])]
+    assert cli.main(argv) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "ERROR" and "门控停手记录不能对账" in result["reason"]
+    assert result["attempt"] is None and source.reconciles == 0
+    with closing(ledger.connect_writer(db)) as conn:
+        assert ledger.status(conn, **KEY) == before
 
 
 @pytest.mark.parametrize("submit", [False, True])
@@ -92,6 +123,8 @@ def test_configured_library_document_reaches_delivery(args, tmp_path, monkeypatc
 
 @pytest.mark.parametrize("submit,status,code", [(True, "SUBMITTED", 0), (False, "STOPPED", 1)])
 def test_submit_controls_apply_claim(tmp_path, monkeypatch, capsys, submit, status, code):
+    write_ai_config(tmp_path)
+    fake_codex(monkeypatch)
     resume, answers = tmp_path / FILE, tmp_path / "answers"
     resume.write_bytes(b"sample")
     answers.write_text(json.dumps(ANSWERS))

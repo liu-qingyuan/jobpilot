@@ -1,5 +1,7 @@
+import errno
 import json
 import os
+import shlex
 import subprocess
 import sys
 from contextlib import closing
@@ -8,9 +10,11 @@ from pathlib import Path
 
 import pytest
 
-from apply_worker import ANSWERS, FILE, JOB, KEY, URL, Source, deliver
-from jobpilot import ledger, storage
-from jobpilot.jobsdb_apply import run_delivery
+from apply_worker import ANSWERS, FILE, JOB, KEY, URL, FakeAI, Source, deliver, save_gate_job, write_ai_config
+from jobpilot import jobsdb_apply, jobsdb_apply_cli as cli, ledger, storage
+from jobpilot.ai_provider import CodexExitError, CodexNotFound, CodexTimeout, NotLoggedIn, ResponseWithoutText
+from jobpilot.facts import GROUPS, save_fact
+from jobpilot.jobsdb_apply import delivery_state, run_delivery, run_lock
 
 WORKER = Path(__file__).with_name("apply_worker.py")
 ENV = dict(os.environ, PYTHONPATH=str(WORKER.parents[1]))
@@ -18,6 +22,7 @@ ENV = dict(os.environ, PYTHONPATH=str(WORKER.parents[1]))
 
 @pytest.fixture
 def db(tmp_path):
+    write_ai_config(tmp_path)
     with closing(ledger.connect_writer(storage.initialize(tmp_path))) as conn:
         for action in ("apply", "upload"):
             ledger.set_authorization(conn, platform="jobsdb", action=action,
@@ -175,6 +180,42 @@ def test_reopen_when_source_unavailable(tmp_path, db, mode, expected):
     assert result["status"] == expected and original == usage(db)
 
 
+@pytest.mark.parametrize("state", ["delivered", "failed"])
+@pytest.mark.parametrize("with_gate", [True, False], ids=["with-gate", "legacy"])
+def test_interrupted_attempt_recovers_gate_summary(tmp_path, db, monkeypatch, state, with_gate):
+    def interrupt(*args, **kwargs):
+        raise SystemExit(83)
+
+    source = Source(tmp_path)
+    source.allow_submit = state == "delivered"
+    provider = FakeAI(score=91, gaps=["缺口"], evidence=["完整证据"], advice=["保留建议"])
+    with run_lock(tmp_path), monkeypatch.context() as patch:
+        patch.setattr(ledger, "finish_attempt", interrupt)
+        with pytest.raises(SystemExit, match="83"):
+            deliver(db, source, ai_provider=provider)
+
+    before = ledger.status(db, **KEY)
+    attempt = before["latest_attempt"]
+    assert attempt["state"] == "running"
+    assert ("apply" in before["evidence"]) == (state == "delivered")
+    gate_path = tmp_path / "evidence" / str(attempt["id"]) / "gate.json"
+    gate = json.loads(gate_path.read_text())
+    expected_summary = {key: gate[key] for key in ("threshold", "score", "constraints", "advice",
+                                                   "escalation", "jd_truncated")}
+    if not with_gate:
+        gate_path.unlink()
+
+    with run_lock(tmp_path):
+        recovered = delivery_state(db, **KEY)["latest_attempt"]
+
+    assert (recovered["id"], recovered["state"]) == (attempt["id"], state)
+    assert recovered["detail"].get("gate") == (expected_summary if with_gate else None)
+    if state == "delivered":
+        assert recovered["detail"]["source"] == "apply_evidence"
+    else:
+        assert recovered["stage"] == "reconcile"
+
+
 def test_reject_other_platform_authorization(tmp_path, db):
     for step in ("upload", "apply"):
         ledger.set_authorization(db, platform="boss", action=step, max_outbound=1, expires_at=4102444800)
@@ -266,9 +307,10 @@ def test_library_document_already_evidenced_by_another_job_reaches_claim(tmp_pat
 
     other_dir = tmp_path / "other-job"
     other_dir.mkdir()
+    save_gate_job(db, number=JOB + "0")
     other = OtherJob(other_dir)
     result = run_delivery(db, platform="jobsdb", platform_job_id=JOB + "0", filename=FILE, resume_bytes=b"sample",
-                          answers=ANSWERS, source=other, existing_document=LIBRARY_ID)
+                          answers=ANSWERS, source=other, existing_document=LIBRARY_ID, ai_provider=FakeAI())
     assert result["status"] == "SUBMITTED" and set(result["claims"]) == {"upload", "apply"}
     assert result["evidence"]["upload"] == first["evidence"]["upload"]
     assert usage(db) == {"upload": 2, "apply": 2} and other.actions() == ["apply"]
@@ -289,3 +331,346 @@ def test_resume_library_delivery_rechecks_current_options(tmp_path, db, options)
     assert result["status"] == "STOPPED" and result["claims"] == ["upload"]
     assert source.selected == "" and source.actions() == []
     assert usage(db) == {"upload": 1, "apply": 0}
+
+
+def test_gate_passes_at_configured_threshold_and_persists_assessment(tmp_path, db):
+    source = Source(tmp_path)
+    write_ai_config(tmp_path, threshold=92)
+    save_gate_job(db)
+    for group, title in GROUPS.items():
+        value = f"{title}的原文"
+        save_fact(db, group=group, original_label=None, label="自订名称", value=value)
+    provider = FakeAI(score=92, evidence=["完整证据"], advice=["明确展示经验"])
+
+    result = deliver(db, source, ai_provider=provider)
+
+    assert result["status"] == "SUBMITTED"
+    assert source.actions() == ["upload", "apply"]
+    assert len(provider.messages) == 1
+    payload = json.loads(provider.messages[0][-1]["content"])
+    assert payload["job"] == {"title": "测试岗位", "company": "测试公司"}
+    assert payload["jd"] == "合成 JD"
+    assert payload["facts"] == [
+        dict(key=group, title=title, rows=[dict(label="自订名称", value=f"{title}的原文")])
+        for group, title in GROUPS.items()
+    ]
+    attempt = ledger.status(db, **KEY)["latest_attempt"]
+    review = json.loads((tmp_path / "evidence" / str(attempt["id"]) / "gate.json").read_text())
+    assert review["score"] == 92 and review["evidence"] == ["完整证据"]
+    assert attempt["detail"]["gate"]["score"] == 92
+    assert attempt["detail"]["gate"]["advice"] == ["明确展示经验"]
+
+
+@pytest.mark.parametrize("inject_provider", [True, False], ids=["injected", "codex"])
+@pytest.mark.parametrize("score,status", [(69, "STOPPED"), (70, "SUBMITTED")])
+def test_gate_uses_70_when_threshold_is_omitted(tmp_path, db, monkeypatch, inject_provider, score, status):
+    (tmp_path / "ai.json").write_text(json.dumps(dict(provider="codex", model="test-model")))
+    source = Source(tmp_path)
+    provider = FakeAI(score=score)
+    if not inject_provider:
+        monkeypatch.setattr(jobsdb_apply.CodexProvider, "complete", lambda self, messages: provider.complete(messages))
+
+    result = deliver(db, source, ai_provider=provider if inject_provider else None)
+
+    assert result["attempt"]["detail"]["gate"].get("threshold") == 70, result["reason"]
+    assert len(provider.messages) == 1
+    assert result["status"] == status
+    if score < 70:
+        assert result["reason"] == "门控未通过：69 分，低于阈值 70"
+        assert result["claims"] == [] and source.reconciles == 0 and source.actions() == []
+
+
+@pytest.mark.parametrize("case,score,constraints", [
+    ("hard-constraint", 99, [dict(name="叉车执照", status="unsatisfied", evidence="尚未取得")]),
+    ("below-threshold", 89, []),
+], ids=["hard-constraint", "below-threshold"])
+def test_gate_rejection_finishes_without_claim_charge_or_reconcile(tmp_path, db, case, score, constraints):
+    class ReconciliationWouldChangeOutcome(Source):
+        def reconcile(self, filename, platform_ref):
+            self.action("reconcile")
+            if case == "below-threshold":
+                raise RuntimeError("对账离线")
+            return dict(applied=True, url=URL)
+
+    source = ReconciliationWouldChangeOutcome(tmp_path)
+    write_ai_config(tmp_path, threshold=90)
+    save_gate_job(db)
+    provider = FakeAI(score=score, constraints=constraints, gaps=["欠缺岗位所需经历"], advice=["补上经验证明"])
+
+    result = deliver(db, source, ai_provider=provider)
+
+    stored = ledger.status(db, **KEY)["latest_attempt"]
+    claims = db.execute("SELECT count(*) FROM claim").fetchone()[0]
+    used = usage(db)
+    assert claims == 0 and result["claims"] == [] and result["evidence"] == {}
+    assert used == {"upload": 0, "apply": 0}
+    assert (result["status"], stored["state"], stored["stage"]) == ("STOPPED", "failed", "materials")
+    assert stored["reason"].startswith("门控未通过：") and result["reason"] == stored["reason"]
+    assert result["attempt"]["reason"] == stored["reason"] and result["attempt"]["id"] == stored["id"]
+    assert source.job_reads == source.reads == source.reconciles == 0 and source.actions() == []
+    gate = stored["detail"]["gate"]
+    assert gate == json.loads((tmp_path / "evidence" / str(stored["id"]) / "gate.json").read_text())
+    assert gate["constraints"] == constraints and gate["advice"] == ["补上经验证明"]
+    assert gate["gaps"] == ["欠缺岗位所需经历"] and gate["score"] == score
+    print(f"{case}: claim_count={claims}, used_outbound={used}, "
+          f"status={result['status']}, state={stored['state']}, stage={stored['stage']}, "
+          f"reason={stored['reason']}, source_reads={source.reads}, source_actions={source.actions()}")
+
+
+def assert_gate_stopped(tmp_path, db, source, result, prefix):
+    assert result["status"] == "STOPPED" and result["claims"] == []
+    assert db.execute("SELECT count(*) FROM claim").fetchone()[0] == 0
+    assert usage(db) == {"upload": 0, "apply": 0}
+    stored, = ledger.attempt_history(db, **KEY)
+    assert (stored["state"], stored["stage"]) == ("failed", "materials")
+    assert stored["reason"].startswith(prefix) and result["reason"] == stored["reason"]
+    assert source.job_reads == source.reads == source.reconciles == 0 and source.actions() == []
+    gate = stored["detail"]["gate"]
+    assert gate == json.loads((tmp_path / "evidence" / str(stored["id"]) / "gate.json").read_text())
+    return gate
+
+
+def test_gate_explicit_uncertainty_escalates(tmp_path, db):
+    source = Source(tmp_path)
+    save_gate_job(db)
+    provider = FakeAI(score=95, escalation="现有资料无法判断到岗日期", advice=["补上可到岗日期"])
+
+    result = deliver(db, source, ai_provider=provider)
+
+    gate = assert_gate_stopped(tmp_path, db, source, result, "AI 升级：")
+    assert gate["escalation"] == "现有资料无法判断到岗日期"
+    assert gate["advice"] == ["补上可到岗日期"]
+
+
+def test_gate_invalid_model_json_stops_without_using_partial_assessment(tmp_path, db):
+    source = Source(tmp_path)
+    save_gate_job(db)
+    provider = FakeAI()
+    provider.response = '{"score": 100, "constraints": ['
+
+    result = deliver(db, source, ai_provider=provider)
+
+    gate = assert_gate_stopped(tmp_path, db, source, result, "门控不可用：评审失败")
+    assert "score" not in gate and provider.response not in json.dumps(gate)
+
+
+@pytest.mark.parametrize("error", [
+    NotLoggedIn("请运行 codex login"),
+    CodexNotFound("PATH 中找不到 Codex CLI"),
+    CodexTimeout("Codex CLI 超时"),
+    CodexExitError("补全", 1, ""),
+    ResponseWithoutText("Codex 未返回文本"),
+], ids=lambda error: type(error).__name__)
+def test_gate_provider_error_stops_without_browser_or_reconcile(tmp_path, db, error):
+    class OfflineAI:
+        def complete(self, messages):
+            raise error
+
+    source = Source(tmp_path)
+    save_gate_job(db)
+
+    result = deliver(db, source, ai_provider=OfflineAI())
+
+    gate = assert_gate_stopped(tmp_path, db, source, result, "门控不可用：")
+    assert str(error) in gate["reason"]
+
+
+def test_gate_provider_constructor_oserror_never_reconciles(tmp_path, db, monkeypatch):
+    class AlreadyApplied(Source):
+        def reconcile(self, filename, platform_ref):
+            self.reconciles += 1
+            return dict(applied=True, url=URL)
+
+    def unavailable(directory, *, default_threshold):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(jobsdb_apply, "CodexProvider", unavailable)
+    source = AlreadyApplied(tmp_path)
+
+    result = deliver(db, source, ai_provider=None)
+
+    gate = assert_gate_stopped(tmp_path, db, source, result, "门控不可用：")
+    assert "No space left on device" in gate["reason"]
+
+
+def test_gate_keyboard_interrupt_propagates_without_reconciling(tmp_path, db):
+    class InterruptedAI:
+        def complete(self, messages):
+            raise KeyboardInterrupt
+
+    source = Source(tmp_path)
+
+    with pytest.raises(KeyboardInterrupt):
+        deliver(db, source, ai_provider=InterruptedAI())
+
+    assert source.reconciles == 0
+    assert usage(db) == {"upload": 0, "apply": 0}
+
+
+@pytest.mark.parametrize("prior_upload", [False, True], ids=["no-claims", "prior-upload-claim"])
+def test_reconcile_only_cannot_deliver_interrupted_gate_without_claims(tmp_path, db, monkeypatch, capsys, prior_upload):
+    class InterruptedAI:
+        def complete(self, messages):
+            raise KeyboardInterrupt
+
+    class AlreadyApplied(Source):
+        def reconcile(self, filename, platform_ref):
+            self.reconciles += 1
+            return dict(applied=True, url=URL)
+
+    save_gate_job(db)
+    older = []
+    if prior_upload:
+        earlier = Source(tmp_path)
+        earlier.allow_submit = False
+        with run_lock(tmp_path):
+            assert deliver(db, earlier)["status"] == "STOPPED"
+        older = ledger.attempt_history(db, **KEY)
+
+    source = AlreadyApplied(tmp_path)
+    actions_before = source.actions()
+    monkeypatch.setattr(cli, "JobsDBSource", lambda *a, **kw: source)
+    with run_lock(tmp_path), pytest.raises(KeyboardInterrupt):
+        deliver(db, source, ai_provider=InterruptedAI())
+    interrupted = ledger.status(db, **KEY)
+    assert interrupted["claims"] == (["upload"] if prior_upload else [])
+    assert interrupted["latest_attempt"]["state"] == "running"
+
+    with run_lock(tmp_path):
+        recovered = delivery_state(db, **KEY)["latest_attempt"]
+
+    code = cli.main(["--data-dir", str(tmp_path), "--job", JOB, "--reconcile-only", str(recovered["id"])])
+    result = json.loads(capsys.readouterr().out)
+    history = ledger.attempt_history(db, **KEY)
+    latest, original, *earlier_attempts = history
+    assert [latest["state"], original["state"]] == ["failed", "failed"]
+    assert earlier_attempts == older
+    assert code == 1 and result["status"] == "STOPPED"
+    assert latest["stage"] == original["stage"] == "materials"
+    assert "未取得任何动作权" in latest["reason"]
+    assert "retry_reconcile" not in original["detail"]
+    detail = latest["detail"]
+    assert detail["observed"]["trigger"] == "仅对账"
+    assert detail["observed"]["reconcile_attempt_reason"] == original["reason"]
+    assert detail["observed"]["reconcile_attempt_evidence_path"] == original["detail"]["evidence_path"]
+    assert json.loads((Path(detail["evidence_path"]) / "result.json").read_text()) == detail
+    assert original == recovered
+    assert ledger.status(db, **KEY)["claims"] == interrupted["claims"]
+    assert source.job_reads == source.reads == source.reconciles == 0
+    assert source.actions() == actions_before
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["tracked-claims", "legacy-claims"])
+def test_reconcile_only_can_deliver_failed_attempt_with_claims(tmp_path, db, monkeypatch, capsys, legacy):
+    class LostResponse(Source):
+        def success_page(self):
+            raise ConnectionError("提交回执丢失")
+
+        def reconcile(self, filename, platform_ref):
+            raise ConnectionError("暂时无法读取平台记录")
+
+    with run_lock(tmp_path):
+        failed = deliver(db, LostResponse(tmp_path))
+    if legacy:
+        db.execute("UPDATE delivery_attempt SET detail_json=json_remove(detail_json, '$.reconcile_claims')")
+    original, = ledger.attempt_history(db, **KEY)
+    assert failed["status"] == "UNKNOWN"
+    assert (original["state"], original["stage"]) == ("failed", "reconcile")
+    assert set(failed["claims"]) == {"upload", "apply"} and "apply" not in failed["evidence"]
+
+    source = Source(tmp_path)
+    monkeypatch.setattr(cli, "JobsDBSource", lambda *a, **kw: source)
+    assert cli.main(shlex.split(original["detail"]["retry_reconcile"])[3:]) == 0
+    result = json.loads(capsys.readouterr().out)
+    latest, prior = ledger.attempt_history(db, **KEY)
+    assert result["status"] == "SUBMITTED" and latest["state"] == "delivered"
+    assert prior == original
+    assert result["claims"] == failed["claims"] and result["evidence"] == failed["evidence"]
+    assert source.reconciles == 1 and source.job_reads == source.reads == 0
+    assert source.actions() == ["upload", "apply"]
+
+
+@pytest.mark.parametrize("contents,reason", [(None, "缺少 ai.json"), ("[", "ai.json 须为有效的 JSON")],
+                         ids=["missing", "malformed"])
+def test_gate_missing_or_invalid_ai_config_stops_before_source_use(tmp_path, db, contents, reason):
+    if contents is None:
+        (tmp_path / "ai.json").unlink()
+    else:
+        (tmp_path / "ai.json").write_text(contents)
+    source = Source(tmp_path)
+
+    result = deliver(db, source, ai_provider=None)
+
+    gate = assert_gate_stopped(tmp_path, db, source, result, "门控不可用：")
+    assert reason in gate["reason"]
+
+
+@pytest.mark.parametrize("changed_at", [1, 2], ids=["first-observation", "after-answer"])
+def test_gate_stops_if_observed_jd_differs_from_reviewed_jd(tmp_path, db, changed_at):
+    class ChangedJD(Source):
+        def observe(self):
+            facts = super().observe()
+            return replace(facts, jd="新的 JD") if self.reads >= changed_at else facts
+
+        def reconcile(self, filename, platform_ref):
+            pytest.fail("JD 已变更，不应进入只读对账")
+
+    source = ChangedJD(tmp_path)
+    save_gate_job(db)
+    result = deliver(db, source, ai_provider=FakeAI())
+
+    assert (result["status"], result["attempt"]["state"], result["attempt"]["stage"]) == (
+        "STOPPED", "failed", "materials")
+    assert result["reason"].startswith("门控不可用：受评 JD 与当前 JD 不一致")
+    assert source.reads == changed_at and source.actions() == [] and result["claims"] == []
+    assert usage(db) == {"upload": 0, "apply": 0}
+    assert result["attempt"]["detail"]["gate"]["score"] == 85
+
+
+def test_gate_evidence_write_failure_stops_with_assessment_in_ledger(tmp_path, db):
+    source = Source(tmp_path)
+    save_gate_job(db)
+    (tmp_path / "evidence").touch()
+
+    result = deliver(db, source, ai_provider=FakeAI(advice=["保留这条建议"]))
+
+    assert result["reason"].startswith("门控不可用：无法保存评审证据")
+    assert (result["attempt"]["state"], result["attempt"]["stage"]) == ("failed", "materials")
+    assert result["claims"] == [] and usage(db) == {"upload": 0, "apply": 0}
+    assert source.reads == 0 and source.actions() == []
+    detail = result["attempt"]["detail"]
+    assert detail["gate"]["score"] == 85 and detail["gate"]["advice"] == ["保留这条建议"]
+    assert detail["log_error"]
+
+
+@pytest.mark.parametrize("collision", ["file", "gate-link", "attempt-link", "evidence-link"])
+def test_gate_evidence_rejects_existing_file_and_symlink_paths(tmp_path, tmp_path_factory, db, collision):
+    save_gate_job(db)
+    source = Source(tmp_path)
+    evidence = tmp_path / "evidence"
+    attempt = evidence / "1"
+    outside = tmp_path_factory.mktemp("outside-evidence")
+    target = outside / "gate.json"
+    if collision == "file":
+        attempt.mkdir(parents=True)
+        target = attempt / "gate.json"
+    elif collision == "gate-link":
+        attempt.mkdir(parents=True)
+        (attempt / "gate.json").symlink_to(target)
+    elif collision == "attempt-link":
+        evidence.mkdir()
+        attempt.symlink_to(outside, target_is_directory=True)
+    else:
+        evidence.symlink_to(outside, target_is_directory=True)
+        (outside / "1").mkdir()
+        target = outside / "1" / "gate.json"
+    target.write_text("keep this file")
+
+    result = deliver(db, source, ai_provider=FakeAI(score=55))
+
+    assert target.read_text() == "keep this file"
+    assert result["reason"] == "门控不可用：无法保存评审证据"
+    assert (result["attempt"]["state"], result["attempt"]["stage"]) == ("failed", "materials")
+    assert result["attempt"]["detail"]["gate"]["score"] == 55
+    assert result["claims"] == [] and usage(db) == {"upload": 0, "apply": 0}
+    assert source.reads == source.reconciles == 0 and source.actions() == []

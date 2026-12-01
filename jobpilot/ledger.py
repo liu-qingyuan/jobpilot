@@ -184,18 +184,24 @@ def record_evidence(conn, *, platform, platform_job_id, step, evidence, now=None
 
 def open_attempt(conn, *, platform, platform_job_id, material_sha256, now=None) -> int | None:
     """Return None when a previous delivery already reached the platform."""
+    return _open_attempt(conn, platform=platform, platform_job_id=platform_job_id,
+                         material_sha256=material_sha256, now=now)
+
+
+def _open_attempt(conn, *, platform, platform_job_id, material_sha256, now=None, detail=None):
     _require_text(platform, "platform")
     _require_text(platform_job_id, "platform_job_id")
     if not isinstance(material_sha256, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", material_sha256):
         raise InvalidRequest("Invalid material_sha256")
     with _write_transaction(conn):
         row = conn.execute("""
-            INSERT INTO delivery_attempt (platform, platform_job_id, material_sha256, state, started_at)
-            SELECT ?, ?, ?, 'running', coalesce(?, unixepoch())
+            INSERT INTO delivery_attempt (platform, platform_job_id, material_sha256, state, started_at, detail_json)
+            SELECT ?, ?, ?, 'running', coalesce(?, unixepoch()), ?
             WHERE NOT EXISTS (SELECT 1 FROM delivery_attempt
                 WHERE platform = ? AND platform_job_id = ? AND state = 'delivered')
             RETURNING id
-        """, (platform, platform_job_id, material_sha256, now, platform, platform_job_id)).fetchone()
+        """, (platform, platform_job_id, material_sha256, now, json.dumps(detail) if detail is not None else None,
+              platform, platform_job_id)).fetchone()
         return row["id"] if row else None
 
 

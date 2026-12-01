@@ -1,3 +1,4 @@
+import json
 import re
 import secrets
 from collections import Counter, defaultdict
@@ -100,12 +101,18 @@ def job_view(row, state):
 
 def read_todos(db):
     pending = db.execute("""
-        SELECT d.id, d.stage, d.reason, a.id AS alias_id, '查看岗位' AS link_text,
-               v.company, v.title, p.name AS platform_name
+        SELECT d.id, d.stage, d.reason, a.id AS alias_id, d.platform AS platform_id,
+               CASE WHEN a.id IS NULL THEN '查看平台' ELSE '查看岗位' END AS link_text,
+               v.company, coalesce(v.title, '岗位 ' || d.platform_job_id) AS title, p.name AS platform_name,
+               CASE WHEN json_extract(d.detail_json, '$.source') = 'job_gate'
+                    THEN json_extract(d.detail_json, '$.gate.advice') END AS advice
         FROM delivery_attempt AS d
-        JOIN vacancy_alias a ON a.channel=d.platform AND a.platform_job_id=d.platform_job_id
-        JOIN vacancy v ON v.id=a.vacancy_id JOIN platform p ON p.id=a.channel
-        WHERE d.platform='jobsdb' AND d.state='failed' AND d.id=(
+        LEFT JOIN vacancy_alias a ON a.channel=d.platform AND a.platform_job_id=d.platform_job_id
+        LEFT JOIN vacancy v ON v.id=a.vacancy_id
+        JOIN platform p ON p.id=d.platform
+        WHERE d.platform='jobsdb' AND d.state='failed'
+          AND (a.id IS NOT NULL OR json_extract(d.detail_json, '$.source') = 'job_gate')
+          AND d.id=(
             SELECT id FROM delivery_attempt WHERE platform=d.platform AND platform_job_id=d.platform_job_id
             ORDER BY started_at DESC, id DESC LIMIT 1)
         ORDER BY d.started_at DESC, d.id DESC
@@ -121,7 +128,8 @@ def read_todos(db):
         ORDER BY t.priority, t.id
     """).fetchall()
     return [dict(row, id=f"jobsdb-attempt-{row['id']}", label="失败 · 停在" + STAGES[row["stage"]],
-                 prompt=public_reason(row["reason"])) for row in pending] + samples
+                 prompt=public_reason(row["reason"]), advice=json.loads(row["advice"] or "[]"))
+            for row in pending] + samples
 
 
 def read_documents(db):
@@ -517,8 +525,14 @@ def create_app(data_dir: Path) -> Flask:
         updates = job.get("step_updates", {})
         steps = [dict(step, **updates.get(step["position"], {})) for step in steps]
         labels = ("发现", "匹配", "备料", job["contact_label"], "回执")
+        gate_review = None
+        for attempt in (job["ledger_status"] or {}).get("attempts", ()):
+            gate = (attempt["detail"] or {}).get("gate", {})
+            if "score" in gate:
+                gate_review = gate
+                break
         return render_template("vacancy.html", job=job, steps=steps, labels=labels, result=result,
-                               is_live=is_live_job(row))
+                               is_live=is_live_job(row), gate_review=gate_review)
 
     @app.get("/inbox")
     def inbox():

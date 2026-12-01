@@ -14,7 +14,7 @@ from xml.etree.ElementTree import TreeBuilder
 
 import pytest
 
-from apply_worker import ANSWERS, FILE, JOB, Source
+from apply_worker import ANSWERS, FILE, JOB, Source, fake_codex, write_ai_config
 from jobpilot import create_app, jobsdb_apply, jobsdb_apply_cli, jobsdb_delivery, jobsdb_live, ledger, storage
 
 
@@ -1460,7 +1460,9 @@ def test_invalid_authorization(client, sample_data, path, overrides):
 
 
 @pytest.fixture
-def materials(data_dir, sample_data):
+def materials(data_dir, sample_data, monkeypatch):
+    write_ai_config(data_dir)
+    fake_codex(monkeypatch)
     resume = data_dir / FILE
     resume.write_bytes(b"sample")
     (data_dir / "delivery.json").write_text(json.dumps({"resume": str(resume), "answers": ANSWERS}))
@@ -1518,6 +1520,8 @@ def test_delivery_and_reopen(client, sample_data, materials, monkeypatch):
     assert response.status_code == 200
     for value in ("SUBMITTED", "已上传（平台编号 doc1）", "已提交（平台凭据", "已送达"):
         assert value in response.get_data(as_text=True)
+    assessment = page(client, VACANCY).find(".//section[@aria-label='最近一次门控评审']")
+    assert "85 / 100" in visible_text(assessment)
     before = snapshot(sample_data)
     repeated = post_delivery(client).get_data(as_text=True)
     assert "SKIPPED" in repeated and "已提交" in repeated
@@ -1577,6 +1581,7 @@ def test_cli_and_button_use_same_entry(client, data_dir, tmp_path, materials, mo
     with closing(ledger.connect_writer(storage.initialize(cli_dir))) as db:
         for action in ("upload", "apply"):
             ledger.set_authorization(db, platform="jobsdb", action=action, max_outbound=3, expires_at=4102444800)
+    write_ai_config(cli_dir)
     answers = cli_dir / "answers.json"
     answers.write_text(json.dumps(ANSWERS))
     cli_source = Source(cli_dir)
@@ -1595,7 +1600,7 @@ def test_unavailable_delivery_page(client, sample_data, materials, monkeypatch):
     before = snapshot(sample_data)
     response = post_delivery(client)
     assert response.status_code == 200
-    assert "UNKNOWN 对账未完成" in response.get_data(as_text=True)
+    assert "STOPPED 门控不可用：浏览器连接失败" in response.get_data(as_text=True)
     assert snapshot(sample_data) == before
 
 
@@ -1604,7 +1609,7 @@ def test_sample_delivery_with_materials_stops_cleanly(client, sample_data, mater
     before = snapshot(sample_data)
     response = post_delivery(client)
     assert response.status_code == 200
-    assert "UNKNOWN 对账未完成" in response.get_data(as_text=True)
+    assert "STOPPED 门控不可用：需要 JobsDB 数字岗位编号" in response.get_data(as_text=True)
     assert snapshot(sample_data) == before
 
 
@@ -1614,8 +1619,9 @@ def test_missing_answers_visible_on_vacancy(client, data_dir, materials, monkeyp
     path.write_text(json.dumps(dict(config, answers={})))
     monkeypatch.setattr(jobsdb_delivery, "JobsDBSource", lambda *_: materials)
     html = post_delivery(client).get_data(as_text=True)
-    assert "材料未在平台留下记录" in html and "测试问题" in html and "甲 / 乙" in html
-    assert not materials.actions()
+    assert "缺少可用的问卷选值。未取得任何动作权" in html
+    assert "测试问题" in html and "甲 / 乙" in html
+    assert materials.reconciles == 0 and not materials.actions()
 
 
 def test_jobsdb_document_library_and_public_profile_summary(client, sample_data):
@@ -1688,5 +1694,44 @@ def test_configured_document_missing_on_platform_stops_page_delivery(client, dat
     path.write_text(json.dumps(config))
     monkeypatch.setattr(jobsdb_delivery, "JobsDBSource", lambda *_: materials)
     response = post_delivery(client)
-    assert response.status_code == 200 and "材料未在平台留下记录" in response.get_data(as_text=True)
-    assert materials.actions() == []
+    assert response.status_code == 200
+    assert "选文档页缺少与指定编号和文件名一致的唯一选项。未取得任何动作权" in response.get_data(as_text=True)
+    assert materials.reconciles == 0 and materials.actions() == []
+
+
+@pytest.mark.parametrize("prefix", ["门控未通过", "AI 升级"])
+def test_inbox_shows_gate_stop_reason_and_advice(client, sample_data, live_job, prefix):
+    target = dict(platform="jobsdb", platform_job_id=JOB)
+    attempt = ledger.open_attempt(sample_data, **target, material_sha256="ab" * 32)
+    ledger.finish_attempt(sample_data, attempt, state="failed", stage="materials",
+                          reason=f"{prefix}：需要到岗日期",
+                          detail=dict(source="job_gate", gate=dict(score=55, advice=["补充最早可到岗日期"])))
+
+    ticket = page(client, "/inbox").find(f".//article[@id='jobsdb-attempt-{attempt}']")
+    assert f"{prefix}：需要到岗日期" in visible_text(ticket)
+    assert "补充最早可到岗日期" in visible_text(ticket)
+    assert ticket.find("a").attrib["href"] == live_job
+
+
+def test_vacancy_shows_latest_completed_gate_assessment(client, sample_data, live_job):
+    target = dict(platform="jobsdb", platform_job_id=JOB)
+    earlier = ledger.open_attempt(sample_data, **target, material_sha256="ab" * 32, now=1)
+    ledger.finish_attempt(sample_data, earlier, state="failed", stage="materials", reason="门控未通过：旧原因",
+                          detail=dict(gate=dict(score=35, advice=["旧建议"])))
+    reviewed = ledger.open_attempt(sample_data, **target, material_sha256="ab" * 32, now=2)
+    ledger.finish_attempt(sample_data, reviewed, state="failed", stage="materials", reason="门控未通过：缺少执照",
+                          detail=dict(gate=dict(score=62, threshold=70, jd_truncated=True, escalation=None,
+                                                constraints=[dict(name="叉车执照", status="unsatisfied",
+                                                                  evidence="现有资料显示尚未取得")],
+                                                advice=["补充当前执照状态"])))
+    latest = ledger.open_attempt(sample_data, **target, material_sha256="ab" * 32, now=3)
+    ledger.finish_attempt(sample_data, latest, state="failed", stage="materials", reason="门控不可用：缺少 ai.json",
+                          detail=dict(source="job_gate", gate=dict(reason="缺少 ai.json")))
+
+    document = page(client, live_job)
+    assessment = document.find(".//section[@aria-label='最近一次门控评审']")
+    assert assessment is not None
+    summary = visible_text(assessment)
+    assert "62 / 100" in summary and "JD 已截断" in summary
+    assert "叉车执照" in summary and "现有资料显示尚未取得" in summary
+    assert "补充当前执照状态" in summary and "旧建议" not in summary
