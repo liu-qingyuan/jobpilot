@@ -17,6 +17,18 @@
           <span class="badge blocked">{{ todo.label }}</span>
         </div>
         <p>{{ todo.prompt }}</p>
+        {% if todo.questions %}
+          <ul aria-label="问卷题目">
+            {% for name, question in todo.questions.items() %}
+              <li>
+                {{ question.label or name }}
+                <ul>
+                  {% for option in question.options or question %}<li>{{ option }}</li>{% endfor %}
+                </ul>
+              </li>
+            {% endfor %}
+          </ul>
+        {% endif %}
         {% if todo.advice %}
           <ul aria-label="补强建议">
             {% for advice in todo.advice %}<li>{{ advice }}</li>{% endfor %}

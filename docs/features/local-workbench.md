@@ -10,7 +10,7 @@
     "requirements.txt",
     "tests/fixtures/profile_sample.json"
   ],
-  "fingerprint": "sha256:3f39c7c1367b333df66bf80827ba0703d55fceb160e5db8129f5cd2a25cd43c4"
+  "fingerprint": "sha256:ee221ab17b749e265a283a3eef992a29f28369f05c19de1ac372cb7c28599bfb"
 }
 ---
 
@@ -34,8 +34,9 @@
 - 单岗命令 `python -m jobpilot.jobsdb_apply_cli --data-dir DIR --job 岗位URL或编号 --resume 简历文件 --answers 答案JSON文件` 在数据目录独占 `run.lock`。锁被占用时退出码为 2。命令输出 JSON，已提交或已完成退出 0，停止、对账失败及入口错误退出 1。JSON 含本次 attempt。对账自身失败时 CLI 返回 UNKNOWN，attempt 为 failed/reconcile，其诊断含只读重试命令。
 - 只读对账先读岗位详情的 `You applied on` 或 Quick apply，再读简历库确认材料；不再依赖申请历史的单行 `Applied on ...` 正则。页面最多等待 30 秒。
 - 雇主问卷步骤从选文档页用页面底部 Continue 进入 `/apply/role-requirements`；问卷未答完时 Back 被表单校验拦住。首次观察读到 schema 后停在问卷页；`answer` 作答后再用 Back 回选文档页；复核按 Continue 经过问卷、资料页到复核页。进度条按钮不用于切换。
+- 选项类问卷优先使用 `delivery.json` 或 `--answers` 中的显式选值。每页有缺题时，AI 一次接收岗位标题、公司、JD（如有）、公共简历事实，以及缺题的批内标识、题面、控件类型和可选项。单选、下拉使用字符串，多选使用非空数组。答案确定后，独立问卷和内联问卷都重新读取控件结构和实际选值，即使已有选值与答案相同。仅在需要修改选值时写入控件，并回读确认。AI 升级、补全不可用、答案非法、问卷或选值变化、回读不符时，尝试直接记为 `failed/materials`，占位和授权用量保持原值。待处理显示题面、选项及停因，CLI 拒绝对账该尝试。
 - `run_delivery` 使用调用方的写连接，在上传和提交前分别占位、重算材料指纹。上传判定 `judge_upload` 核对新增文档编号、文件名、选中值和复核页。提交判定 `judge_submit` 核对同岗 URL 和成功文案行。只读对账以目标尝试取得的 `claim` 或触发对账的未取证占位为依据。无 claim 的尝试直接记为 `failed/materials`，保留停因和本机证据路径。恢复此类中断时省略只读重试命令，手动指定该尝试也不会读取平台。对账确认已申请时在本次对账记录中登记送达。其他平台观察结果按材料、提交或对账阶段记录。只读对账不取得动作权或补写 claim 证据。已取证材料可复用原文档。具体判据见 [ADR 0003](../adr/0003-delivery-attempt-model.md)。
-- CLI 与页面使用真实投递来源，用 Scrapling + Patchright 启动与读取命令共用 profile 的可见真实 Chrome，本次命令结束时关闭该窗口。同一 profile 同时只能由一个 Chrome 使用；读取窗口开着时投递报告资料被占用，不抢占。导航遇到 Cloudflare 验证时只在提交点击前自动求解，最多两次；提交点击后遇到验证进入只读对账，不求解、不重放。来源以详情页的 Quick apply 链接进入选文档页，按页面步骤读取问卷，缺答案时在占位前返回问题和完整选项。申请步骤以地址为准（`/apply`、`/apply/profile`、`/apply/role-requirements`、`/apply/review`）；更新资料页仍高亮上一步，切换最多等 30 秒。上传使用数据目录中经 SHA-256 复读的副本，通过简历旁的 Upload 按钮打开原生文件选择器，核对其关联输入框后按原文件名交付。30 秒内未见新编号时复读文档列表，保留未取证占位。复核页须恰好显示一次目标文件名，出现其他文件名时保留占位并对账。有文档 radio 时读该页选中值，无 radio 时使用离开选文档页前读回的选中值。判定详情记录确认值的来源，新上传时，确认值与唯一新增编号一致才记上传证据。指定已有文档时，选文档页须有唯一的指定 UUID 且标签与文件名相符。复核通过后，upload 证据保存 UUID、文件名和 `source: platform_library`，扣一次简历披露额度。多个岗位可分别以同一文档 UUID 取证，每个岗位每个步骤仍只有一条 claim 和一份证据。真实来源默认 `allow_submit=False`。CLI 显式加 `--submit` 才提交一次申请，默认不加时仍停在复核页、申请占位前；页面写入口不带提交能力。投递依赖 `scrapling[fetchers]==0.4.15` 与 `patchright==1.63.0`；Cloudflare 求解入口是 Scrapling 的私有方法，由固定版本与单点调用约束，见 [ADR 0002](../adr/0002-jobsdb-scrapling-delivery.md)。
+- CLI 与页面使用真实投递来源，用 Scrapling + Patchright 启动与读取命令共用 profile 的可见真实 Chrome，本次命令结束时关闭该窗口。同一 profile 同时只能由一个 Chrome 使用；读取窗口开着时投递报告资料被占用，不抢占。导航遇到 Cloudflare 验证时只在提交点击前自动求解，最多两次；提交点击后遇到验证进入只读对账，不求解、不重放。来源以详情页的 Quick apply 链接进入选文档页，按页面步骤读取问卷，在占位前完成作答与核对。申请步骤以地址为准（`/apply`、`/apply/profile`、`/apply/role-requirements`、`/apply/review`）；更新资料页仍高亮上一步，切换最多等 30 秒。上传使用数据目录中经 SHA-256 复读的副本，通过简历旁的 Upload 按钮打开原生文件选择器，核对其关联输入框后按原文件名交付。30 秒内未见新编号时复读文档列表，保留未取证占位。复核页须恰好显示一次目标文件名，出现其他文件名时保留占位并对账。有文档 radio 时读该页选中值，无 radio 时使用离开选文档页前读回的选中值。判定详情记录确认值的来源，新上传时，确认值与唯一新增编号一致才记上传证据。指定已有文档时，选文档页须有唯一的指定 UUID 且标签与文件名相符。复核通过后，upload 证据保存 UUID、文件名和 `source: platform_library`，扣一次简历披露额度。多个岗位可分别以同一文档 UUID 取证，每个岗位每个步骤仍只有一条 claim 和一份证据。真实来源默认 `allow_submit=False`。CLI 显式加 `--submit` 才提交一次申请，默认不加时仍停在复核页、申请占位前；页面写入口不带提交能力。投递依赖 `scrapling[fetchers]==0.4.15` 与 `patchright==1.63.0`；Cloudflare 求解入口是 Scrapling 的私有方法，由固定版本与单点调用约束，见 [ADR 0002](../adr/0002-jobsdb-scrapling-delivery.md)。
 - 运行 `python -m jobpilot.jobsdb_read_cli --data-dir DIR`（或显式加 `--launch`）使用正式 Chrome 和 `DIR/profile/chrome`。系统同时启用手动 HTTP 和 HTTPS 代理时，该 Chrome 读取系统端点，令 JobsDB、SEEK 与 SEEK CDN 的指定域名直连，S3 文档存储经代理访问。其他代理配置沿用系统设置。默认从本机端口 9222 启动 CDP，可复用属于该 profile 且代理启动参数一致的监听进程，其他服务占用端口时顺延，并打印实际端口与版本。也可用 `--attach http://127.0.0.1:端口` 接管已打开的专用 Chrome，该模式沿用它的网络设置。
 - 每轮新开一个读取标签，从 `https://hk.jobsdb.com/jobs` 或 `--url` 指定的香港站列表开始。列表与详情共用最多 120 秒，最多访问 40 岗，可用 `--seconds`、`--limit` 调低上限。分页只跟随网页给出的下一页链接。命令记录主文档响应、验证头、页面标题、最终地址和可见文本前 200 字，截图留在 `DIR/evidence/`。正常结束只关闭本轮标签。
 - 专用 profile 被占用时每 2 秒重试，最多 120 秒。遇到登录或安全验证时暂停读取计时，整轮人工等待共用 `--wait` 预算（默认 600 秒，范围 60–900）。读取器每 5 秒观察原页，认出目标列表或原岗位详情后恢复。验证控件只由用户手动操作。
@@ -61,5 +62,5 @@
 - 岗位 96183421 已完成一次真实投递。Cloudflare 自动求解后详情页 200，用账户简历库的默认英文 PDF 到复核页并提交一次。成功页为 `/job/96183421/apply/success`，`judge_submit` 已记 apply 证据。账本两行占位各带一份证据。平台同岗详情显示 `You applied on 30 Nov 2026`，账户申请历史有同一行。本机两页显示简历文件名和投递结果「已送达」。重跑 `--submit` 返回 `SKIPPED` 且账本不变。第一次运行因更新资料页仍高亮上一步而留下无证据 upload 占位。修复步骤判定后从复核页补记证据，当时没有重传或重复扣量。[真实投递 96183421](../platform-facts.md#2026-11-30-真实投递-96183421)
 - 岗位 96159974 已完成一次真实投递：4 道雇主问卷（IANG 临时签证、$25K、Yes、None）填完后经资料页到复核页提交；平台详情显示 `You applied on 30 Nov 2026`，Quick apply 消失，申请历史有该行。delivery_attempt 9 已送达，upload/apply 各一份证据；本机页显示已提交/已送达。提交点击后成功页 URL 立即读取仍停在 `/apply/review`，apply 证据由岗位详情 `You applied on` 回填；没有重复提交。
 - 七个默认岗位和预筛示例继续用于演示，Boss 直聘与 OfferToday 保留样本设置。真实读取仅写岗位资料。页面投递为单用户本机同步 POST，尚无队列。
-- 问卷答案目前按岗位保存在 `delivery.json`/`--answers`，没有按平台问题编号复用的答案库；同一问题出现在新岗位时需要再次提供。计划：已回答的问题自动回填，未知问题停在待人工处理，处理后可继续。
+- 显式问卷选值由 `delivery.json` 或 `--answers` 提供。显式选值与控件不符时，先修正配置再重跑。AI 每次按当页缺题作答，答案库和文本框作答仍待接入。选项类 AI 作答使用假页面与假 provider 验证。
 - 同一岗位重试时重新评审。通过后发现平台 JD 与受评文本不同，投递在占位前停止，请先更新本地岗位资料。

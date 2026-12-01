@@ -2,7 +2,7 @@
 
 from contextlib import closing, nullcontext
 from hashlib import sha256
-from json import loads
+from json import dumps, loads
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -11,7 +11,8 @@ from patchright.sync_api import TimeoutError as PatchrightTimeout
 from playwright.sync_api import TimeoutError as BrowserTimeout
 
 from apply_worker import FakeAI, write_ai_config
-from jobpilot import create_app, jobsdb_delivery as live, ledger, storage
+from jobpilot import create_app, jobsdb_apply_cli as cli, jobsdb_delivery as live, ledger, storage
+from jobpilot.ai_provider import CodexTimeout
 from jobpilot.jobsdb_apply import run_delivery
 
 JOB = '123456'
@@ -39,6 +40,7 @@ class Form:
         self.timeout = timeout
         self.inline = False
         self.answer = ''
+        self.answer_writes = []
         self.actions = []
         self.payload = None
 
@@ -95,10 +97,14 @@ class Form:
         elif selector == f'[name="{Q}"]':
             loc.first.evaluate.side_effect = ['select-one', 'Work eligibility?', self.answer]
             loc.first.locator.return_value.evaluate_all.return_value = ['Yes', 'No']
-            loc.select_option.side_effect = lambda label: setattr(self, 'answer', label)
+            loc.select_option.side_effect = self.select_answer
         else:
             assert selector == '[data-automation="jobAdDetails"]', selector
         return loc
+
+    def select_answer(self, label):
+        self.answer_writes.append(label)
+        self.answer = label
 
     def get_by_text(self, text, **kwargs):
         loc = Mock()
@@ -238,19 +244,231 @@ class Solver:
         pass
 
 
-def deliver(tmp_path, form, answers=None, browser=None, *, existing_document=None, allow_submit=False):
+def deliver(tmp_path, form, answers=None, browser=None, *, existing_document=None, allow_submit=False,
+            provider=None, reconcile=None):
     write_ai_config(tmp_path)
     with live.JobsDBSource(JOB, tmp_path, browser=browser, allow_submit=allow_submit) as source:
         source.page = form
-        source.reconcile = lambda filename, ref: dict(applied=False, material=any(
-            d['name'] == filename for d in form.docs), url=URL)
+        source.reconcile = reconcile or (lambda filename, ref: dict(applied=False, material=any(
+            d['name'] == filename for d in form.docs), url=URL))
         source.submit = Mock(side_effect=live.DeliveryStopped('测试停在提交前'))
         with closing(ledger.connect_writer(storage.initialize(tmp_path))) as db:
             for step in ('upload', 'apply'):
                 ledger.set_authorization(db, platform='jobsdb', action=step, max_outbound=1, expires_at=4102444800)
             return run_delivery(db, platform='jobsdb', platform_job_id=JOB, source=source,
                                 filename=CV, resume_bytes=b'checked bytes', answers=answers or {},
-                                existing_document=existing_document, ai_provider=FakeAI())
+                                existing_document=existing_document, ai_provider=provider or FakeAI())
+
+
+class OptionsForm(Form):
+    def __init__(self):
+        super().__init__(question=True)
+        self.groups = {}
+        for name, kind, title, labels in (
+            ('questionnaire.q2', 'radio', 'Available location?', ['Hong Kong', 'Singapore']),
+            ('questionnaire.q3', 'checkbox', 'Spoken languages?', ['Cantonese', 'English', 'Mandarin']),
+        ):
+            group = Mock()
+            group.first.evaluate.side_effect = lambda script, k=kind, t=title: k if script == 'e => e.type' else t
+            group.all.return_value = []
+            for label in labels:
+                control = Mock()
+                control.get_attribute.return_value = kind
+                control.evaluate.return_value = label
+                control.is_checked.return_value = label == 'Mandarin'
+                control.set_checked.side_effect = lambda value, c=control: setattr(c.is_checked, 'return_value', value)
+                group.all.return_value.append(control)
+            self.groups[name] = group
+
+    def content(self):
+        return super().content() + '<aside>Unrelated recommended job and advertising</aside>'
+
+    def locator(self, selector):
+        if selector.startswith('[name="'):
+            name = loads(selector.removeprefix('[name=')[:-1])
+            if name in self.groups:
+                return self.groups[name]
+        loc = super().locator(selector)
+        if selector == live.QUESTIONS and loc.count.return_value:
+            loc.evaluate_all.return_value = [Q, *self.groups]
+        return loc
+
+
+def questionnaire_provider(response):
+    provider = Mock()
+    reply = response if isinstance(response, Exception) else dumps(response, ensure_ascii=False)
+    provider.complete.side_effect = [FakeAI().response, reply]
+    return provider
+
+
+def test_ai_answers_select_radio_and_checkbox_in_one_page_batch(tmp_path):
+    form = OptionsForm()
+    provider = questionnaire_provider({'answers': {'1': 'Yes', '2': 'Hong Kong', '3': ['English', 'Cantonese']}})
+
+    result = deliver(tmp_path, form, provider=provider)
+
+    assert result['reason'] == '已到复核页，等待提交批准'
+    assert result['claims'] == ['upload'] and form.step == live.REVIEW
+    assert form.answer == 'Yes'
+    selected = [[c.evaluate.return_value for c in group.all.return_value if c.is_checked()]
+                for group in form.groups.values()]
+    assert selected == [['Hong Kong'], ['Cantonese', 'English']]
+    assert provider.complete.call_count == 2  # One gate review and one questionnaire batch.
+    payload = loads(provider.complete.call_args.args[0][1]['content'])
+    facts = loads(provider.complete.call_args_list[0].args[0][1]['content'])['facts']
+    assert len(facts) == 6 and all(not group['rows'] for group in facts)
+    assert payload == dict(job={'title': 'Engineer', 'company': 'Company'}, jd=JD, facts=facts, items=[
+        dict(id='1', label='Work eligibility?', type='select-one', options=['Yes', 'No']),
+        dict(id='2', label='Available location?', type='radio', options=['Hong Kong', 'Singapore']),
+        dict(id='3', label='Spoken languages?', type='checkbox', options=['Cantonese', 'English', 'Mandarin']),
+    ])
+
+
+def test_configured_answers_take_priority_over_ai(tmp_path):
+    form = OptionsForm()
+    provider = questionnaire_provider({'answers': {'1': 'Hong Kong', '2': ['Cantonese']}})
+
+    result = deliver(tmp_path, form, {Q: 'No'}, provider=provider)
+
+    assert result['reason'] == '已到复核页，等待提交批准'
+    assert form.answer == 'No' and form.answer_writes == ['No']
+    assert provider.complete.call_count == 2
+    payload = loads(provider.complete.call_args.args[0][1]['content'])
+    assert [item['label'] for item in payload['items']] == ['Available location?', 'Spoken languages?']
+
+
+def test_ai_answer_readback_mismatch_stops_before_upload(tmp_path):
+    form = Form(question=True)
+    select_answer = form.select_answer
+    form.select_answer = Mock(side_effect=lambda label: select_answer('No'))
+    reconcile = Mock(return_value=dict(applied=True, url=URL))
+    provider = questionnaire_provider({'answers': {'1': 'Yes'}})
+
+    result = deliver(tmp_path, form, provider=provider, reconcile=reconcile)
+
+    form.select_answer.assert_called_once_with(label='Yes')
+    assert form.answer == 'No' and form.actions == ['Continue'] and form.step == 'Employer questions'
+    assert result['reason'] == '问卷或选值已变化' and result['claims'] == []
+    assert result['attempt']['detail']['source'] == 'job_answer'
+    reconcile.assert_not_called()
+
+
+@pytest.mark.parametrize('inline', [False, True], ids=['separate', 'inline'])
+def test_ai_answer_matching_snapshot_stops_when_selection_changed(tmp_path, inline):
+    form = Form(question=not inline)
+    form.inline = inline
+    form.answer = 'Yes'
+    reconcile = Mock(return_value=dict(applied=True, url=URL))
+    provider = Mock()
+
+    def complete(_messages):
+        if provider.complete.call_count == 1:
+            return FakeAI().response
+        assert form.answer == 'Yes'
+        assert form.step == (live.DOCUMENTS if inline else 'Employer questions')
+        form.answer = 'No'
+        return dumps({'answers': {'1': 'Yes'}})
+
+    provider.complete.side_effect = complete
+    result = deliver(tmp_path, form, provider=provider, reconcile=reconcile)
+
+    with closing(ledger.connect_writer(storage.initialize(tmp_path))) as db:
+        stored = ledger.status(db, platform='jobsdb', platform_job_id=JOB)['latest_attempt']
+        claims = db.execute('SELECT count(*) FROM claim').fetchone()[0]
+        used = dict(db.execute("SELECT action, used_outbound FROM authorization WHERE platform='jobsdb'"))
+    assert (claims, used, stored['state'], stored['stage']) == (0, {'apply': 0, 'upload': 0}, 'failed', 'materials')
+    assert result['status'] == 'STOPPED' and result['claims'] == [] and result['evidence'] == {}
+    assert stored['reason'] == result['reason']
+    assert '问卷或选值已变化' in stored['reason']
+    assert stored['detail']['source'] == 'job_answer'
+    assert form.answer == 'No' and form.answer_writes == [] and form.payload is None
+    assert form.actions == ([] if inline else ['Continue'])
+    reconcile.assert_not_called()
+
+
+def assert_questionnaire_stopped(tmp_path, form, result, reconcile, *, trace):
+    with closing(ledger.connect_writer(storage.initialize(tmp_path))) as db:
+        stored = ledger.status(db, platform='jobsdb', platform_job_id=JOB)['latest_attempt']
+        claims = db.execute('SELECT count(*) FROM claim').fetchone()[0]
+        used = dict(db.execute("SELECT action, used_outbound FROM authorization WHERE platform='jobsdb'"))
+    assert (result['status'], stored['state'], stored['stage']) == ('STOPPED', 'failed', 'materials')
+    assert stored['reason'] == result['reason'] and stored['detail']['source'] == 'job_answer'
+    assert result['claims'] == [] and result['evidence'] == {} and claims == 0
+    assert used == {'apply': 0, 'upload': 0}
+    assert form.step == 'Employer questions' and form.actions == ['Continue']
+    assert form.goto.call_args_list == [
+        call(URL, wait_until='domcontentloaded'), call(URL, wait_until='domcontentloaded'),
+        call(URL + '/apply', wait_until='domcontentloaded'),
+    ]
+    writes = len(form.answer_writes) + sum(
+        control.set_checked.call_count
+        for group in getattr(form, 'groups', {}).values() for control in group.all.return_value
+    )
+    assert writes == 0
+    reconcile.assert_not_called()
+    print(f"{trace}: claim_count={claims}, used_outbound={used}, state={stored['state']}, "
+          f"stage={stored['stage']}, reason={stored['reason']}, control_writes={writes}, "
+          f"reconcile_reads={reconcile.call_count}, page_reads={[c.args[0] for c in form.goto.call_args_list]}")
+    return stored
+
+
+def test_ai_out_of_range_stops_without_writing_any_control(tmp_path):
+    form = OptionsForm()
+    form.goto = Mock(wraps=form.goto)
+    reconcile = Mock(return_value=dict(applied=True, url=URL))
+    provider = questionnaire_provider({'answers': {'1': 'Yes', '2': 'Hong Kong', '3': ['Korean']}})
+
+    result = deliver(tmp_path, form, provider=provider, reconcile=reconcile)
+
+    assert result['reason'] == 'AI 作答无效：「Spoken languages?」选值不在允许集合'
+    assert_questionnaire_stopped(tmp_path, form, result, reconcile, trace='值不在允许集合')
+
+
+def test_ai_escalation_leaves_questionnaire_for_inbox(tmp_path):
+    form = Form(question=True)
+    form.goto = Mock(wraps=form.goto)
+    reconcile = Mock(return_value=dict(applied=True, url=URL))
+    provider = questionnaire_provider({'escalation': {'id': '1', 'reason': '缺少工作许可能力的事实'}})
+
+    result = deliver(tmp_path, form, provider=provider, reconcile=reconcile)
+
+    assert result['reason'] == 'AI 升级：「Work eligibility?」缺少工作许可能力的事实'
+    stored = assert_questionnaire_stopped(tmp_path, form, result, reconcile, trace='AI 升级')
+    assert stored['detail']['questions'] == {
+        Q: dict(label='Work eligibility?', type='select-one', options=['Yes', 'No']),
+    }
+    inbox = create_app(tmp_path).test_client().get('/inbox').get_data(as_text=True)
+    assert result['reason'] in inbox and '<li>Yes</li>' in inbox and '<li>No</li>' in inbox
+
+
+def test_ai_provider_timeout_after_gate_uses_independent_stop(tmp_path):
+    form = Form(question=True)
+    form.goto = Mock(wraps=form.goto)
+    reconcile = Mock(return_value=dict(applied=True, url=URL))
+    provider = questionnaire_provider(CodexTimeout('合成补全超时'))
+
+    result = deliver(tmp_path, form, provider=provider, reconcile=reconcile)
+
+    assert result['reason'] == 'AI 作答不可用：合成补全超时'
+    assert_questionnaire_stopped(tmp_path, form, result, reconcile, trace='AI 作答超时')
+
+
+def test_reconcile_only_preserves_questionnaire_stop(tmp_path, monkeypatch, capsys):
+    form = Form(question=True)
+    provider = questionnaire_provider({'escalation': {'id': '1', 'reason': '缺少事实'}})
+    result = deliver(tmp_path, form, provider=provider)
+    source = Mock(return_value=nullcontext(SimpleNamespace()))
+    monkeypatch.setattr(cli, 'JobsDBSource', source)
+
+    code = cli.main(['--data-dir', str(tmp_path), '--job', JOB,
+                     '--reconcile-only', str(result['attempt']['id'])])
+
+    assert code == 1
+    reply = loads(capsys.readouterr().out)
+    assert reply['status'] == 'ERROR' and reply['reason'] == '问卷停手记录不能对账'
+    source.assert_not_called()
+    inbox = create_app(tmp_path).test_client().get('/inbox').get_data(as_text=True)
+    assert result['reason'] in inbox and '<li>Yes</li>' in inbox
 
 
 def test_observe_reads_documents_and_questions_and_stays_on_questionnaire(tmp_path):
@@ -304,15 +522,17 @@ def test_rejects_unexpected_questionnaire_navigation(tmp_path, monkeypatch, butt
 def test_delivery_uses_continue_with_noninteractive_progress_bar(tmp_path, answers):
     form = Form(question=True, review_id=None)
     form.docs.append(dict(name=CV, value=LIBRARY_ID))
-    result = deliver(tmp_path, form, answers, existing_document=LIBRARY_ID)
+    provider = questionnaire_provider({'escalation': {'id': '1', 'reason': '缺少事实'}})
+    result = deliver(tmp_path, form, answers, existing_document=LIBRARY_ID, provider=provider)
 
     assert result['status'] == 'STOPPED' and form.payload is None
     if not answers:
-        assert result['reason'] == '缺少可用的问卷选值'
+        assert result['reason'] == 'AI 升级：「Work eligibility?」缺少事实'
         assert result['claims'] == []
         assert form.actions == ['Continue']
         assert form.step == 'Employer questions'
     else:
+        assert provider.complete.call_count == 1
         assert result['reason'] == '已到复核页，等待提交批准'
         assert result['claims'] == ['upload']
         assert result['evidence']['upload']['platform_ref'] == LIBRARY_ID
@@ -378,14 +598,6 @@ def test_detail_access_stops_before_claim(tmp_path, reason, html):
     assert result['status'] == 'STOPPED' and reason in result['reason'] and not result['claims']
 
 
-def test_missing_answers_lists_entire_schema(tmp_path):
-    form = Form(question=True)
-    result = deliver(tmp_path, form)
-    assert result['questions'] == {Q: dict(label='Work eligibility?', type='select-one', options=['Yes', 'No'])}
-    assert form.step == 'Employer questions'
-    assert not result['claims'] and form.actions == ['Continue']
-
-
 @pytest.mark.parametrize('review_id', ['old', 'new', ''])
 def test_verified_bytes_new_document_and_review(tmp_path, review_id):
     form = Form(question=True, review_id=review_id)
@@ -441,7 +653,9 @@ def test_timeout_reports_no_new_document_and_never_retries(tmp_path):
 def test_inline_question_blocks_upload_on_empty_answers(tmp_path):
     form = Form()
     form.inline = True
-    result = deliver(tmp_path, form)
+    provider = questionnaire_provider({'escalation': {'id': '1', 'reason': '缺少事实'}})
+    result = deliver(tmp_path, form, provider=provider)
+    assert result['reason'] == 'AI 升级：「Work eligibility?」缺少事实'
     assert result['questions'][Q]['options'] == ['Yes', 'No']
     assert not result['claims'] and not form.actions
 
@@ -503,7 +717,7 @@ def test_changed_question_before_answer_leaves_controls_untouched(tmp_path):
                 loc.first.evaluate.side_effect = ['select-one', 'Sponsorship required?', form.answer]
             return loc
         form.locator = changed
-        with pytest.raises(live.DeliveryStopped, match='答题前问卷已变化'):
+        with pytest.raises(live.DeliveryStopped, match='答题前问卷或选值已变化'):
             source.answer({Q: 'Yes'})
     assert not form.answer and form.actions == ['Continue']
 

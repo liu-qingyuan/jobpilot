@@ -11,6 +11,7 @@ import tempfile
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
 
 # subprocess uses poll, whose timeout is a signed integer in milliseconds.
@@ -30,6 +31,10 @@ _CODEX_AUTH_ENV_OVERRIDES = frozenset({
     "CODEX_AGENT_IDENTITY_AUTHAPI_BASE_URL",
     "CODEX_AGENT_IDENTITY_JWKS_BASE_URL",
 })
+
+
+class CompletionProvider(Protocol):
+    def complete(self, messages: list[dict[str, str]]) -> str: ...
 
 
 class ProviderError(RuntimeError):

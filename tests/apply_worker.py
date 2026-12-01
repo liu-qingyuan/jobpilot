@@ -26,11 +26,11 @@ def save_gate_job(db, *, number=JOB, jd="合成 JD"):
     jobsdb_live.save_job(db, jobsdb_live.Job(number, url, "测试岗位", "测试公司", "香港", jd))
 
 
-def fake_codex(monkeypatch):
+def fake_codex(monkeypatch, *, provider=None):
     def load(directory, *, default_threshold=None):
-        provider = FakeAI()
-        provider.config = AIConfig.load(directory, default_threshold=default_threshold)
-        return provider
+        fake = provider if provider is not None else FakeAI()
+        fake.config = AIConfig.load(directory, default_threshold=default_threshold)
+        return fake
 
     monkeypatch.setattr(jobsdb_apply, "CodexProvider", load)
 
@@ -81,7 +81,9 @@ class Source:
         if self.window == "before-click" and self.reads == 3:
             os._exit(81)
         options = [{"name": FILE, "value": "doc1"}] if "upload" in self.actions() else []
-        return Facts(URL, "合成 JD", {"测试问题": ["甲", "乙"]}, self.selected_answers, options)
+        choices = ["甲", "乙"]
+        return Facts(URL, "合成 JD", {"测试问题": choices}, self.selected_answers, options,
+                     question_schema={"测试问题": dict(label="测试问题", type="radio", options=choices)})
 
     def answer(self, answers):
         self.selected_answers = dict(answers)

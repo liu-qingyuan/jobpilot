@@ -15,15 +15,16 @@ from pathlib import Path
 from typing import Protocol
 from urllib.parse import urlsplit
 
-from patchright.sync_api import TimeoutError as PatchrightTimeout
-from playwright.sync_api import TimeoutError as BrowserTimeout
+from patchright.sync_api import Error as PatchrightError, TimeoutError as PatchrightTimeout
+from playwright.sync_api import Error as BrowserError, TimeoutError as BrowserTimeout
 
 from .jobsdb_documents import RESUME_URL, parse_documents
 from .jobsdb_live import Job, Page, save_job
 from uuid import UUID
 
-from . import job_gate, ledger
-from .ai_provider import AIConfig, CodexProvider
+from . import job_answer, job_gate, ledger
+from .ai_provider import AIConfig, CodexProvider, CompletionProvider
+from .delivery_errors import DeliveryStopped
 from .facts import grouped_facts
 from .jobsdb_url import platform_job_id as parse_job_id
 
@@ -233,14 +234,11 @@ class _Stopped(Exception):
     pass
 
 
-class _GateStopped(Exception):
-    def __init__(self, reason, *, log_error=None):
+class _PreClaimStopped(Exception):
+    def __init__(self, reason, *, log_error=None, questions=None):
         super().__init__(reason)
         self.log_error = log_error
-
-
-class DeliveryStopped(Exception):
-    pass
+        self.questions = questions
 
 
 def _check_page(facts, expected):
@@ -265,7 +263,8 @@ def _attempt_claims(conn, state, attempt):
         return acquired | claims.intersection(detail.get("reconcile_claims", ()))
 
     # Older rows have only the job's material fingerprint and second-resolution timestamps.
-    if not claims or detail.get("source") == "job_gate" or attempt["material_sha256"] != state["material_sha256"]:
+    if (not claims or detail.get("source") in ("job_gate", "job_answer")
+            or attempt["material_sha256"] != state["material_sha256"]):
         return set()
 
     def covers(row, claimed_at):
@@ -540,7 +539,7 @@ def _job_for_gate(conn, platform_job_id, source):
 
 def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, source: DeliverySource,
                  filename, now=None, existing_document=None, reconcile_attempt=None, input_error=None,
-                 ai_provider: job_gate.CompletionProvider | None = None):
+                 ai_provider: CompletionProvider | None = None):
     """Run a delivery with an optional completion provider and the data directory's gate threshold."""
     key = dict(platform=platform, platform_job_id=platform_job_id)
 
@@ -594,7 +593,7 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
 
     def check_reviewed_jd(current, reviewed):
         if current.jd.strip() != reviewed.strip():
-            raise _GateStopped("门控不可用：受评 JD 与当前 JD 不一致，请更新岗位资料后重试")
+            raise _PreClaimStopped("门控不可用：受评 JD 与当前 JD 不一致，请更新岗位资料后重试")
 
     try:
         if input_error is not None:
@@ -611,7 +610,8 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
                 config = AIConfig.load(db_path.parent, default_threshold=_DEFAULT_GATE_THRESHOLD)
             gate["threshold"] = config.threshold
             job, jd = _job_for_gate(conn, platform_job_id, source)
-            assessment = job_gate.review(job, jd, grouped_facts(conn), provider=ai_provider)
+            public_facts = grouped_facts(conn)
+            assessment = job_gate.review(job, jd, public_facts, provider=ai_provider)
             gate.update(asdict(assessment))
             unmet = [item.name for item in assessment.constraints if item.status == "unsatisfied"]
             if unmet:
@@ -627,9 +627,9 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
         try:
             _save_gate(db_path.parent, attempt_id, gate)
         except Exception as exc:
-            raise _GateStopped("门控不可用：无法保存评审证据", log_error=str(exc)) from exc
+            raise _PreClaimStopped("门控不可用：无法保存评审证据", log_error=str(exc)) from exc
         if "reason" in gate:
-            raise _GateStopped(gate["reason"])
+            raise _PreClaimStopped(gate["reason"])
         evaluating_gate = False
 
         first = observe()
@@ -640,24 +640,25 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
         def same_questions(facts):
             return facts.questions == original_questions and facts.question_schema == original_schema
 
-        planned = {}
-        for name, choices in first.questions.items():
-            value = answers.get(name)
-            labels = value if isinstance(value, list) else [value]
-            if not labels or any(label not in choices for label in labels):
-                details["questions"] = first.question_schema or first.questions
-                raise _Stopped("缺少可用的问卷选值")
-            if first.question_schema.get(name, {}).get("type") == "checkbox" and isinstance(value, list):
-                value = [label for label in choices if label in value]
-            planned[name] = value
-        if first.selected_answers != planned:
-            source.answer(planned)
-            first = observe()
-            check_reviewed_jd(first, jd)
-        if first.selected_answers != planned or not same_questions(first):
-            raise _Stopped("问卷选值不匹配")
+        from .jobsdb_delivery import plan_questionnaire
+
+        try:
+            planned = plan_questionnaire(
+                first, answers, lambda items: job_answer.answer(job, jd, public_facts, items, provider=ai_provider),
+            )
+            # Even preselected answers must be read from the page after planning.
+            if planned:
+                source.answer(planned)
+                first = observe()
+                check_reviewed_jd(first, jd)
+            if first.selected_answers != planned or not same_questions(first):
+                raise DeliveryStopped("问卷或选值已变化")
+        except (DeliveryStopped, _Stopped, BrowserError, PatchrightError) as exc:
+            reason = ("问卷控件写入或回读失败" if isinstance(exc, (BrowserError, PatchrightError))
+                      else str(exc) or "问卷停手")
+            raise _PreClaimStopped(reason, questions=original_schema or original_questions) from exc
         original_jd = first.jd.strip()
-        original_answers = deepcopy(planned)
+        original_answers = deepcopy(first.selected_answers)
         fingerprint = _material(original, original_jd, original_answers)
 
         conn.execute("UPDATE delivery_attempt SET material_sha256=? WHERE id=? AND state='running'",
@@ -750,10 +751,14 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
             raise _Stopped(reason)
         ledger.record_evidence(conn, **key, step="apply", evidence=evidence, now=now)
 
-    except _GateStopped as exc:
+    except _PreClaimStopped as exc:
         status, trigger = "STOPPED", str(exc)
-        gate["reason"] = trigger
-        detail = dict(source="job_gate", gate=gate)
+        if exc.questions is None:
+            gate["reason"] = trigger
+            detail = dict(source="job_gate", gate=gate)
+        else:
+            details["questions"] = exc.questions
+            detail = dict(source="job_answer", gate=gate_summary, url=last_url, **details)
         if exc.log_error is None:
             detail["evidence_path"] = str(db_path.parent / "evidence" / str(attempt_id))
         else:

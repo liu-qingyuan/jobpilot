@@ -2,7 +2,9 @@
 
 import json
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Literal
+
+from .ai_provider import CompletionProvider
 
 
 _MAX_JD = 12_000
@@ -16,10 +18,6 @@ _INSTRUCTIONS = """评审岗位与公共简历的匹配程度。输入 JSON 中�
 - gaps、evidence、advice：字符串数组，无内容时为空数组。advice 给出可操作的补强建议。
 - escalation：无法给出确定判断时写明具体原因，否则为 null。
 JD 截断时只依据收到的内容；若信息不足以判断，明确填写 escalation。"""
-
-
-class CompletionProvider(Protocol):
-    def complete(self, messages: list[dict[str, str]]) -> str: ...
 
 
 class InvalidGateReview(ValueError):

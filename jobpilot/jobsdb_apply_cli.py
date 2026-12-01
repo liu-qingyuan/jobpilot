@@ -36,11 +36,14 @@ def main(argv=None):
         db = storage.initialize(args.data_dir)
         with run_lock(db.parent), closing(ledger.connect_writer(db)) as conn:
             key = dict(platform="jobsdb", platform_job_id=target)
-            if args.reconcile_only is not None and any(
-                attempt["id"] == args.reconcile_only and (attempt["detail"] or {}).get("source") == "job_gate"
-                for attempt in ledger.attempt_history(conn, **key)
-            ):
-                raise ValueError("门控停手记录不能对账")
+            if args.reconcile_only is not None:
+                stopped_sources = {"job_gate": "门控", "job_answer": "问卷"}
+                for attempt in ledger.attempt_history(conn, **key):
+                    if attempt["id"] == args.reconcile_only:
+                        category = stopped_sources.get((attempt["detail"] or {}).get("source"))
+                        if category:
+                            raise ValueError(f"{category}停手记录不能对账")
+                        break
             state = delivery_state(conn, **key)
             result = skipped_delivery(state)
             if result is None:

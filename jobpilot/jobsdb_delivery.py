@@ -13,6 +13,7 @@ from urllib.parse import urljoin, urlsplit
 from patchright.sync_api import TimeoutError as PatchrightTimeout
 from playwright.sync_api import TimeoutError as BrowserTimeout
 
+from .job_answer import AnswerItem
 from .jobsdb_apply import DeliveryStopped, Facts, Review, job_id, read_resume
 from .jobsdb_live import CHALLENGE, LOGIN, Job, Page
 from .jobsdb_stealth import Browser
@@ -75,6 +76,31 @@ def _schema(page):
         if selected:
             selections[name] = selected
     return schema, selections
+
+
+def plan_questionnaire(facts, answers, resolve):
+    """Map one batch of missing answers back to its JobsDB controls."""
+    planned, missing = {}, []
+    for name, choices in facts.questions.items():
+        question = facts.question_schema.get(name, {})
+        kind = question.get("type")
+        if name in answers:
+            value = answers[name]
+            multi = isinstance(value, list)
+            labels = value if multi else [value]
+            if (not labels or any(label not in choices for label in labels)
+                    or (kind and multi != (kind == "checkbox"))):
+                raise DeliveryStopped("缺少可用的问卷选值")
+            planned[name] = [label for label in choices if label in labels] if kind == "checkbox" else value
+        else:
+            if kind not in ("select-one", "radio", "checkbox"):
+                raise DeliveryStopped("缺少可用的问卷选值")
+            item_id = str(len(missing) + 1)
+            missing.append((name, AnswerItem(item_id, question["label"], kind, choices)))
+    if missing:
+        resolved = resolve([item for _, item in missing])
+        planned.update((name, resolved[item.id]) for name, item in missing)
+    return {name: planned[name] for name in facts.questions}
 
 
 class JobsDBSource:
@@ -285,7 +311,7 @@ class JobsDBSource:
             else:
                 self._separate_questions_observed = False
                 self._schema, self._answers = self._question_facts() if self._inline else ({}, {})
-        # 独立问卷只在首次观察进入，答题后更新选值，复核途中再核对实际控件。
+        # 独立问卷只在首次观察进入，answer 在占位前回读，复核途中再核对实际控件。
         if EMPLOYER.fullmatch(step):
             if not self._separate_questions_observed:
                 self._schema, self._answers = self._question_facts()
@@ -359,15 +385,19 @@ class JobsDBSource:
         self._editable()
         if self._schema.keys() != answers.keys():
             raise DeliveryStopped('问卷问题与答案不匹配')
+        if not self.page.locator(QUESTIONS).count():
+            raise DeliveryStopped('答题前问卷或选值已变化')
+        schema, selected = self._question_facts()
+        if (schema, selected) != (self._schema, self._answers):
+            raise DeliveryStopped('答题前问卷或选值已变化')
         for name, value in answers.items():
-            schema, _ = self._question_facts()
-            if schema != self._schema:
-                raise DeliveryStopped('答题前问卷已变化')
             item = schema[name]
             multi = item['type'] == 'checkbox'
             labels = value if isinstance(value, list) else [value]
             if multi != isinstance(value, list) or not labels or not set(labels) <= set(item['options']):
                 raise DeliveryStopped('问卷选项不匹配：' + name)
+            if selected.get(name) == value:
+                continue
             group = self.page.locator('[name=' + json.dumps(name) + ']')
             self._editable()
             if item['type'] == 'select-one':
@@ -378,10 +408,10 @@ class JobsDBSource:
                     if multi or wanted:
                         self._editable()
                         control.set_checked(wanted)
-        actual_schema, selected = self._question_facts()
-        if actual_schema != self._schema:
-            raise DeliveryStopped('答题后问卷已变化')
-        self._answers = selected
+            schema, selected = self._question_facts()
+            if schema != self._schema:
+                raise DeliveryStopped('答题后问卷或选值已变化')
+        self._schema, self._answers = schema, selected
         return selected
 
     def _review_documents(self, filename):

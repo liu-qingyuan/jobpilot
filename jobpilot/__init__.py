@@ -105,7 +105,9 @@ def read_todos(db):
                CASE WHEN a.id IS NULL THEN '查看平台' ELSE '查看岗位' END AS link_text,
                v.company, coalesce(v.title, '岗位 ' || d.platform_job_id) AS title, p.name AS platform_name,
                CASE WHEN json_extract(d.detail_json, '$.source') = 'job_gate'
-                    THEN json_extract(d.detail_json, '$.gate.advice') END AS advice
+                    THEN json_extract(d.detail_json, '$.gate.advice') END AS advice,
+               CASE WHEN json_extract(d.detail_json, '$.source') = 'job_answer'
+                    THEN json_extract(d.detail_json, '$.questions') END AS questions
         FROM delivery_attempt AS d
         LEFT JOIN vacancy_alias a ON a.channel=d.platform AND a.platform_job_id=d.platform_job_id
         LEFT JOIN vacancy v ON v.id=a.vacancy_id
@@ -128,7 +130,8 @@ def read_todos(db):
         ORDER BY t.priority, t.id
     """).fetchall()
     return [dict(row, id=f"jobsdb-attempt-{row['id']}", label="失败 · 停在" + STAGES[row["stage"]],
-                 prompt=public_reason(row["reason"]), advice=json.loads(row["advice"] or "[]"))
+                 prompt=public_reason(row["reason"]), advice=json.loads(row["advice"] or "[]"),
+                 questions=json.loads(row["questions"] or "{}"))
             for row in pending] + samples
 
 

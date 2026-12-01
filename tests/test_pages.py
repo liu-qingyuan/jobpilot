@@ -9,12 +9,13 @@ from html.parser import HTMLParser
 from io import BytesIO
 from pathlib import Path
 from threading import Barrier
+from unittest.mock import Mock
 from urllib.parse import urlsplit
 from xml.etree.ElementTree import TreeBuilder
 
 import pytest
 
-from apply_worker import ANSWERS, FILE, JOB, Source, fake_codex, write_ai_config
+from apply_worker import ANSWERS, FILE, JOB, FakeAI, Source, fake_codex, write_ai_config
 from jobpilot import create_app, jobsdb_apply, jobsdb_apply_cli, jobsdb_delivery, jobsdb_live, ledger, storage
 
 
@@ -1613,14 +1614,20 @@ def test_sample_delivery_with_materials_stops_cleanly(client, sample_data, mater
     assert snapshot(sample_data) == before
 
 
-def test_missing_answers_visible_on_vacancy(client, data_dir, materials, monkeypatch):
+def test_ai_answer_escalation_visible_on_vacancy(client, data_dir, materials, monkeypatch):
     path = data_dir / "delivery.json"
     config = json.loads(path.read_text())
     path.write_text(json.dumps(dict(config, answers={})))
     monkeypatch.setattr(jobsdb_delivery, "JobsDBSource", lambda *_: materials)
+    provider = FakeAI()
+    provider.complete = Mock(side_effect=[
+        provider.response, json.dumps({"escalation": {"id": "1", "reason": "缺少事实"}}),
+    ])
+    fake_codex(monkeypatch, provider=provider)
     html = post_delivery(client).get_data(as_text=True)
-    assert "缺少可用的问卷选值。未取得任何动作权" in html
+    assert "AI 升级：「测试问题」缺少事实" in html
     assert "测试问题" in html and "甲 / 乙" in html
+    assert provider.complete.call_count == 2
     assert materials.reconciles == 0 and not materials.actions()
 
 
