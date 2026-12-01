@@ -12,3 +12,8 @@
 - 2026-12-01　门控先用 JD 和公共简历事实判断岗位是否可投，由 AI 识别硬约束。通过后才逐页调用 AI 作答，代码读取控件、验证选值并执行页面动作。评审不通过或作答缺乏依据时进入待处理。[#15 父规格](https://github.com/liu-qingyuan/jobpilot/issues/15) · [#15 修订](https://github.com/liu-qingyuan/jobpilot/issues/15#issuecomment-7296029116)
 - 2026-12-01　从 CLI 或岗位页显式发起后，流程按评审与作答结果继续上传、提交和取证。保留已投递跳过、运行锁和 upload/apply 授权上限。[#15 父规格](https://github.com/liu-qingyuan/jobpilot/issues/15)
 - 2026-12-01　答案库与文本机器护栏不纳入本阶段。控件选值仍由代码校验，AI 无法作答时沿用现有停手流程并保留题面。[#15 父规格](https://github.com/liu-qingyuan/jobpilot/issues/15) · [#15 修订](https://github.com/liu-qingyuan/jobpilot/issues/15#issuecomment-7296029116)
+
+## 门控交付
+
+- 2026-12-01　#18 交付 JobsDB 投递前的 AI 匹配门控。评审通过后继续投递，门控停手进入待处理并保留评审证据。[提交 `685197f`](https://github.com/liu-qingyuan/jobpilot/commit/685197f571d0120d180e02399061ed9a11705304) · [#18 交付证据](https://github.com/liu-qingyuan/jobpilot/issues/18#issuecomment-7297815293) · [ADR 0006](../docs/adr/0006-jobsdb-delivery-gate.md)
+- 2026-12-01　门控紧邻对账。进入对账前，所有门控失败路径都必须先被识别为停手，否则对账可能把本次尝试改写为已投递。判定所依据的不变量是「无 claim 不得判送达」。[#18 交付证据](https://github.com/liu-qingyuan/jobpilot/issues/18#issuecomment-7297815293)
