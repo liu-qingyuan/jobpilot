@@ -77,9 +77,9 @@ def job_view(row, state):
         job.update(status="已提交", tone="done", next_step="申请已提交；回执以平台申请记录为准。",
                    step_updates={4: dict(progress="已提交", note=application_note, tone="past"), 5: receipt})
     elif state and "upload" in state["evidence"]:
-        job.update(status="已上传", tone="waiting", next_step="简历已上传，等待提交批准。",
+        job.update(status="已上传", tone="waiting", next_step="简历已上传，申请尚未提交。",
                    step_updates={
-                       4: dict(progress="已上传", note="等待提交批准。", tone="past"),
+                       4: dict(progress="已上传", note="申请尚未提交。", tone="past"),
                        5: dict(progress="未开始", note="等待申请记录。", tone="future"),
                    })
     elif job["has_reservation"] and not job["has_matching_receipt"]:
@@ -113,7 +113,7 @@ def read_todos(db):
         LEFT JOIN vacancy v ON v.id=a.vacancy_id
         JOIN platform p ON p.id=d.platform
         WHERE d.platform='jobsdb' AND d.state='failed'
-          AND (a.id IS NOT NULL OR json_extract(d.detail_json, '$.source') = 'job_gate')
+          AND (a.id IS NOT NULL OR json_extract(d.detail_json, '$.source') IN ('job_gate', 'authorization'))
           AND d.id=(
             SELECT id FROM delivery_attempt WHERE platform=d.platform AND platform_job_id=d.platform_job_id
             ORDER BY started_at DESC, id DESC LIMIT 1)
@@ -501,14 +501,17 @@ def create_app(data_dir: Path) -> Flask:
                     abort(404, "岗位不存在")
                 if row["channel"] != "jobsdb":
                     abort(400, "该平台不支持投递")
-                resume, answers, document = delivery_materials(directory)
                 target = row["platform_job_id"]
-                with jobsdb_delivery.JobsDBSource(target, directory) as source:
-                    result = jobsdb_apply.run_delivery(
-                        writer, platform=row["channel"], platform_job_id=target,
-                        resume_bytes=lambda: jobsdb_apply.read_resume(resume),
-                        answers=answers, filename=resume.name, source=source, existing_document=document,
-                    )
+                key = dict(platform=row["channel"], platform_job_id=target)
+                state = jobsdb_apply.delivery_state(writer, **key)
+                result = jobsdb_apply.skipped_delivery(state)
+                if result is None:
+                    resume, answers, document = delivery_materials(directory)
+                    with jobsdb_delivery.JobsDBSource(target, directory) as source:
+                        result = jobsdb_apply.run_delivery(
+                            writer, **key, resume_bytes=lambda: jobsdb_apply.read_resume(resume),
+                            answers=answers, filename=resume.name, source=source, existing_document=document,
+                        )
         except jobsdb_apply.RunLocked as exc:
             abort(409, str(exc))
         return vacancy(alias_id, result=result)

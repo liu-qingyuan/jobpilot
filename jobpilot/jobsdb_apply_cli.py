@@ -27,7 +27,7 @@ def main(argv=None):
     parser.add_argument("--answers", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--reconcile-only", type=int, metavar="ATTEMPT_ID", help="只读复核指定投递记录")
-    mode.add_argument("--submit", action="store_true", help="提交一次申请；不加时到复核页停止")
+    mode.add_argument("--submit", action="store_true", help="兼容参数；投递默认提交一次申请")
     try:
         args = parser.parse_args(argv)
         target = args.job if re.fullmatch("[0-9]+", args.job) else job_id(args.job)
@@ -69,7 +69,7 @@ def main(argv=None):
                         answers = validate_answers(read_json(args.answers))
                     except (OSError, ValueError, RecursionError) as exc:
                         input_error = exc
-                with redirect_stdout(sys.stderr), JobsDBSource(target, db.parent, allow_submit=args.submit) as source:
+                with redirect_stdout(sys.stderr), JobsDBSource(target, db.parent) as source:
                     result = run_delivery(conn, platform="jobsdb", platform_job_id=target, filename=filename,
                                           resume_bytes=resume, answers=answers, source=source,
                                           existing_document=document, reconcile_attempt=previous,

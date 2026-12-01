@@ -4,13 +4,15 @@ import os
 import shlex
 import subprocess
 import sys
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from apply_worker import ANSWERS, FILE, JOB, KEY, URL, FakeAI, Source, deliver, save_gate_job, write_ai_config
+from apply_worker import (
+    ANSWERS, FILE, JOB, KEY, URL, FakeAI, Source, deliver, save_gate_job, stop_before_apply_claim, write_ai_config,
+)
 from jobpilot import jobsdb_apply, jobsdb_apply_cli as cli, ledger, storage
 from jobpilot.ai_provider import CodexExitError, CodexNotFound, CodexTimeout, NotLoggedIn, ResponseWithoutText
 from jobpilot.facts import GROUPS, save_fact
@@ -118,9 +120,20 @@ def test_unknown_upload_blocks_apply(tmp_path, db):
 
 @pytest.mark.parametrize("changed", [True, False])
 def test_resume_after_confirmed_upload(tmp_path, db, changed):
-    ledger.set_authorization(db, platform="jobsdb", action="apply", max_outbound=0, expires_at=4102444800)
     source = Source(tmp_path)
-    assert deliver(db, source)["status"] == "STOPPED"
+    with stop_before_apply_claim():
+        initial = deliver(db, source)
+    assert initial["status"] == "STOPPED" and initial["evidence"]["upload"]["platform_ref"] == "doc1"
+
+    ledger.set_authorization(db, platform="jobsdb", action="upload", max_outbound=1, expires_at=4102444800)
+    ledger.set_authorization(db, platform="jobsdb", action="apply", max_outbound=0, expires_at=4102444800)
+    claims_before = list(db.execute("SELECT * FROM claim"))
+    usage_before = usage(db)
+    blocked = deliver(db, Source(tmp_path))
+    assert blocked["status"] == "STOPPED" and blocked["reason"].startswith("apply 授权不可用")
+    assert (list(db.execute("SELECT * FROM claim")), usage(db), source.actions()) == (
+        claims_before, usage_before, ["upload"])
+
     ledger.set_authorization(db, platform="jobsdb", action="apply", max_outbound=1, expires_at=4102444800)
     result = deliver(db, Source(tmp_path), resume_bytes=b"different" if changed else b"sample")
     assert result["status"] == ("STOPPED" if changed else "SUBMITTED")
@@ -187,9 +200,9 @@ def test_interrupted_attempt_recovers_gate_summary(tmp_path, db, monkeypatch, st
         raise SystemExit(83)
 
     source = Source(tmp_path)
-    source.allow_submit = state == "delivered"
+    delivery_stop = stop_before_apply_claim() if state == "failed" else nullcontext()
     provider = FakeAI(score=91, gaps=["缺口"], evidence=["完整证据"], advice=["保留建议"])
-    with run_lock(tmp_path), monkeypatch.context() as patch:
+    with run_lock(tmp_path), monkeypatch.context() as patch, delivery_stop:
         patch.setattr(ledger, "finish_attempt", interrupt)
         with pytest.raises(SystemExit, match="83"):
             deliver(db, source, ai_provider=provider)
@@ -227,15 +240,41 @@ def test_reject_other_platform_authorization(tmp_path, db):
     assert db.execute("SELECT sum(used_outbound) FROM authorization").fetchone()[0] == 0
 
 
-def test_review_only_stops_before_apply_claim(tmp_path, db):
+@pytest.mark.parametrize("action", ["upload", "apply"])
+@pytest.mark.parametrize("unavailable", ["exhausted", "missing", "expired"])
+def test_unavailable_authorization_stops_first_delivery_without_claims_or_usage(tmp_path, db, action, unavailable):
     source = Source(tmp_path)
-    source.allow_submit = False
+    if unavailable == "missing":
+        db.execute("DELETE FROM authorization WHERE platform='jobsdb' AND action=?", (action,))
+    else:
+        ledger.set_authorization(db, platform="jobsdb", action=action,
+                                 max_outbound=0 if unavailable == "exhausted" else 5,
+                                 expires_at=0 if unavailable == "expired" else 4102444800)
+    claims_before = list(db.execute("SELECT * FROM claim"))
+    usage_before = usage(db)
     result = deliver(db, source)
+
     assert result["status"] == "STOPPED"
-    assert result["evidence"]["upload"]["platform_ref"] == "doc1"
-    assert result["claims"] == ["upload"]
-    assert usage(db) == {"upload": 1, "apply": 0}
-    assert source.actions() == ["upload"]
+    assert (len(list(db.execute("SELECT * FROM claim"))), usage(db), source.actions()) == (
+        len(claims_before), usage_before, [])
+    assert result["reason"] == f"{action} 授权不可用（未配置、已用尽或已过期）"
+    assert result["attempt"]["reason"].startswith(result["reason"])
+    assert result["attempt"]["stage"] == "materials"
+    assert result["claims"] == []
+
+
+def test_apply_authorization_rechecked_after_gate_before_upload(tmp_path, db):
+    class RevokedApplyAuthorization(FakeAI):
+        def complete(self, messages):
+            ledger.set_authorization(db, platform="jobsdb", action="apply", max_outbound=0, expires_at=4102444800)
+            return super().complete(messages)
+
+    source = Source(tmp_path)
+    result = deliver(db, source, ai_provider=RevokedApplyAuthorization())
+
+    assert result["status"] == "STOPPED" and result["reason"].startswith("apply 授权不可用")
+    assert result["claims"] == source.actions() == []
+    assert usage(db) == {"upload": 0, "apply": 0}
 
 
 @pytest.mark.parametrize("change_after", ["claim", "upload"])
@@ -318,9 +357,8 @@ def test_library_document_already_evidenced_by_another_job_reaches_claim(tmp_pat
 
 @pytest.mark.parametrize("options", [[], [{"name": "renamed.pdf", "value": LIBRARY_ID}]])
 def test_resume_library_delivery_rechecks_current_options(tmp_path, db, options):
-    source = LibrarySource(tmp_path)
-    source.allow_submit = False
-    assert deliver(db, source, existing_document=LIBRARY_ID)["claims"] == ["upload"]
+    with stop_before_apply_claim():
+        assert deliver(db, LibrarySource(tmp_path), existing_document=LIBRARY_ID)["claims"] == ["upload"]
 
     class ChangedLibrary(LibrarySource):
         def observe(self):
@@ -521,10 +559,8 @@ def test_reconcile_only_cannot_deliver_interrupted_gate_without_claims(tmp_path,
     save_gate_job(db)
     older = []
     if prior_upload:
-        earlier = Source(tmp_path)
-        earlier.allow_submit = False
-        with run_lock(tmp_path):
-            assert deliver(db, earlier)["status"] == "STOPPED"
+        with run_lock(tmp_path), stop_before_apply_claim():
+            assert deliver(db, Source(tmp_path))["status"] == "STOPPED"
         older = ledger.attempt_history(db, **KEY)
 
     source = AlreadyApplied(tmp_path)
@@ -578,6 +614,9 @@ def test_reconcile_only_can_deliver_failed_attempt_with_claims(tmp_path, db, mon
     assert (original["state"], original["stage"]) == ("failed", "reconcile")
     assert set(failed["claims"]) == {"upload", "apply"} and "apply" not in failed["evidence"]
 
+    for action in ("upload", "apply"):
+        ledger.set_authorization(db, platform="jobsdb", action=action, max_outbound=1, expires_at=4102444800)
+    usage_before = usage(db)
     source = Source(tmp_path)
     monkeypatch.setattr(cli, "JobsDBSource", lambda *a, **kw: source)
     assert cli.main(shlex.split(original["detail"]["retry_reconcile"])[3:]) == 0
@@ -586,6 +625,7 @@ def test_reconcile_only_can_deliver_failed_attempt_with_claims(tmp_path, db, mon
     assert result["status"] == "SUBMITTED" and latest["state"] == "delivered"
     assert prior == original
     assert result["claims"] == failed["claims"] and result["evidence"] == failed["evidence"]
+    assert usage(db) == usage_before == {"upload": 1, "apply": 1}
     assert source.reconciles == 1 and source.job_reads == source.reads == 0
     assert source.actions() == ["upload", "apply"]
 

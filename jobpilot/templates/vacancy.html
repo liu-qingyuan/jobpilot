@@ -90,7 +90,7 @@
         <dl id="job-facts">
           <dt>来源</dt><dd>{{ job.platform_name }} · {{ job.company }}</dd>
           {% if is_live %}
-            <dt>平台连接</dt><dd>已接入（登录与最终提交由命令行完成）</dd>
+            <dt>平台连接</dt><dd>已接入（可从岗位页或命令行发起投递）</dd>
           {% else %}
             <dt>平台状态示例</dt><dd>{{ job.connection_example }}</dd>
           {% endif %}

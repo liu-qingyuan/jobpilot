@@ -123,9 +123,7 @@ class Review:
 
 
 class DeliverySource(Protocol):
-    """observe 返回同岗事实。allow_submit 控制是否进入申请占位。"""
-
-    allow_submit: bool
+    """observe 返回同岗事实。"""
 
     def read_job(self) -> Job:
         """Read the vacancy details without entering the application flow."""
@@ -601,6 +599,11 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
         if reconcile_attempt is not None or state["needs_verification"]:
             raise _Stopped("仅对账" if reconcile_attempt is not None else "已有未取证占位")
 
+        upload = state["evidence"].get("upload")
+        if upload is None:
+            ledger.require_authorization(conn, platform=platform, action="upload", now=now)
+        ledger.require_authorization(conn, platform=platform, action="apply", now=now)
+
         evaluating_gate = True
         try:
             if ai_provider is None:
@@ -695,12 +698,12 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
                                    review.other_filenames):
                 raise _Stopped("复核页文件不匹配")
 
-        upload = state["evidence"].get("upload")
         if existing_document is not None:
             _, reason = _library_document(first.options, filename, existing_document)
             if reason:
                 raise _Stopped(reason)
         if upload is None:
+            ledger.require_authorization(conn, platform=platform, action="apply", now=now)
             current, data = claim_and_verify("upload")
             before = [dict(option) for option in current.options]
             if existing_document is None:
@@ -739,7 +742,7 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
             if selected != upload["platform_ref"]:
                 raise _Stopped("未选中已取证文档")
 
-            if refresh_questionnaire is not None or not source.allow_submit:
+            if refresh_questionnaire is not None:
                 try:
                     verify_existing_review(upload)
                 except QuestionnaireChanged as exc:
@@ -747,9 +750,6 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
                                            questions=original_schema or original_questions) from exc
 
         judge = "judge_submit"
-        if not source.allow_submit:
-            raise _Stopped("已到复核页，等待提交批准")
-
         claim_and_verify("apply")
         verify_existing_review(upload)
         source.submit()
@@ -787,6 +787,11 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
             source, platform_job_id, filename, existing_document, current["evidence"],
             judge, last_url, trigger, details, db_path, attempt_id, claims,
         )
+        if isinstance(exc, ledger.AuthorizationUnavailable) and outcome == "failed":
+            if claims:
+                reason = f"{reason}。{trigger}"
+            else:
+                detail["source"] = "authorization"
         if not claims and previous is not None:
             detail["observed"].update(reconcile_attempt_reason=previous["reason"],
                                       reconcile_attempt_evidence_path=(previous["detail"] or {}).get("evidence_path"))

@@ -3,8 +3,9 @@
 import json
 import os
 import sys
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 from jobpilot import jobsdb_apply, jobsdb_live, ledger, storage
 from jobpilot.ai_provider import AIConfig
@@ -15,6 +16,25 @@ URL = "https://hk.jobsdb.com/job/" + JOB
 FILE = "sample.pdf"
 KEY = dict(platform="jobsdb", platform_job_id=JOB)
 ANSWERS = {"测试问题": "甲"}
+APPLY_CLAIM_STOP = "测试停在申请占位前"
+
+
+def authorize_delivery(db):
+    for action in ("upload", "apply"):
+        ledger.set_authorization(db, platform="jobsdb", action=action, max_outbound=1, expires_at=4102444800)
+
+
+@contextmanager
+def stop_before_apply_claim():
+    claim_step = ledger.claim_step
+
+    def claim_upload_only(conn, *, step, **kwargs):
+        if step == "apply":
+            raise jobsdb_apply.DeliveryStopped(APPLY_CLAIM_STOP)
+        return claim_step(conn, step=step, **kwargs)
+
+    with patch.object(ledger, "claim_step", claim_upload_only):
+        yield
 
 
 def write_ai_config(directory, *, threshold=70):
@@ -48,8 +68,6 @@ class FakeAI:
 
 
 class Source:
-    allow_submit = True
-
     def __enter__(self):
         return self
 

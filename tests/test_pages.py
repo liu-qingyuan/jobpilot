@@ -17,6 +17,7 @@ import pytest
 
 from apply_worker import ANSWERS, FILE, JOB, FakeAI, Source, fake_codex, write_ai_config
 from jobpilot import create_app, jobsdb_apply, jobsdb_apply_cli, jobsdb_delivery, jobsdb_live, ledger, storage
+from test_jobsdb_delivery import JD as FORM_JD, JOB as FORM_JOB, URL as FORM_URL, submitting_browser
 
 
 class PageParser(HTMLParser):
@@ -1318,7 +1319,7 @@ def test_jobsdb_live_and_sample_counts_are_derived_from_aliases(client, sample_d
     assert visible_text(listing.find(".//div[@class='job-groups']/p")) == "4 个岗位（1 真实 · 3 样本）"
     detail = page(client, live_job)
     assert detail.find(".//section[@aria-label='岗位说明（摘要）']") is not None
-    assert detail_facts(detail)["平台连接"] == "已接入（登录与最终提交由命令行完成）"
+    assert detail_facts(detail)["平台连接"] == "已接入（可从岗位页或命令行发起投递）"
 
 
 def test_jobsdb_submission_updates_the_row_and_timeline_from_evidence(client, sample_data, live_job):
@@ -1410,8 +1411,8 @@ def test_jobsdb_pending_claims_appear_first_in_inbox_and_override_the_upload_bad
         sample_tickets = tickets
         assert visible_text(reminder) == "有 3 件事等你处理"
         badge = ("已上传", "badge waiting")
-        next_step = "简历已上传，等待提交批准。"
-        timeline = ("已上传", "等待提交批准。", "past")
+        next_step = "简历已上传，申请尚未提交。"
+        timeline = ("已上传", "申请尚未提交。", "past")
     assert [ticket.get("id") for ticket in sample_tickets] == samples
 
     detail = page(client, live_job)
@@ -1481,7 +1482,8 @@ def materials(data_dir, sample_data, monkeypatch):
 ])
 def test_writes_require_csrf_and_local_origin(client, app, sample_data, materials, monkeypatch,
                                               path, suffix, csrf, headers):
-    monkeypatch.setattr(jobsdb_delivery, "JobsDBSource", lambda *_: materials)
+    source_factory = Mock(return_value=materials)
+    monkeypatch.setattr(jobsdb_delivery, "JobsDBSource", source_factory)
     payload = dict(AUTH)
     if csrf != "missing":
         payload["csrf_token"] = "invalid" if csrf == "wrong" else token(client, path)
@@ -1490,6 +1492,7 @@ def test_writes_require_csrf_and_local_origin(client, app, sample_data, material
     before = snapshot(sample_data)
     response = client.post(path + suffix, data=payload, headers=headers)
     assert response.status_code == 403
+    source_factory.assert_not_called()
     assert snapshot(sample_data) == before and materials.actions() == [] and materials.reads == 0
 
 
@@ -1515,18 +1518,72 @@ def post_delivery(client):
                        headers={"Origin": "http://localhost"})
 
 
-def test_delivery_and_reopen(client, sample_data, materials, monkeypatch):
-    monkeypatch.setattr(jobsdb_delivery, "JobsDBSource", lambda *_: materials)
+@pytest.fixture
+def vacancy_delivery_browser(sample_data, materials, submitting_browser):
+    sample_data.execute("UPDATE vacancy_alias SET platform_job_id=? WHERE id='jobsdb-cedar'", (FORM_JOB,))
+    sample_data.execute("INSERT INTO jobsdb_description VALUES ('jobsdb-cedar', ?)", (FORM_JD,))
+    return submitting_browser
+
+
+def test_delivery_and_reopen(client, sample_data, vacancy_delivery_browser):
+    browser, form = vacancy_delivery_browser
     response = post_delivery(client)
     assert response.status_code == 200
-    for value in ("SUBMITTED", "已上传（平台编号 doc1）", "已提交（平台凭据", "已送达"):
-        assert value in response.get_data(as_text=True)
+    html = response.get_data(as_text=True)
+    for value in ("SUBMITTED", "已上传（平台编号 new）", f"已提交（平台凭据 {FORM_URL}/apply/success）", "已送达"):
+        assert value in html
     assessment = page(client, VACANCY).find(".//section[@aria-label='最近一次门控评审']")
     assert "85 / 100" in visible_text(assessment)
     before = snapshot(sample_data)
     repeated = post_delivery(client).get_data(as_text=True)
     assert "SKIPPED" in repeated and "已提交" in repeated
-    assert materials.actions() == ["upload", "apply"] and snapshot(sample_data) == before
+    browser.start.assert_called_once_with()
+    assert form.actions.count("upload") == form.actions.count("submit") == 1
+    assert snapshot(sample_data) == before
+
+
+@pytest.mark.parametrize("record", ["delivered", "apply-evidence"])
+def test_delivered_vacancy_skips_when_delivery_config_is_missing(
+        client, data_dir, sample_data, vacancy_delivery_browser, record):
+    browser, form = vacancy_delivery_browser
+    initial = post_delivery(client)
+    assert initial.status_code == 200 and "SUBMITTED" in initial.get_data(as_text=True)
+
+    (data_dir / "delivery.json").unlink()
+    if record == "apply-evidence":
+        sample_data.execute("DELETE FROM delivery_attempt WHERE platform='jobsdb' AND platform_job_id=?", (FORM_JOB,))
+    else:
+        sample_data.execute("DELETE FROM claim WHERE platform='jobsdb' AND platform_job_id=? AND step='apply'",
+                            (FORM_JOB,))
+    before = snapshot(sample_data)
+    repeated = post_delivery(client)
+
+    assert repeated.status_code == 200
+    assert "SKIPPED 已提交" in repeated.get_data(as_text=True)
+    browser.start.assert_called_once_with()
+    assert form.actions.count("upload") == form.actions.count("submit") == 1
+    assert snapshot(sample_data) == before
+
+
+@pytest.mark.parametrize("action", ["upload", "apply"])
+def test_vacancy_delivery_shows_unavailable_authorization_in_vacancy_and_inbox(
+        client, sample_data, vacancy_delivery_browser, action):
+    browser, form = vacancy_delivery_browser
+    ledger.set_authorization(sample_data, platform="jobsdb", action=action, max_outbound=0, expires_at=4102444800)
+    before = snapshot(sample_data)
+
+    response = post_delivery(client)
+
+    assert response.status_code == 200
+    assert snapshot(sample_data) == before
+    browser.start.assert_not_called()
+    assert form.actions == [] and form.payload is None
+    reason = f"{action} 授权不可用（未配置、已用尽或已过期）"
+    assert f"STOPPED {reason}" in response.get_data(as_text=True)
+    assert reason in visible_text(page(client, VACANCY).find(".//aside[@class='panel next-step']/p"))
+    attempt_id = sample_data.execute("SELECT id FROM delivery_attempt WHERE platform_job_id=?", (FORM_JOB,)).fetchone()[0]
+    pending = page(client, "/inbox").find(f".//article[@id='jobsdb-attempt-{attempt_id}']")
+    assert reason in visible_text(pending)
 
 
 def test_unknown_claim_and_lock(client, data_dir, sample_data, materials, monkeypatch):

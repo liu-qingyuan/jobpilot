@@ -10,7 +10,7 @@ import pytest
 from patchright.sync_api import TimeoutError as PatchrightTimeout
 from playwright.sync_api import TimeoutError as BrowserTimeout
 
-from apply_worker import FakeAI, write_ai_config
+from apply_worker import APPLY_CLAIM_STOP, FakeAI, authorize_delivery, stop_before_apply_claim, write_ai_config
 from jobpilot import create_app, delivery_materials, jobsdb_apply_cli as cli, jobsdb_delivery as live, ledger, storage
 from jobpilot.ai_provider import CodexTimeout
 from jobpilot.jobsdb_apply import run_delivery
@@ -160,6 +160,35 @@ class Form:
             raise BrowserTimeout('no change')
 
 
+class SubmittableForm(Form):
+    def get_by_role(self, role, *, name, **kwargs):
+        if role == 'button' and name != live.FINAL and hasattr(name, 'fullmatch') and name.fullmatch('Submit application'):
+            return Mock(click=self.click_submit)
+        return super().get_by_role(role, name=name, **kwargs)
+
+    def click_submit(self):
+        assert self.step == live.REVIEW and self.url == URL + '/apply/review'
+        self.actions.append('submit')
+        self.url = URL + '/apply/success'
+
+    def locator(self, selector):
+        if selector == 'body':
+            assert self.url == URL + '/apply/success'
+            return Mock(inner_text=Mock(return_value='Application submitted'))
+        return super().locator(selector)
+
+
+@pytest.fixture
+def submitting_browser(monkeypatch):
+    form = SubmittableForm()
+    form.on = Mock()
+    form.set_default_timeout = Mock()
+    form.bring_to_front = Mock()
+    browser = Mock(start=Mock(return_value=form))
+    monkeypatch.setattr(live, 'Browser', Mock(return_value=browser))
+    return browser, form
+
+
 @pytest.fixture
 def employer_step(tmp_path, monkeypatch):
     form = Form(question=True)
@@ -247,18 +276,18 @@ class Solver:
         pass
 
 
-def deliver(tmp_path, form, answers=None, browser=None, *, existing_document=None, allow_submit=False,
-            provider=None, reconcile=None, stop_before_submit=True):
+def deliver(tmp_path, form, answers=None, browser=None, *, existing_document=None, provider=None,
+            reconcile=None, stop_at='apply_claim'):
     write_ai_config(tmp_path)
-    with live.JobsDBSource(JOB, tmp_path, browser=browser, allow_submit=allow_submit) as source:
+    with live.JobsDBSource(JOB, tmp_path, browser=browser) as source:
         source.page = form
         source.reconcile = reconcile or (lambda filename, ref: dict(applied=False, material=any(
             d['name'] == filename for d in form.docs), url=URL))
-        if stop_before_submit:
+        if stop_at == 'submit':
             source.submit = Mock(side_effect=live.DeliveryStopped('测试停在提交前'))
-        with closing(ledger.connect_writer(storage.initialize(tmp_path))) as db:
-            for step in ('upload', 'apply'):
-                ledger.set_authorization(db, platform='jobsdb', action=step, max_outbound=1, expires_at=4102444800)
+        delivery_stop = stop_before_apply_claim() if stop_at == 'apply_claim' else nullcontext()
+        with closing(ledger.connect_writer(storage.initialize(tmp_path))) as db, delivery_stop:
+            authorize_delivery(db)
             return run_delivery(db, platform='jobsdb', platform_job_id=JOB, source=source,
                                 filename=CV, resume_bytes=b'checked bytes', answers=answers or {},
                                 existing_document=existing_document, ai_provider=provider or FakeAI())
@@ -353,7 +382,7 @@ def test_ai_answers_select_radio_and_checkbox_in_one_page_batch(tmp_path):
 
     result = deliver(tmp_path, form, provider=provider)
 
-    assert result['reason'] == '已到复核页，等待提交批准'
+    assert result['reason'] == APPLY_CLAIM_STOP
     assert result['claims'] == ['upload'] and form.step == live.REVIEW
     assert form.answer == 'Yes'
     selected = [[c.evaluate.return_value for c in group.all.return_value if c.is_checked()]
@@ -379,7 +408,7 @@ def test_ai_fills_single_line_and_multiline_text_in_one_batch(tmp_path, inline):
 
     result = deliver(tmp_path, form, provider=provider)
 
-    assert result['reason'] == '已到复核页，等待提交批准'
+    assert result['reason'] == APPLY_CLAIM_STOP
     assert result['claims'] == ['upload'] and form.step == live.REVIEW
     assert form.answer == 'Yes'
     assert form.text_writes == [(SHORT_TEXT, short), (LONG_TEXT, long)]
@@ -400,7 +429,7 @@ def test_configured_answers_take_priority_over_ai(tmp_path):
 
     result = deliver(tmp_path, form, {Q: 'No'}, provider=provider)
 
-    assert result['reason'] == '已到复核页，等待提交批准'
+    assert result['reason'] == APPLY_CLAIM_STOP
     assert form.answer == 'No' and form.answer_writes == ['No']
     assert provider.complete.call_count == 2
     payload = loads(provider.complete.call_args.args[0][1]['content'])
@@ -417,7 +446,7 @@ def test_delivery_json_text_answer_takes_priority_over_ai(tmp_path):
 
     result = deliver(tmp_path, form, answers, provider=provider)
 
-    assert result['reason'] == '已到复核页，等待提交批准'
+    assert result['reason'] == APPLY_CLAIM_STOP
     assert form.text_writes == [(SHORT_TEXT, '配置'), (LONG_TEXT, 'Generated\nanswer')]
     payload = loads(provider.complete.call_args.args[0][1]['content'])
     assert [item['label'] for item in payload['items']] == ['Work eligibility?', 'Experience?']
@@ -513,7 +542,7 @@ def test_invalid_ai_text_stops_without_writing_any_control(tmp_path, item_id, va
     answers[item_id] = value
     provider = questionnaire_provider({'answers': answers})
 
-    result = deliver(tmp_path, form, provider=provider, reconcile=reconcile, allow_submit=True)
+    result = deliver(tmp_path, form, provider=provider, reconcile=reconcile)
 
     assert result['reason'] == f'问卷文本无效：{reason}'
     assert_questionnaire_stopped(tmp_path, form, result, reconcile, trace=trace)
@@ -528,7 +557,7 @@ def test_ai_text_readback_mismatch_stops_remaining_writes_before_claim(tmp_path)
     reconcile = Mock(return_value=dict(applied=False, material=True, url=URL))
     provider = questionnaire_provider({'answers': {'1': '新', '2': 'New answer'}})
 
-    result = deliver(tmp_path, form, {Q: 'Yes'}, provider=provider, reconcile=reconcile, allow_submit=True)
+    result = deliver(tmp_path, form, {Q: 'Yes'}, provider=provider, reconcile=reconcile)
 
     form.fill_text.assert_called_once_with(SHORT_TEXT, '新')
     assert form.text_values == {SHORT_TEXT: '改写', LONG_TEXT: 'Previous\nanswer'}
@@ -564,7 +593,7 @@ def test_later_control_change_to_verified_text_stops_the_batch(tmp_path, presele
     reconcile = Mock(return_value=dict(applied=False, material=True, url=URL))
     provider = questionnaire_provider({'answers': {'1': summary, '2': 'Yes', '3': 'New answer'}})
 
-    result = deliver(tmp_path, form, provider=provider, reconcile=reconcile, allow_submit=True)
+    result = deliver(tmp_path, form, provider=provider, reconcile=reconcile)
 
     assert form.text_writes == ([] if preselected else [(SHORT_TEXT, summary)])
     assert form.text_values[SHORT_TEXT] == '改写'
@@ -707,7 +736,7 @@ def test_delivery_uses_continue_with_noninteractive_progress_bar(tmp_path, answe
         assert form.step == 'Employer questions'
     else:
         assert provider.complete.call_count == 1
-        assert result['reason'] == '已到复核页，等待提交批准'
+        assert result['reason'] == APPLY_CLAIM_STOP
         assert result['claims'] == ['upload']
         assert result['evidence']['upload']['platform_ref'] == LIBRARY_ID
         assert form.actions == QUESTIONNAIRE_PREFLIGHT + ['select ' + LIBRARY_ID, 'Continue', 'Continue', 'Continue']
@@ -717,13 +746,13 @@ def test_delivery_uses_continue_with_noninteractive_progress_bar(tmp_path, answe
 @pytest.mark.parametrize('reuse_evidence', [False, True], ids=['at-review', 'at-documents'])
 def test_apply_claim_verifies_questionnaire_without_reopening_it(tmp_path, reuse_evidence):
     if reuse_evidence:
-        dry_run = Form(question=True, review_id=None)
-        dry_run.docs.append(dict(name=CV, value=LIBRARY_ID))
-        assert deliver(tmp_path, dry_run, {Q: 'Yes'}, existing_document=LIBRARY_ID)['reason'] == (
-            '已到复核页，等待提交批准')
+        initial_form = Form(question=True, review_id=None)
+        initial_form.docs.append(dict(name=CV, value=LIBRARY_ID))
+        initial = deliver(tmp_path, initial_form, {Q: 'Yes'}, existing_document=LIBRARY_ID)
+        assert initial['reason'] == APPLY_CLAIM_STOP
     form = Form(question=True, review_id=None)
     form.docs.append(dict(name=CV, value=LIBRARY_ID))
-    result = deliver(tmp_path, form, {Q: 'Yes'}, existing_document=LIBRARY_ID, allow_submit=True)
+    result = deliver(tmp_path, form, {Q: 'Yes'}, existing_document=LIBRARY_ID, stop_at='submit')
     assert result['status'] == 'STOPPED' and result['reason'] == '测试停在提交前'
     assert set(result['claims']) == {'upload', 'apply'}
     assert result['evidence'] == {'upload': {
@@ -865,7 +894,7 @@ def test_inline_text_changed_after_last_readback_stops_before_claim(tmp_path):
 def test_upload_evidence_rerun_stops_before_new_claim_if_text_changes(tmp_path, change_on):
     answers = {Q: 'Yes', SHORT_TEXT: '新', LONG_TEXT: 'Previous\nanswer'}
     initial = deliver(tmp_path, TextForm(), answers)
-    assert initial['reason'] == '已到复核页，等待提交批准' and initial['claims'] == ['upload']
+    assert initial['reason'] == APPLY_CLAIM_STOP and initial['claims'] == ['upload']
 
     form = TextForm()
     form.docs.append(dict(name=CV, value='new'))
@@ -887,7 +916,7 @@ def test_upload_evidence_rerun_stops_before_new_claim_if_text_changes(tmp_path, 
     form.move = move_and_clear_on_reentry
     reconcile = Mock()
 
-    result = deliver(tmp_path, form, answers, reconcile=reconcile, allow_submit=True)
+    result = deliver(tmp_path, form, answers, reconcile=reconcile)
 
     with closing(ledger.connect_writer(storage.initialize(tmp_path))) as db:
         attempt = ledger.status(db, platform='jobsdb', platform_job_id=JOB)['latest_attempt']
@@ -902,23 +931,10 @@ def test_upload_evidence_rerun_stops_before_new_claim_if_text_changes(tmp_path, 
 @pytest.mark.parametrize(('inline', 'reuse_evidence'), [(False, False), (True, False), (False, True)],
                          ids=['separate', 'inline', 'reuse-upload'])
 def test_unchanged_text_questionnaire_reaches_review_and_submits(tmp_path, inline, reuse_evidence, monkeypatch):
-    class SubmittableForm(TextForm):
-        def get_by_role(self, role, *, name, **kwargs):
-            if role == 'button' and name != live.FINAL and hasattr(name, 'fullmatch') and name.fullmatch('Submit application'):
-                return Mock(click=self.click_submit)
-            return super().get_by_role(role, name=name, **kwargs)
+    class SubmittableTextForm(TextForm, SubmittableForm):
+        pass
 
-        def click_submit(self):
-            assert self.step == live.REVIEW and self.url == URL + '/apply/review'
-            self.actions.append('submit')
-            self.url = URL + '/apply/success'
-
-        def locator(self, selector):
-            if selector == 'body':
-                return Mock(inner_text=Mock(return_value='Application submitted'))
-            return super().locator(selector)
-
-    form = SubmittableForm(inline=inline)
+    form = SubmittableTextForm(inline=inline)
     answers = {Q: 'Yes', SHORT_TEXT: '新', LONG_TEXT: 'Previous\nanswer'}
     reconcile = Mock()
     claim = ledger.claim_step
@@ -940,7 +956,7 @@ def test_unchanged_text_questionnaire_reaches_review_and_submits(tmp_path, inlin
 
     monkeypatch.setattr(ledger, 'claim_step', claim_on_expected_page)
 
-    result = deliver(tmp_path, form, answers, reconcile=reconcile, allow_submit=True, stop_before_submit=False)
+    result = deliver(tmp_path, form, answers, reconcile=reconcile, stop_at=None)
 
     assert result['status'] == 'SUBMITTED' and result['attempt']['state'] == 'delivered'
     assert set(result['claims']) == set(result['evidence']) == {'upload', 'apply'}
@@ -1008,7 +1024,7 @@ def test_review_without_radios_uses_document_selection(tmp_path, files, verified
     assert review['filename_count'] == files.count(CV)
     assert result['claims'] == ['upload'] and form.url == URL + '/apply/review'
     if verified:
-        assert result['reason'] == '已到复核页，等待提交批准'
+        assert result['reason'] == APPLY_CLAIM_STOP
         assert result['status'] == 'STOPPED'
         assert review['judge_upload'] == result['evidence']['upload'] == {
             'platform_ref': 'new', 'filename': CV}
@@ -1113,7 +1129,7 @@ def test_challenge_is_solved_before_documents(tmp_path):
     solver = Solver(form)
     form.content = lambda: '<h1>Just a moment...</h1>'
     result = deliver(tmp_path, form, browser=solver)
-    assert result['status'] == 'STOPPED' and result['reason'] == '已到复核页，等待提交批准'
+    assert result['status'] == 'STOPPED' and result['reason'] == APPLY_CLAIM_STOP
     assert result['evidence']['upload']['platform_ref'] == 'new' and solver.calls == 1
 
 
@@ -1159,6 +1175,7 @@ def test_gate_for_unseen_job_visits_only_detail_and_appears_in_inbox(tmp_path):
     provider = FakeAI(score=50, advice=["补充项目经历"])
     write_ai_config(tmp_path)
     with closing(ledger.connect_writer(storage.initialize(tmp_path))) as db:
+        authorize_delivery(db)
         with live.JobsDBSource(JOB, tmp_path) as source:
             source.page = form
             source.reconcile = Mock(side_effect=AssertionError("门控停手进入对账"))
@@ -1191,10 +1208,16 @@ def test_gate_keeps_bound_tab_on_review_when_final_button_is_present(tmp_path):
     form.goto.assert_not_called()
 
 
-def test_gate_for_unseen_job_shows_missing_config_in_inbox_without_browser(tmp_path):
+@pytest.mark.parametrize("have_authorization,reason", [
+    (True, "门控不可用：数据目录缺少 ai.json"),
+    (False, "upload 授权不可用"),
+])
+def test_early_stop_for_unseen_job_shows_reason_in_inbox_without_browser(tmp_path, have_authorization, reason):
     with closing(ledger.connect_writer(storage.initialize(tmp_path))) as db:
+        if have_authorization:
+            authorize_delivery(db)
         with live.JobsDBSource(JOB, tmp_path) as source:
-            source._open = Mock(side_effect=AssertionError("缺少 AI 配置时不得启动浏览器"))
+            source._open = Mock(side_effect=AssertionError("启动了浏览器"))
             result = run_delivery(db, platform="jobsdb", platform_job_id=JOB, source=source,
                                   filename=CV, resume_bytes=b"sample", answers={})
             source._open.assert_not_called()
@@ -1202,4 +1225,4 @@ def test_gate_for_unseen_job_shows_missing_config_in_inbox_without_browser(tmp_p
 
     inbox = create_app(tmp_path).test_client().get("/inbox").get_data(as_text=True)
     assert f"岗位 {JOB}" in inbox
-    assert "门控不可用：数据目录缺少 ai.json" in inbox
+    assert reason in inbox

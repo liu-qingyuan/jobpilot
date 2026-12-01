@@ -9,7 +9,7 @@ from unittest.mock import Mock
 import pytest
 from patchright.sync_api import TimeoutError as PatchrightTimeout
 
-from apply_worker import FILE, JOB, KEY, URL, Source, deliver, write_ai_config
+from apply_worker import FILE, JOB, KEY, URL, Source, authorize_delivery, deliver, write_ai_config
 from jobpilot import jobsdb_apply_cli as cli, ledger, storage
 from test_ledger_migration import snapshot, v6_database
 
@@ -339,6 +339,7 @@ def test_interrupted_form_is_reconciled_before_return(db, tmp_path):
     class Interrupted(Source):
         def observe(self):
             raise KeyboardInterrupt
+    authorize_delivery(db)
     result = deliver(db, Interrupted(tmp_path))
     assert result["status"] == "STOPPED" and result["reason"] == "KeyboardInterrupt"
     attempt, = ledger.attempt_history(db, **KEY)

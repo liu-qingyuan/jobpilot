@@ -133,11 +133,10 @@ def plan_questionnaire(facts, answers, resolve):
 
 
 class JobsDBSource:
-    def __init__(self, platform_job_id, data_dir, *, allow_submit=False, browser=None):
+    def __init__(self, platform_job_id, data_dir, *, browser=None):
         self.number = platform_job_id
         self.detail = f'https://hk.jobsdb.com/job/{platform_job_id}'
         self.data_dir = Path(data_dir)
-        self.allow_submit = allow_submit
         self._browser = browser
         self.page = None
         self._clicked = False
@@ -539,8 +538,8 @@ class JobsDBSource:
         raise DeliveryStopped('未到达复核页')
 
     def submit(self):
-        if not self.allow_submit or self._clicked:
-            raise DeliveryStopped('最终提交未获批准或已执行')
+        if self._clicked:
+            raise DeliveryStopped('最终提交已执行')
         self._guard()
         if self._step() != REVIEW or urlsplit(self.page.url).path.rstrip('/') != f'/job/{self.number}/apply/review':
             raise DeliveryStopped('未到达复核页')

@@ -99,6 +99,18 @@ def set_authorization(conn, *, platform, action, max_outbound, expires_at):
         """, (platform, action, max_outbound, expires_at))
 
 
+def require_authorization(conn, *, platform, action, now=None):
+    """Check authorization without reserving or spending any allowance."""
+    now = int(time.time()) if now is None else now
+    _require_integer(now, "now")
+    authorized = conn.execute("""
+        SELECT 1 FROM authorization WHERE platform = ? AND action = ?
+            AND used_outbound < max_outbound AND expires_at > ?
+    """, (platform, action, now)).fetchone()
+    if authorized is None:
+        raise AuthorizationUnavailable(f"{action} 授权不可用（未配置、已用尽或已过期）")
+
+
 def claim_step(conn, *, platform, platform_job_id, step, material_sha256, now=None):
     """Commit one action right. A rejected call spends nothing."""
     key = _claim_key(platform, platform_job_id, step)
@@ -113,12 +125,7 @@ def claim_step(conn, *, platform, platform_job_id, step, material_sha256, now=No
         if attempt is not None and attempt["material_sha256"] != material_sha256:
             raise MaterialMismatch("Material differs from the existing attempt")
 
-        authorized = conn.execute("""
-            SELECT 1 FROM authorization WHERE platform = ? AND action = ?
-                AND used_outbound < max_outbound AND expires_at > ?
-        """, (platform, step, now)).fetchone()
-        if authorized is None:
-            raise AuthorizationUnavailable("Authorization is missing, exhausted or expired")
+        require_authorization(conn, platform=platform, action=step, now=now)
         if step == "apply":
             upload = conn.execute("""
                 SELECT 1 FROM claim WHERE platform = ? AND platform_job_id = ?

@@ -4,9 +4,10 @@ from contextlib import closing
 
 import pytest
 
-from apply_worker import ANSWERS, FILE, JOB, KEY, URL, FakeAI, Source, deliver, fake_codex, write_ai_config
+from apply_worker import JOB, KEY, URL, FakeAI, Source, authorize_delivery, deliver, fake_codex, write_ai_config
 from jobpilot import ledger, storage
 from jobpilot import jobsdb_apply_cli as cli
+from test_jobsdb_delivery import CV, JOB as FORM_JOB, URL as FORM_URL, submitting_browser
 
 
 @pytest.fixture
@@ -60,6 +61,9 @@ def test_job_and_exit_code(args, job, status, code, monkeypatch, capsys):
 def test_unavailable_browser(args, tmp_path, capsys, monkeypatch):
     write_ai_config(tmp_path)
     fake_codex(monkeypatch)
+    with closing(ledger.connect_writer(storage.initialize(tmp_path))) as conn:
+        authorize_delivery(conn)
+
     def unavailable(self):
         raise RuntimeError("浏览器连接失败")
     monkeypatch.setattr(cli.JobsDBSource, "_open", unavailable)
@@ -89,6 +93,7 @@ def test_reconcile_only_rejects_gate_attempt_before_any_ledger_change(tmp_path, 
     write_ai_config(tmp_path)
     db = storage.initialize(tmp_path)
     with closing(ledger.connect_writer(db)) as conn:
+        authorize_delivery(conn)
         rejected = deliver(conn, source, ai_provider=FakeAI(score=55))["attempt"]
         assert rejected["detail"]["source"] == "job_gate"
         if newer_state is not None:
@@ -112,49 +117,45 @@ def test_configured_library_document_reaches_delivery(args, tmp_path, monkeypatc
     (tmp_path / "delivery.json").write_text(json.dumps({"document": doc}))
     seen = []
     def capture(conn, **kwargs):
-        seen.append((kwargs["existing_document"], kwargs["source"].allow_submit))
+        seen.append(kwargs["existing_document"])
         return {"status": "STOPPED"}
     monkeypatch.setattr(cli, "run_delivery", capture)
     assert cli.main(args + (["--submit"] if submit else [])) == 1
     assert json.loads(capsys.readouterr().out)["status"] == "STOPPED"
-    assert seen == [(doc, submit)]
-    assert seen[0][1] is submit
+    assert seen == [doc]
 
 
-@pytest.mark.parametrize("submit,status,code", [(True, "SUBMITTED", 0), (False, "STOPPED", 1)])
-def test_submit_controls_apply_claim(tmp_path, monkeypatch, capsys, submit, status, code):
+@pytest.mark.parametrize("flag", [[], ["--submit"]], ids=["default", "legacy-alias"])
+def test_cli_submits_once_and_records_evidence(tmp_path, monkeypatch, capsys, submitting_browser, flag):
+    browser, form = submitting_browser
     write_ai_config(tmp_path)
     fake_codex(monkeypatch)
-    resume, answers = tmp_path / FILE, tmp_path / "answers"
+    resume, answers = tmp_path / CV, tmp_path / "answers"
     resume.write_bytes(b"sample")
-    answers.write_text(json.dumps(ANSWERS))
+    answers.write_text("{}")
     db = storage.initialize(tmp_path)
     with closing(ledger.connect_writer(db)) as conn:
         for action in ("upload", "apply"):
             ledger.set_authorization(conn, platform="jobsdb", action=action,
                                      max_outbound=1, expires_at=4102444800)
 
-    def source(job, directory, *, allow_submit=False):
-        assert job == JOB and directory == tmp_path
-        instance = Source(directory)
-        instance.allow_submit = allow_submit
-        return instance
-
-    monkeypatch.setattr(cli, "JobsDBSource", source)
-    argv = ["--data-dir", str(tmp_path), "--job", JOB, "--resume", str(resume),
-            "--answers", str(answers)]
-    assert cli.main(argv + (["--submit"] if submit else [])) == code
+    argv = ["--data-dir", str(tmp_path), "--job", FORM_JOB]
+    code = cli.main(argv + ["--resume", str(resume), "--answers", str(answers)] + flag)
     result = json.loads(capsys.readouterr().out)
-    assert result["status"] == status
+    assert (code, result["status"]) == (0, "SUBMITTED"), result
+    assert set(result["claims"]) == {"upload", "apply"}
     with closing(ledger.connect_writer(db)) as conn:
-        state = ledger.status(conn, **KEY, include_claims=True)
-        assert ("apply" in state["claims"]) is submit
-        assert state["evidence"] == result["evidence"]
-        assert state["evidence"]["upload"]["platform_ref"] == "doc1"
-        if submit:
-            assert state["evidence"]["apply"]["platform_ref"] == URL + "/apply"
-        else:
-            assert "apply" not in state["evidence"]
+        before = ledger.status(conn, platform="jobsdb", platform_job_id=FORM_JOB)
+        assert before["evidence"] == result["evidence"]
+        assert before["evidence"]["upload"]["platform_ref"] == "new"
+        assert before["evidence"]["apply"]["platform_ref"] == FORM_URL + "/apply/success"
         assert dict(conn.execute("SELECT action, used_outbound FROM authorization")) == {
-            "upload": 1, "apply": int(submit)}
-    assert Source(tmp_path).actions() == (["upload", "apply"] if submit else ["upload"])
+            "upload": 1, "apply": 1}
+
+    assert cli.main(argv + flag) == 0
+    repeated = json.loads(capsys.readouterr().out)
+    assert repeated["status"] == "SKIPPED" and repeated["evidence"] == result["evidence"]
+    browser.start.assert_called_once_with()
+    assert form.actions.count("upload") == form.actions.count("submit") == 1
+    with closing(ledger.connect_writer(db)) as conn:
+        assert ledger.status(conn, platform="jobsdb", platform_job_id=FORM_JOB) == before
