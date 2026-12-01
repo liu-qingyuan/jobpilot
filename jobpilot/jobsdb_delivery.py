@@ -13,7 +13,7 @@ from urllib.parse import urljoin, urlsplit
 from patchright.sync_api import TimeoutError as PatchrightTimeout
 from playwright.sync_api import TimeoutError as BrowserTimeout
 
-from .job_answer import AnswerItem
+from .job_answer import DEFAULT_TEXT_MAX_LENGTH, AnswerItem, validate_text_answer
 from .jobsdb_apply import DeliveryStopped, Facts, Review, job_id, read_resume
 from .jobsdb_live import CHALLENGE, LOGIN, Job, Page
 from .jobsdb_stealth import Browser
@@ -25,6 +25,7 @@ WAIT_FORM_SECONDS = 30
 DOC = 'input[type="radio"]:is([name="document-select"],[name^="document-select-"])'
 FILE = 'input[type="file"]#resume-fileFile'
 QUESTIONS = '[name^="questionnaire."]'
+TEXT_CONTROLS = ('text', 'search', 'tel', 'url', 'email', 'textarea')
 STEPS = 'nav[aria-label="Progress bar"]'
 FINAL = re.compile(r'^(?:submit(?: application)?|apply(?: now)?|提交(?:申请|申請)?|确认申请|確認申請)[\s\u2060]*$', re.I)
 CONTINUE = re.compile(r'^(?:Continue|Next)[\s\u2060]*$', re.I)
@@ -35,12 +36,16 @@ REVIEW = 'Review and submit'
 EMPLOYER = re.compile(r'^(?:Employer questions|Answer employer questions|Role requirements)$', re.I)
 
 
+class QuestionnaireChanged(DeliveryStopped):
+    pass
+
+
 def _label(control):
     return control.evaluate("(e) => e.labels?.[0]?.innerText.trim() || ''")
 
 
 def _schema(page):
-    """Return page question names, exact option labels, and actual selections."""
+    """Return questionnaire structure and current control values."""
     schema, selections = {}, {}
     controls = page.locator(QUESTIONS)
     names = controls.evaluate_all('(es) => [...new Set(es.map(e => e.name))]')
@@ -48,15 +53,30 @@ def _schema(page):
         group = page.locator('[name=' + json.dumps(name) + ']')
         first = group.first
         kind = first.evaluate("e => e.type")
-        title = first.evaluate("""e => {
+        is_text = kind in TEXT_CONTROLS
+        title = first.evaluate("""(e, isText) => {
             const legend = e.closest('fieldset')?.querySelector('legend');
             const labelled = (e.getAttribute('aria-labelledby') || '').split(/\\s+/)
                 .map(id => document.getElementById(id)?.innerText).filter(Boolean).join(' ');
-            if (legend?.innerText || labelled) return (legend?.innerText || labelled).trim();
+            if (!isText && (legend?.innerText || labelled)) return (legend?.innerText || labelled).trim();
             const label = e.labels?.[0]?.cloneNode(true);
+            if (isText) {
+                label?.querySelector('textarea')?.remove();
+                return labelled.trim() || e.getAttribute('aria-label')?.trim() ||
+                    label?.textContent.trim() || legend?.innerText.trim() || '';
+            }
             label?.querySelectorAll('select').forEach(s => s.remove());
             return e.tagName === 'SELECT' ? label?.textContent.trim() : '';
-        }""")
+        }""", is_text)
+        if is_text and group.count() == 1:
+            if not title:
+                raise DeliveryStopped('问卷问题名不完整：' + name)
+            limit = first.evaluate("e => e.maxLength")
+            schema[name] = dict(label=title, type='text', options=[], control_type=kind,
+                                max_length=limit if limit >= 0 else DEFAULT_TEXT_MAX_LENGTH)
+            if value := first.input_value():
+                selections[name] = value
+            continue
         if kind == 'select-one' and group.count() == 1:
             options = first.locator('option').evaluate_all(
                 '(os) => os.filter(o => o.value).map(o => o.label.trim())')
@@ -86,6 +106,9 @@ def plan_questionnaire(facts, answers, resolve):
         kind = question.get("type")
         if name in answers:
             value = answers[name]
+            if kind == "text":
+                planned[name] = validate_text_answer(value, question["label"], question["max_length"])
+                continue
             multi = isinstance(value, list)
             labels = value if multi else [value]
             if (not labels or any(label not in choices for label in labels)
@@ -93,10 +116,16 @@ def plan_questionnaire(facts, answers, resolve):
                 raise DeliveryStopped("缺少可用的问卷选值")
             planned[name] = [label for label in choices if label in labels] if kind == "checkbox" else value
         else:
-            if kind not in ("select-one", "radio", "checkbox"):
+            if kind not in ("select-one", "radio", "checkbox", "text"):
                 raise DeliveryStopped("缺少可用的问卷选值")
             item_id = str(len(missing) + 1)
-            missing.append((name, AnswerItem(item_id, question["label"], kind, choices)))
+            if kind == "text":
+                item = AnswerItem(item_id, question["label"], kind, choices,
+                                  current_value=facts.selected_answers.get(name, ""),
+                                  max_length=question["max_length"])
+            else:
+                item = AnswerItem(item_id, question["label"], kind, choices)
+            missing.append((name, item))
     if missing:
         resolved = resolve([item for _, item in missing])
         planned.update((name, resolved[item.id]) for name, item in missing)
@@ -281,13 +310,20 @@ class JobsDBSource:
         }))""")
 
     def observe(self):
+        return self._observe(refresh_questions=False)
+
+    def refresh_questionnaire(self):
+        """Recheck an observed questionnaire in the DOM before document actions."""
+        return self._observe(refresh_questions=True)
+
+    def _observe(self, *, refresh_questions):
         if not re.fullmatch('[0-9]+', self.number):
             raise DeliveryStopped('需要 JobsDB 数字岗位编号')
         if self.page is None:
             self._open()
         if not self._jd:
             self._start()
-        else:
+        elif not refresh_questions:
             self._guard()
             self._refresh_jd()
         self._guard()
@@ -296,44 +332,82 @@ class JobsDBSource:
         if (not {DOCUMENTS, REVIEW} <= set(steps) or
                 any(s not in (DOCUMENTS, PROFILE, REVIEW) and not EMPLOYER.fullmatch(s) for s in steps)):
             raise DeliveryStopped('未识别申请步骤')
-        if step == DOCUMENTS:
-            self.page.locator(FILE).wait_for(state='attached')
-            self._observed_documents = self._documents()
-            self._inline = bool(self.page.locator(QUESTIONS).count())
-            if any(EMPLOYER.fullmatch(s) for s in steps):
-                if self._inline:
-                    raise DeliveryStopped('雇主问卷分布在多个步骤，无法核对完整问卷')
-                if not self._separate_questions_observed:
+        if refresh_questions:
+            if self._separate_questions_observed:
+                if step == DOCUMENTS:
+                    self._check_document_questions()
                     self._switch(self.page.get_by_role('button', name=CONTINUE))
-                    step = self._step()
-                    if not EMPLOYER.fullmatch(step):
+                    if not EMPLOYER.fullmatch(self._step()):
                         raise DeliveryStopped('未进入同岗问卷步骤')
+                self._to_documents()
             else:
-                self._separate_questions_observed = False
-                self._schema, self._answers = self._question_facts() if self._inline else ({}, {})
-        # 独立问卷只在首次观察进入，answer 在占位前回读，复核途中再核对实际控件。
-        if EMPLOYER.fullmatch(step):
-            if not self._separate_questions_observed:
-                self._schema, self._answers = self._question_facts()
-                self._separate_questions_observed = True
-        elif step not in (DOCUMENTS, REVIEW):
-            raise DeliveryStopped('未进入选文档或问卷步骤')
+                self._require_documents()
+                self._check_document_questions()
+            self._observed_documents = self._documents()
+        else:
+            if step == DOCUMENTS:
+                self.page.locator(FILE).wait_for(state='attached')
+                self._observed_documents = self._documents()
+                self._inline = bool(self.page.locator(QUESTIONS).count())
+                if any(EMPLOYER.fullmatch(s) for s in steps):
+                    if self._inline:
+                        raise DeliveryStopped('雇主问卷分布在多个步骤，无法核对完整问卷')
+                    if not self._separate_questions_observed:
+                        self._switch(self.page.get_by_role('button', name=CONTINUE))
+                        step = self._step()
+                        if not EMPLOYER.fullmatch(step):
+                            raise DeliveryStopped('未进入同岗问卷步骤')
+                else:
+                    self._separate_questions_observed = False
+                    self._schema, self._answers = self._question_facts() if self._inline else ({}, {})
+            if EMPLOYER.fullmatch(step):
+                if not self._separate_questions_observed:
+                    self._schema, self._answers = self._question_facts()
+                    self._separate_questions_observed = True
+            elif step not in (DOCUMENTS, REVIEW):
+                raise DeliveryStopped('未进入选文档或问卷步骤')
         return Facts(self.page.url, self._jd, {k: q['options'] for k, q in self._schema.items()},
                      self._answers, self._observed_documents, question_schema=self._schema)
 
-    def _check_inline_answers(self):
+    def _check_document_questions(self):
+        steps = self.page.locator(STEPS + ' button').all_inner_texts()
+        separate = any(EMPLOYER.fullmatch(s) for s in steps)
         present = bool(self.page.locator(QUESTIONS).count())
-        if present != self._inline or (present and self._question_facts() != (self._schema, self._answers)):
-            raise DeliveryStopped('选文档页问卷或选值已变化')
+        if separate != self._separate_questions_observed or present != self._inline:
+            raise QuestionnaireChanged('问卷或选值已变化')
+        if present:
+            self._check_answers()
 
-    def _to_documents(self):
-        self._editable()
-        if EMPLOYER.fullmatch(self._step()):
-            self._switch(self.page.get_by_role('button', name=BACK), dom_fallback=False)
+    def _check_answers(self):
+        try:
+            observed = self._question_facts()
+        except (DeliveryStopped, PatchrightTimeout, BrowserTimeout) as exc:
+            raise QuestionnaireChanged('问卷或选值已变化') from exc
+        if observed != (self._schema, self._answers):
+            raise QuestionnaireChanged('问卷或选值已变化')
+
+    def _require_documents(self):
         if self._step() != DOCUMENTS:
             raise DeliveryStopped('未进入选文档步骤')
         self.page.locator(FILE).wait_for(state='attached')
         self._editable()
+
+    def _to_documents(self):
+        self._editable()
+        if not EMPLOYER.fullmatch(self._step()):
+            self._require_documents()
+            return
+
+        self._check_answers()
+        # Reopen after the first two returns. The final return keeps the document
+        # controls usable and checks the questionnaire state visible on that page.
+        for reopen in (True, True, False):
+            self._switch(self.page.get_by_role('button', name=BACK), dom_fallback=False)
+            self._require_documents()
+            self._check_document_questions()
+            if reopen:
+                self._switch(self.page.get_by_role('button', name=CONTINUE))
+                self._check_answers()
 
     def upload(self, filename, content):
         self._to_documents()
@@ -358,7 +432,7 @@ class JobsDBSource:
         if not element.evaluate('(e, selector) => e.matches(selector)', FILE):
             raise DeliveryStopped('文件选择器不属于简历上传控件')
         self._editable()
-        self._check_inline_answers()
+        self._check_document_questions()
         if self._documents() != self._observed_documents:
             raise DeliveryStopped('上传前文档选项已变化')
         before = [d['value'] for d in self._observed_documents]
@@ -390,17 +464,30 @@ class JobsDBSource:
         schema, selected = self._question_facts()
         if (schema, selected) != (self._schema, self._answers):
             raise DeliveryStopped('答题前问卷或选值已变化')
+        text_to_verify = set()
         for name, value in answers.items():
             item = schema[name]
-            multi = item['type'] == 'checkbox'
-            labels = value if isinstance(value, list) else [value]
-            if multi != isinstance(value, list) or not labels or not set(labels) <= set(item['options']):
-                raise DeliveryStopped('问卷选项不匹配：' + name)
+            if item['type'] == 'text':
+                validate_text_answer(value, item['label'], item['max_length'])
+                if selected.get(name) == value:
+                    text_to_verify.add(name)
+        for name, value in answers.items():
+            item = schema[name]
+            kind = item['type']
+            if kind == 'text':
+                text_to_verify.add(name)
+            else:
+                multi = kind == 'checkbox'
+                labels = value if isinstance(value, list) else [value]
+                if multi != isinstance(value, list) or not labels or not set(labels) <= set(item['options']):
+                    raise DeliveryStopped('问卷选项不匹配：' + name)
             if selected.get(name) == value:
                 continue
             group = self.page.locator('[name=' + json.dumps(name) + ']')
             self._editable()
-            if item['type'] == 'select-one':
+            if kind == 'text':
+                group.fill(value)
+            elif kind == 'select-one':
                 group.select_option(label=value)
             else:
                 for control in group.all():
@@ -409,7 +496,7 @@ class JobsDBSource:
                         self._editable()
                         control.set_checked(wanted)
             schema, selected = self._question_facts()
-            if schema != self._schema:
+            if schema != self._schema or any(selected.get(key) != answers[key] for key in text_to_verify):
                 raise DeliveryStopped('答题后问卷或选值已变化')
         self._schema, self._answers = schema, selected
         return selected
@@ -437,15 +524,14 @@ class JobsDBSource:
                     raise DeliveryStopped('提交按钮出现在未识别的步骤')
                 return self._review_documents(filename)
             if step == DOCUMENTS:
-                self._check_inline_answers()
+                self._check_document_questions()
                 cover = self.page.get_by_role('radio', name="Don't include a cover letter", exact=True)
                 if cover.count() == 1:
                     self._editable()
                     cover.check()
                 self._document_selection = self._checked()
             elif EMPLOYER.fullmatch(step):
-                if self._question_facts() != (self._schema, self._answers):
-                    raise DeliveryStopped('问卷或选值已变化')
+                self._check_answers()
             elif step != PROFILE:
                 raise DeliveryStopped('未识别可继续的申请步骤')
             button = self.page.get_by_role('button', name=CONTINUE)

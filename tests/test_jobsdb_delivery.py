@@ -11,7 +11,7 @@ from patchright.sync_api import TimeoutError as PatchrightTimeout
 from playwright.sync_api import TimeoutError as BrowserTimeout
 
 from apply_worker import FakeAI, write_ai_config
-from jobpilot import create_app, jobsdb_apply_cli as cli, jobsdb_delivery as live, ledger, storage
+from jobpilot import create_app, delivery_materials, jobsdb_apply_cli as cli, jobsdb_delivery as live, ledger, storage
 from jobpilot.ai_provider import CodexTimeout
 from jobpilot.jobsdb_apply import run_delivery
 
@@ -22,7 +22,10 @@ JD = ('Sample responsibilities. ' * 10).strip()
 DETAIL = (f'<h1 data-automation="job-detail-title">Engineer</h1>'
           f'<span data-automation="advertiser-name">Company</span><div data-automation="jobAdDetails">{JD}</div>')
 Q = 'questionnaire.q1'
+SHORT_TEXT = 'questionnaire.summary'
+LONG_TEXT = 'questionnaire.experience'
 LIBRARY_ID = '12345678-1234-4321-8765-123456789abc'
+QUESTIONNAIRE_PREFLIGHT = ['Continue', 'Back', 'Continue', 'Back', 'Continue', 'Back']
 
 
 class Form:
@@ -245,13 +248,14 @@ class Solver:
 
 
 def deliver(tmp_path, form, answers=None, browser=None, *, existing_document=None, allow_submit=False,
-            provider=None, reconcile=None):
+            provider=None, reconcile=None, stop_before_submit=True):
     write_ai_config(tmp_path)
     with live.JobsDBSource(JOB, tmp_path, browser=browser, allow_submit=allow_submit) as source:
         source.page = form
         source.reconcile = reconcile or (lambda filename, ref: dict(applied=False, material=any(
             d['name'] == filename for d in form.docs), url=URL))
-        source.submit = Mock(side_effect=live.DeliveryStopped('测试停在提交前'))
+        if stop_before_submit:
+            source.submit = Mock(side_effect=live.DeliveryStopped('测试停在提交前'))
         with closing(ledger.connect_writer(storage.initialize(tmp_path))) as db:
             for step in ('upload', 'apply'):
                 ledger.set_authorization(db, platform='jobsdb', action=step, max_outbound=1, expires_at=4102444800)
@@ -269,7 +273,9 @@ class OptionsForm(Form):
             ('questionnaire.q3', 'checkbox', 'Spoken languages?', ['Cantonese', 'English', 'Mandarin']),
         ):
             group = Mock()
-            group.first.evaluate.side_effect = lambda script, k=kind, t=title: k if script == 'e => e.type' else t
+            group.first.evaluate.side_effect = (
+                lambda script, arg=None, k=kind, t=title: k if script == 'e => e.type' else t
+            )
             group.all.return_value = []
             for label in labels:
                 control = Mock()
@@ -291,6 +297,46 @@ class OptionsForm(Form):
         loc = super().locator(selector)
         if selector == live.QUESTIONS and loc.count.return_value:
             loc.evaluate_all.return_value = [Q, *self.groups]
+        return loc
+
+
+class TextForm(Form):
+    def __init__(self, *, inline=False):
+        super().__init__(question=not inline)
+        self.inline = inline
+        self.question_names = [Q, SHORT_TEXT, LONG_TEXT]
+        self.short_kind = 'text'
+        self.text_values = {SHORT_TEXT: '旧', LONG_TEXT: 'Previous\nanswer'}
+        self.text_writes = []
+
+    def fill_text(self, name, value):
+        self.text_writes.append((name, value))
+        self.text_values[name] = value
+
+    def locator(self, selector):
+        if selector in (f'[name="{SHORT_TEXT}"]', f'[name="{LONG_TEXT}"]'):
+            name = loads(selector.removeprefix('[name=')[:-1])
+            group = Mock()
+            group.count.return_value = 1
+            kind, label, max_length = (
+                (self.short_kind, 'Summary?', 3) if name == SHORT_TEXT else ('textarea', 'Experience?', -1)
+            )
+
+            def evaluate(script, arg=None):
+                if script == 'e => e.type':
+                    return kind
+                if script == 'e => e.maxLength':
+                    return max_length
+                assert 'e.labels' in script and arg is True
+                return label
+
+            group.first.evaluate.side_effect = evaluate
+            group.first.input_value.side_effect = lambda: self.text_values[name]
+            group.fill.side_effect = lambda value: self.fill_text(name, value)
+            return group
+        loc = super().locator(selector)
+        if selector == live.QUESTIONS and loc.count.return_value:
+            loc.evaluate_all.return_value = self.question_names
         return loc
 
 
@@ -324,6 +370,30 @@ def test_ai_answers_select_radio_and_checkbox_in_one_page_batch(tmp_path):
     ])
 
 
+@pytest.mark.parametrize('inline', [False, True], ids=['separate', 'inline'])
+def test_ai_fills_single_line_and_multiline_text_in_one_batch(tmp_path, inline):
+    form = TextForm(inline=inline)
+    short = '一😀'
+    long = '  Northstar Ltd., 2029-04-08\n42 releases.  '
+    provider = questionnaire_provider({'answers': {'1': 'Yes', '2': short, '3': long}})
+
+    result = deliver(tmp_path, form, provider=provider)
+
+    assert result['reason'] == '已到复核页，等待提交批准'
+    assert result['claims'] == ['upload'] and form.step == live.REVIEW
+    assert form.answer == 'Yes'
+    assert form.text_writes == [(SHORT_TEXT, short), (LONG_TEXT, long)]
+    assert form.text_values == {SHORT_TEXT: short, LONG_TEXT: long}
+    assert provider.complete.call_count == 2
+    payload = loads(provider.complete.call_args.args[0][1]['content'])
+    assert payload['items'] == [
+        dict(id='1', label='Work eligibility?', type='select-one', options=['Yes', 'No']),
+        dict(id='2', label='Summary?', type='text', options=[], current_value='旧', max_length=3),
+        dict(id='3', label='Experience?', type='text', options=[],
+             current_value='Previous\nanswer', max_length=2000),
+    ]
+
+
 def test_configured_answers_take_priority_over_ai(tmp_path):
     form = OptionsForm()
     provider = questionnaire_provider({'answers': {'1': 'Hong Kong', '2': ['Cantonese']}})
@@ -335,6 +405,22 @@ def test_configured_answers_take_priority_over_ai(tmp_path):
     assert provider.complete.call_count == 2
     payload = loads(provider.complete.call_args.args[0][1]['content'])
     assert [item['label'] for item in payload['items']] == ['Available location?', 'Spoken languages?']
+
+
+def test_delivery_json_text_answer_takes_priority_over_ai(tmp_path):
+    form = TextForm()
+    resume = tmp_path / CV
+    resume.write_bytes(b'checked bytes')
+    (tmp_path / 'delivery.json').write_text(dumps({'resume': str(resume), 'answers': {SHORT_TEXT: '配置'}}))
+    _, answers, _ = delivery_materials(tmp_path)
+    provider = questionnaire_provider({'answers': {'1': 'Yes', '2': 'Generated\nanswer'}})
+
+    result = deliver(tmp_path, form, answers, provider=provider)
+
+    assert result['reason'] == '已到复核页，等待提交批准'
+    assert form.text_writes == [(SHORT_TEXT, '配置'), (LONG_TEXT, 'Generated\nanswer')]
+    payload = loads(provider.complete.call_args.args[0][1]['content'])
+    assert [item['label'] for item in payload['items']] == ['Work eligibility?', 'Experience?']
 
 
 def test_ai_answer_readback_mismatch_stops_before_upload(tmp_path):
@@ -386,7 +472,7 @@ def test_ai_answer_matching_snapshot_stops_when_selection_changed(tmp_path, inli
     reconcile.assert_not_called()
 
 
-def assert_questionnaire_stopped(tmp_path, form, result, reconcile, *, trace):
+def assert_questionnaire_stopped(tmp_path, form, result, reconcile, *, trace, expected_writes=0):
     with closing(ledger.connect_writer(storage.initialize(tmp_path))) as db:
         stored = ledger.status(db, platform='jobsdb', platform_job_id=JOB)['latest_attempt']
         claims = db.execute('SELECT count(*) FROM claim').fetchone()[0]
@@ -403,13 +489,101 @@ def assert_questionnaire_stopped(tmp_path, form, result, reconcile, *, trace):
     writes = len(form.answer_writes) + sum(
         control.set_checked.call_count
         for group in getattr(form, 'groups', {}).values() for control in group.all.return_value
-    )
-    assert writes == 0
+    ) + len(getattr(form, 'text_writes', ()))
+    assert writes == expected_writes
     reconcile.assert_not_called()
     print(f"{trace}: claim_count={claims}, used_outbound={used}, state={stored['state']}, "
           f"stage={stored['stage']}, reason={stored['reason']}, control_writes={writes}, "
           f"reconcile_reads={reconcile.call_count}, page_reads={[c.args[0] for c in form.goto.call_args_list]}")
     return stored
+
+
+@pytest.mark.parametrize('item_id, value, reason, trace', [
+    ('2', '', '「Summary?」答案为空', '空值停手'),
+    ('2', ' \t\n', '「Summary?」答案为空', '纯空白停手'),
+    ('2', '一一😀', '「Summary?」答案超过 3 个 UTF-16 代码单元', '超长停手'),
+    ('3', 'a' * 2001, '「Experience?」答案超过 2000 个 UTF-16 代码单元', '超过默认上限停手'),
+    ('3', ['No'], '「Experience?」回答形式不符', '非字符串停手'),
+], ids=['empty', 'whitespace', 'too-long', 'over-default', 'not-text'])
+def test_invalid_ai_text_stops_without_writing_any_control(tmp_path, item_id, value, reason, trace):
+    form = TextForm()
+    form.goto = Mock(wraps=form.goto)
+    reconcile = Mock(return_value=dict(applied=False, material=True, url=URL))
+    answers = {'1': 'Yes', '2': '新', '3': 'New answer'}
+    answers[item_id] = value
+    provider = questionnaire_provider({'answers': answers})
+
+    result = deliver(tmp_path, form, provider=provider, reconcile=reconcile, allow_submit=True)
+
+    assert result['reason'] == f'问卷文本无效：{reason}'
+    assert_questionnaire_stopped(tmp_path, form, result, reconcile, trace=trace)
+
+
+def test_ai_text_readback_mismatch_stops_remaining_writes_before_claim(tmp_path):
+    form = TextForm()
+    form.answer = 'Yes'
+    form.goto = Mock(wraps=form.goto)
+    fill = form.fill_text
+    form.fill_text = Mock(side_effect=lambda name, value: fill(name, '改写'))
+    reconcile = Mock(return_value=dict(applied=False, material=True, url=URL))
+    provider = questionnaire_provider({'answers': {'1': '新', '2': 'New answer'}})
+
+    result = deliver(tmp_path, form, {Q: 'Yes'}, provider=provider, reconcile=reconcile, allow_submit=True)
+
+    form.fill_text.assert_called_once_with(SHORT_TEXT, '新')
+    assert form.text_values == {SHORT_TEXT: '改写', LONG_TEXT: 'Previous\nanswer'}
+    assert result['reason'] == '答题后问卷或选值已变化'
+    stored = assert_questionnaire_stopped(tmp_path, form, result, reconcile,
+                                           trace='回读不一致停手', expected_writes=1)
+    assert stored['detail']['questions'][SHORT_TEXT] == dict(
+        label='Summary?', type='text', options=[], control_type='text', max_length=3,
+    )
+    inbox = create_app(tmp_path).test_client().get('/inbox').get_data(as_text=True)
+    assert 'Summary?' in inbox and 'Experience?' in inbox and '<li>Yes</li>' in inbox
+    assert '<li>max_length</li>' not in inbox
+
+
+@pytest.mark.parametrize('preselected', [False, True], ids=['filled', 'preselected'])
+def test_later_control_change_to_verified_text_stops_the_batch(tmp_path, preselected):
+    form = TextForm()
+    form.question_names = [SHORT_TEXT, Q, LONG_TEXT]
+    form.goto = Mock(wraps=form.goto)
+    summary = '旧' if preselected else '新'
+    select, fill = form.select_answer, form.fill_text
+
+    def select_option(label):
+        select(label)
+        form.text_values[SHORT_TEXT] = '改写'
+
+    def fill_text(name, value):
+        fill(name, value)
+        if name == LONG_TEXT:
+            form.text_values[SHORT_TEXT] = summary
+
+    form.select_answer, form.fill_text = select_option, fill_text
+    reconcile = Mock(return_value=dict(applied=False, material=True, url=URL))
+    provider = questionnaire_provider({'answers': {'1': summary, '2': 'Yes', '3': 'New answer'}})
+
+    result = deliver(tmp_path, form, provider=provider, reconcile=reconcile, allow_submit=True)
+
+    assert form.text_writes == ([] if preselected else [(SHORT_TEXT, summary)])
+    assert form.text_values[SHORT_TEXT] == '改写'
+    assert result['reason'] == '答题后问卷或选值已变化'
+    assert_questionnaire_stopped(tmp_path, form, result, reconcile,
+                                 trace='已确认文本变化停手', expected_writes=1 if preselected else 2)
+
+
+def test_text_control_type_change_stops_before_writing(tmp_path):
+    form = TextForm()
+    with live.JobsDBSource(JOB, tmp_path) as source:
+        source.page = form
+        assert source.observe().question_schema[SHORT_TEXT]['type'] == 'text'
+        form.short_kind = 'textarea'
+
+        with pytest.raises(live.DeliveryStopped, match='答题前问卷或选值已变化'):
+            source.answer({Q: 'Yes', SHORT_TEXT: '新', LONG_TEXT: 'New answer'})
+
+    assert form.answer_writes == [] and form.text_writes == []
 
 
 def test_ai_out_of_range_stops_without_writing_any_control(tmp_path):
@@ -536,8 +710,7 @@ def test_delivery_uses_continue_with_noninteractive_progress_bar(tmp_path, answe
         assert result['reason'] == '已到复核页，等待提交批准'
         assert result['claims'] == ['upload']
         assert result['evidence']['upload']['platform_ref'] == LIBRARY_ID
-        assert form.actions == ['Continue', 'Back', 'select ' + LIBRARY_ID,
-                                'Continue', 'Continue', 'Continue']
+        assert form.actions == QUESTIONNAIRE_PREFLIGHT + ['select ' + LIBRARY_ID, 'Continue', 'Continue', 'Continue']
         assert form.answer == 'Yes' and form.url == URL + '/apply/review'
 
 
@@ -555,8 +728,7 @@ def test_apply_claim_verifies_questionnaire_without_reopening_it(tmp_path, reuse
     assert set(result['claims']) == {'upload', 'apply'}
     assert result['evidence'] == {'upload': {
         'platform_ref': LIBRARY_ID, 'filename': CV, 'source': 'platform_library'}}
-    assert form.actions == ['Continue', 'Back', 'select ' + LIBRARY_ID,
-                            'Continue', 'Continue', 'Continue']
+    assert form.actions == QUESTIONNAIRE_PREFLIGHT + ['select ' + LIBRARY_ID, 'Continue', 'Continue', 'Continue']
     assert form.payload is None and form.url == URL + '/apply/review'
 
 
@@ -573,7 +745,211 @@ def test_review_stops_if_answer_is_lost_after_back(tmp_path):
     with pytest.raises(live.DeliveryStopped, match='问卷或选值已变化'):
         source.review(CV)
     assert form.step == 'Employer questions'
-    assert form.actions == ['Continue', 'Back', 'select old', 'Continue']
+    assert form.actions == QUESTIONNAIRE_PREFLIGHT + ['select old', 'Continue']
+
+
+def assert_questionnaire_change_before_claim(tmp_path, result, form, reconcile):
+    with closing(ledger.connect_writer(storage.initialize(tmp_path))) as db:
+        attempt = ledger.status(db, platform='jobsdb', platform_job_id=JOB)['latest_attempt']
+        claims = db.execute('SELECT count(*) FROM claim').fetchone()[0]
+        used = dict(db.execute("SELECT action, used_outbound FROM authorization WHERE platform='jobsdb'"))
+    assert (claims, used, attempt['state'], attempt['stage'], reconcile.call_count) == (
+        0, {'apply': 0, 'upload': 0}, 'failed', 'materials', 0)
+    assert attempt['reason'] == result['reason'] == '问卷或选值已变化'
+    assert result['claims'] == [] and result['evidence'] == {} and form.payload is None
+
+
+def test_separate_text_changed_during_jd_refresh_stops_before_claim(tmp_path):
+    form = TextForm()
+    evaluate = form.evaluate
+
+    def refresh_jd(script, url):
+        if form.text_values[SHORT_TEXT] == '新':
+            form.text_values[SHORT_TEXT] = '改写'
+        return evaluate(script, url)
+
+    form.evaluate = refresh_jd
+    reconcile = Mock(return_value=dict(applied=False, material=True, url=URL))
+
+    result = deliver(tmp_path, form, {Q: 'Yes', SHORT_TEXT: '新', LONG_TEXT: 'Previous\nanswer'}, reconcile=reconcile)
+
+    assert form.text_writes == [(SHORT_TEXT, '新')] and form.text_values[SHORT_TEXT] == '改写'
+    assert_questionnaire_change_before_claim(tmp_path, result, form, reconcile)
+
+
+def test_separate_text_cleared_on_back_stops_before_claim(tmp_path):
+    form = TextForm()
+    move = form.move
+
+    def move_and_clear_on_back(step):
+        if form.step == 'Employer questions' and step == live.DOCUMENTS:
+            form.text_values[SHORT_TEXT] = ''
+        move(step)
+
+    form.move = move_and_clear_on_back
+    reconcile = Mock(return_value=dict(applied=False, material=True, url=URL))
+
+    result = deliver(tmp_path, form, {Q: 'Yes', SHORT_TEXT: '新', LONG_TEXT: 'Previous\nanswer'}, reconcile=reconcile)
+
+    assert form.text_writes == [(SHORT_TEXT, '新')] and form.text_values[SHORT_TEXT] == ''
+    assert_questionnaire_change_before_claim(tmp_path, result, form, reconcile)
+
+
+def test_separate_text_cleared_on_second_back_stops_before_claim(tmp_path):
+    form = TextForm()
+    move = form.move
+
+    def move_and_clear_on_second_back(step):
+        if step == live.DOCUMENTS and form.actions.count('Back') == 2:
+            form.text_values[SHORT_TEXT] = ''
+        move(step)
+
+    form.move = move_and_clear_on_second_back
+    reconcile = Mock(return_value=dict(applied=False, material=True, url=URL))
+    answers = {Q: 'Yes', SHORT_TEXT: '新', LONG_TEXT: 'Previous\nanswer'}
+
+    result = deliver(tmp_path, form, answers, reconcile=reconcile)
+
+    assert form.actions.count('Back') == 2 and form.text_values[SHORT_TEXT] == ''
+    assert_questionnaire_change_before_claim(tmp_path, result, form, reconcile)
+
+
+def test_questionnaire_step_removed_on_last_back_stops_before_claim(tmp_path):
+    form = TextForm()
+    move = form.move
+
+    def move_and_remove_questionnaire(step):
+        if step == live.DOCUMENTS and form.actions.count('Back') == 3:
+            form.steps.remove('Employer questions')
+        move(step)
+
+    form.move = move_and_remove_questionnaire
+    reconcile = Mock()
+    answers = {Q: 'Yes', SHORT_TEXT: '新', LONG_TEXT: 'Previous\nanswer'}
+
+    result = deliver(tmp_path, form, answers, reconcile=reconcile)
+
+    assert form.actions == QUESTIONNAIRE_PREFLIGHT
+    assert_questionnaire_change_before_claim(tmp_path, result, form, reconcile)
+
+
+def test_inline_text_changed_after_last_readback_stops_before_claim(tmp_path):
+    form = TextForm(inline=True)
+    evaluate, locator = form.evaluate, form.locator
+    after_jd_refresh = False
+
+    def refresh_jd(script, url):
+        nonlocal after_jd_refresh
+        after_jd_refresh = form.text_values[SHORT_TEXT] == '新'
+        return evaluate(script, url)
+
+    def locate(selector):
+        control = locator(selector)
+        if after_jd_refresh and selector == f'[name="{LONG_TEXT}"]':
+            # The ordinary read has already captured SHORT_TEXT when it reaches this control.
+            form.text_values[SHORT_TEXT] = '改写'
+        return control
+
+    form.evaluate = refresh_jd
+    form.locator = locate
+    reconcile = Mock()
+    answers = {Q: 'Yes', SHORT_TEXT: '新', LONG_TEXT: 'Previous\nanswer'}
+
+    result = deliver(tmp_path, form, answers, reconcile=reconcile)
+
+    assert form.text_values[SHORT_TEXT] == '改写' and form.actions == []
+    assert_questionnaire_change_before_claim(tmp_path, result, form, reconcile)
+
+
+@pytest.mark.parametrize('change_on', ['jd-refresh', 'second-back', 'after-document-selection'])
+def test_upload_evidence_rerun_stops_before_new_claim_if_text_changes(tmp_path, change_on):
+    answers = {Q: 'Yes', SHORT_TEXT: '新', LONG_TEXT: 'Previous\nanswer'}
+    initial = deliver(tmp_path, TextForm(), answers)
+    assert initial['reason'] == '已到复核页，等待提交批准' and initial['claims'] == ['upload']
+
+    form = TextForm()
+    form.docs.append(dict(name=CV, value='new'))
+    evaluate, move = form.evaluate, form.move
+
+    def refresh_jd(script, url):
+        if change_on == 'jd-refresh' and form.text_values[SHORT_TEXT] == '新':
+            form.text_values[SHORT_TEXT] = '改写'
+        return evaluate(script, url)
+
+    def move_and_clear_on_reentry(step):
+        if ((change_on == 'second-back' and step == live.DOCUMENTS and form.actions.count('Back') == 2)
+                or (change_on == 'after-document-selection' and step == 'Employer questions'
+                    and form.selected == 'new')):
+            form.text_values[SHORT_TEXT] = ''
+        move(step)
+
+    form.evaluate = refresh_jd
+    form.move = move_and_clear_on_reentry
+    reconcile = Mock()
+
+    result = deliver(tmp_path, form, answers, reconcile=reconcile, allow_submit=True)
+
+    with closing(ledger.connect_writer(storage.initialize(tmp_path))) as db:
+        attempt = ledger.status(db, platform='jobsdb', platform_job_id=JOB)['latest_attempt']
+        claims = db.execute('SELECT count(*) FROM claim').fetchone()[0]
+        used = dict(db.execute("SELECT action, used_outbound FROM authorization WHERE platform='jobsdb'"))
+    assert (claims, used, attempt['state'], attempt['stage'], reconcile.call_count) == (
+        1, {'apply': 0, 'upload': 1}, 'failed', 'materials', 0)
+    assert attempt['reason'] == result['reason'] == '问卷或选值已变化'
+    assert result['claims'] == ['upload'] and result['evidence'] == initial['evidence'] and form.payload is None
+
+
+@pytest.mark.parametrize(('inline', 'reuse_evidence'), [(False, False), (True, False), (False, True)],
+                         ids=['separate', 'inline', 'reuse-upload'])
+def test_unchanged_text_questionnaire_reaches_review_and_submits(tmp_path, inline, reuse_evidence, monkeypatch):
+    class SubmittableForm(TextForm):
+        def get_by_role(self, role, *, name, **kwargs):
+            if role == 'button' and name != live.FINAL and hasattr(name, 'fullmatch') and name.fullmatch('Submit application'):
+                return Mock(click=self.click_submit)
+            return super().get_by_role(role, name=name, **kwargs)
+
+        def click_submit(self):
+            assert self.step == live.REVIEW and self.url == URL + '/apply/review'
+            self.actions.append('submit')
+            self.url = URL + '/apply/success'
+
+        def locator(self, selector):
+            if selector == 'body':
+                return Mock(inner_text=Mock(return_value='Application submitted'))
+            return super().locator(selector)
+
+    form = SubmittableForm(inline=inline)
+    answers = {Q: 'Yes', SHORT_TEXT: '新', LONG_TEXT: 'Previous\nanswer'}
+    reconcile = Mock()
+    claim = ledger.claim_step
+    if reuse_evidence:
+        initial = deliver(tmp_path, TextForm(), answers)
+        assert initial['claims'] == ['upload'] and initial['evidence']['upload']['platform_ref'] == 'new'
+        form.docs.append(dict(name=CV, value='new'))
+
+    claimed = []
+
+    def claim_on_expected_page(conn, *, step, **kwargs):
+        claimed.append(step)
+        if step == 'upload':
+            assert form.step == live.DOCUMENTS
+            assert form.actions == ([] if inline else QUESTIONNAIRE_PREFLIGHT)
+        else:
+            assert form.step == live.REVIEW
+        return claim(conn, step=step, **kwargs)
+
+    monkeypatch.setattr(ledger, 'claim_step', claim_on_expected_page)
+
+    result = deliver(tmp_path, form, answers, reconcile=reconcile, allow_submit=True, stop_before_submit=False)
+
+    assert result['status'] == 'SUBMITTED' and result['attempt']['state'] == 'delivered'
+    assert set(result['claims']) == set(result['evidence']) == {'upload', 'apply'}
+    assert claimed == (['apply'] if reuse_evidence else ['upload', 'apply'])
+    assert form.actions.count('Back') == (0 if inline else 3)
+    assert (form.payload is None) == reuse_evidence
+    assert form.actions[-1] == 'submit' and form.actions.count('submit') == 1
+    assert form.url == URL + '/apply/success' and form.text_values[SHORT_TEXT] == '新'
+    assert reconcile.call_count == 0
 
 
 @pytest.mark.parametrize('landing,reason', [
@@ -614,8 +990,8 @@ def test_verified_bytes_new_document_and_review(tmp_path, review_id):
         assert result['evidence']['upload']['platform_ref'] == 'new'
     else:
         assert result['status'] == 'STOPPED' and result['evidence'] == {}
-    assert form.actions == ['Continue', 'Back', 'open chooser', 'upload', 'select new',
-                            'Continue', 'Continue', 'Continue']
+    assert form.actions == QUESTIONNAIRE_PREFLIGHT + ['open chooser', 'upload', 'select new',
+                                                    'Continue', 'Continue', 'Continue']
     assert form.url == URL + '/apply/review'
 
 

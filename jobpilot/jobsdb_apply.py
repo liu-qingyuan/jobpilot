@@ -584,9 +584,9 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
     gate_summary = None
     evaluating_gate = False
 
-    def observe():
+    def observe(read=None):
         nonlocal last_url
-        facts = source.observe()
+        facts = (read or source.observe)()
         last_url = facts.url
         _check_page(facts, platform_job_id)
         return facts
@@ -640,7 +640,9 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
         def same_questions(facts):
             return facts.questions == original_questions and facts.question_schema == original_schema
 
-        from .jobsdb_delivery import plan_questionnaire
+        from .jobsdb_delivery import QuestionnaireChanged, plan_questionnaire
+
+        refresh_questionnaire = getattr(source, 'refresh_questionnaire', None)
 
         try:
             planned = plan_questionnaire(
@@ -653,6 +655,12 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
                 check_reviewed_jd(first, jd)
             if first.selected_answers != planned or not same_questions(first):
                 raise DeliveryStopped("问卷或选值已变化")
+            if refresh_questionnaire is not None:
+                first = observe(refresh_questionnaire)
+                if first.selected_answers != planned or not same_questions(first):
+                    raise DeliveryStopped("问卷或选值已变化")
+        except QuestionnaireChanged as exc:
+            raise _PreClaimStopped("问卷或选值已变化", questions=original_schema or original_questions) from exc
         except (DeliveryStopped, _Stopped, BrowserError, PatchrightError) as exc:
             reason = ("问卷控件写入或回读失败" if isinstance(exc, (BrowserError, PatchrightError))
                       else str(exc) or "问卷停手")
@@ -731,8 +739,12 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
             if selected != upload["platform_ref"]:
                 raise _Stopped("未选中已取证文档")
 
-            if not source.allow_submit:
-                verify_existing_review(upload)
+            if refresh_questionnaire is not None or not source.allow_submit:
+                try:
+                    verify_existing_review(upload)
+                except QuestionnaireChanged as exc:
+                    raise _PreClaimStopped("问卷或选值已变化",
+                                           questions=original_schema or original_questions) from exc
 
         judge = "judge_submit"
         if not source.allow_submit:

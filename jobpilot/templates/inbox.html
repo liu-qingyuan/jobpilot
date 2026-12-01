@@ -22,9 +22,12 @@
             {% for name, question in todo.questions.items() %}
               <li>
                 {{ question.label or name }}
-                <ul>
-                  {% for option in question.options or question %}<li>{{ option }}</li>{% endfor %}
-                </ul>
+                {% set options = question.options if question is mapping else question %}
+                {% if options %}
+                  <ul>
+                    {% for option in options %}<li>{{ option }}</li>{% endfor %}
+                  </ul>
+                {% endif %}
               </li>
             {% endfor %}
           </ul>
