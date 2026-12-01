@@ -1787,7 +1787,8 @@ def test_vacancy_shows_latest_completed_gate_assessment(client, sample_data, liv
                           detail=dict(gate=dict(score=35, advice=["旧建议"])))
     reviewed = ledger.open_attempt(sample_data, **target, material_sha256="ab" * 32, now=2)
     ledger.finish_attempt(sample_data, reviewed, state="failed", stage="materials", reason="门控未通过：缺少执照",
-                          detail=dict(gate=dict(score=62, threshold=70, jd_truncated=True, escalation=None,
+                          detail=dict(gate=dict(score=62, threshold=70, jd_truncated=True, resume_truncated=True,
+                                                escalation=None,
                                                 constraints=[dict(name="叉车执照", status="unsatisfied",
                                                                   evidence="现有资料显示尚未取得")],
                                                 advice=["补充当前执照状态"])))
@@ -1800,5 +1801,6 @@ def test_vacancy_shows_latest_completed_gate_assessment(client, sample_data, liv
     assert assessment is not None
     summary = visible_text(assessment)
     assert "62 / 100" in summary and "JD 已截断" in summary
+    assert "简历正文已截断" in summary
     assert "叉车执照" in summary and "现有资料显示尚未取得" in summary
     assert "补充当前执照状态" in summary and "旧建议" not in summary

@@ -7,7 +7,7 @@ from html.parser import HTMLParser
 from time import monotonic, time
 from xml.etree.ElementTree import TreeBuilder
 
-from . import storage
+from . import jobsdb_chrome, storage
 from .jobsdb_live import BrowserPages, CHALLENGE, LOGIN, VOID, StopRead, chrome_tab
 
 RESUME_URL = "https://hk.jobsdb.com/profile/me/resume"
@@ -150,7 +150,8 @@ async def read_documents(source, wait_seconds):
 
 async def sync_documents(data_dir, wait_seconds):
     path = storage.initialize(data_dir)
-    async with chrome_tab(data_dir) as page:
+    connection = await jobsdb_chrome.endpoint(data_dir)
+    async with chrome_tab(connection) as page:
         keep = False
         source = BrowserPages(page, path.parent / "evidence")
         try:

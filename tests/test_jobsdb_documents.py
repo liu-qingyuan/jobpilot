@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from jobpilot import jobsdb_documents_cli, storage
+from jobpilot import jobsdb_chrome, jobsdb_documents_cli, storage
 from jobpilot.jobsdb_documents import RESUME_URL
 
 FIRST = "11111111-1111-4111-8111-111111111111"
@@ -43,7 +43,7 @@ def browser(monkeypatch):
     pw = MagicMock()
     pw.__aenter__.return_value.chromium.connect_over_cdp = AsyncMock(return_value=MagicMock(contexts=[context]))
     monkeypatch.setattr("playwright.async_api.async_playwright", lambda: pw)
-    monkeypatch.setattr("jobpilot.jobsdb_chrome.endpoint", AsyncMock(return_value="ws://test"))
+    monkeypatch.setattr(jobsdb_chrome, "endpoint", AsyncMock(return_value=jobsdb_chrome.ChromeEndpoint("ws://test")))
     return page
 
 

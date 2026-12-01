@@ -13,7 +13,7 @@ from jobpilot.jobsdb_apply import Facts, Review, run_delivery, run_lock
 
 JOB = "12345678"
 URL = "https://hk.jobsdb.com/job/" + JOB
-FILE = "sample.pdf"
+FILE = "sample.txt"
 KEY = dict(platform="jobsdb", platform_job_id=JOB)
 ANSWERS = {"测试问题": "甲"}
 APPLY_CLAIM_STOP = "测试停在申请占位前"

@@ -7,6 +7,7 @@ import sys
 from contextlib import closing, nullcontext
 from dataclasses import replace
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
 
@@ -214,7 +215,7 @@ def test_interrupted_attempt_recovers_gate_summary(tmp_path, db, monkeypatch, st
     gate_path = tmp_path / "evidence" / str(attempt["id"]) / "gate.json"
     gate = json.loads(gate_path.read_text())
     expected_summary = {key: gate[key] for key in ("threshold", "score", "constraints", "advice",
-                                                   "escalation", "jd_truncated")}
+                                                   "escalation", "jd_truncated", "resume_truncated")}
     if not with_gate:
         gate_path.unlink()
 
@@ -388,6 +389,8 @@ def test_gate_passes_at_configured_threshold_and_persists_assessment(tmp_path, d
     payload = json.loads(provider.messages[0][-1]["content"])
     assert payload["job"] == {"title": "测试岗位", "company": "测试公司"}
     assert payload["jd"] == "合成 JD"
+    assert payload["resume_text"] == "sample" and payload["resume_truncated"] is False
+    assert "公共简历事实优先" in provider.messages[0][0]["content"]
     assert payload["facts"] == [
         dict(key=group, title=title, rows=[dict(label="自订名称", value=f"{title}的原文")])
         for group, title in GROUPS.items()
@@ -468,6 +471,19 @@ def assert_gate_stopped(tmp_path, db, source, result, prefix):
     return gate
 
 
+def test_gate_stops_at_25_without_explicit_qualification_requirements(tmp_path, db):
+    (tmp_path / "ai.json").write_text(json.dumps(dict(provider="codex", model="test-model")))
+    save_gate_job(db, jd="Calibrate marine radar and troubleshoot navigation equipment.")
+    source = Source(tmp_path)
+    provider = FakeAI(score=25, gaps=["缺少雷达校准和导航设备维修经历"])
+
+    result = deliver(db, source, ai_provider=provider)
+
+    gate = assert_gate_stopped(tmp_path, db, source, result, "门控未通过：25 分，低于阈值 70")
+    assert gate["score"] == 25 and gate["threshold"] == 70
+    assert gate["constraints"] == [] and gate["escalation"] is None
+
+
 def test_gate_explicit_uncertainty_escalates(tmp_path, db):
     source = Source(tmp_path)
     save_gate_job(db)
@@ -480,15 +496,89 @@ def test_gate_explicit_uncertainty_escalates(tmp_path, db):
     assert gate["advice"] == ["补上可到岗日期"]
 
 
-def test_gate_invalid_model_json_stops_without_using_partial_assessment(tmp_path, db):
+def test_gate_extracts_docx_body_from_document_xml(tmp_path, db):
+    resume = tmp_path / "sample.docx"
+    with ZipFile(resume, "w") as archive:
+        archive.writestr("[Content_Types].xml", """\
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Override PartName="/word/document.xml"
+            ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>""")
+        archive.writestr("_rels/.rels", """\
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Target="word/document.xml"
+                Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"/>
+</Relationships>""")
+        archive.writestr("word/document.xml", """<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>三年</w:t></w:r><w:r><w:t>项目经验</w:t></w:r></w:p>
+    <w:tbl><w:tr><w:tc><w:p><w:r><w:t>负责数据迁移</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+  </w:body>
+</w:document>""")
+    save_gate_job(db)
+    provider = FakeAI(score=50)
+
+    result = run_delivery(db, **KEY, filename=resume.name, resume_bytes=resume.read_bytes,
+                          source=Source(tmp_path), answers={}, ai_provider=provider)
+
+    assert result["reason"].startswith("门控未通过：50 分")
+    payload = json.loads(provider.messages[0][-1]["content"])
+    assert payload["resume_text"] == "三年项目经验\n负责数据迁移"
+    assert "resume_text" not in result["attempt"]["detail"]["gate"]
+
+
+@pytest.mark.parametrize("suffix", [".txt", ".MD"])
+def test_gate_extracts_utf8_plain_text_resume(tmp_path, db, suffix):
+    resume = tmp_path / ("sample" + suffix)
+    body = "# 工作经历\n负责数据迁移"
+    resume.write_text(body, encoding="utf-8-sig")
+    save_gate_job(db)
+    provider = FakeAI(score=50)
+
+    result = run_delivery(db, **KEY, filename=resume.name, resume_bytes=resume.read_bytes,
+                          source=Source(tmp_path), answers={}, ai_provider=provider)
+
+    assert result["reason"].startswith("门控未通过：50 分")
+    payload = json.loads(provider.messages[0][-1]["content"])
+    assert payload["resume_text"] == body
+
+
+@pytest.mark.parametrize("filename,content,diagnostic", [
+    ("sample.pdf", b"%PDF-1.7", "PDF 简历正文无法抽取"),
+    ("broken.docx", b"not a ZIP archive", "DOCX 简历正文无法抽取"),
+    ("broken.txt", b"\xff", "TXT/MD 简历正文无法抽取"),
+], ids=["pdf", "corrupt-docx", "invalid-utf8"])
+def test_gate_escalates_when_resume_body_is_unreadable(tmp_path, db, filename, content, diagnostic):
+    source = Source(tmp_path)
+    provider = FakeAI(score=20, constraints=[dict(name="经验", status="unsatisfied", evidence="事实未记录")])
+
+    result = run_delivery(db, **KEY, filename=filename, resume_bytes=content,
+                          source=source, answers={}, ai_provider=provider)
+
+    prefix = "简历正文无法读取，无法核验经历类硬约束"
+    gate = assert_gate_stopped(tmp_path, db, source, result, "AI 升级：" + prefix)
+    assert gate["escalation"].startswith(prefix) and diagnostic in gate["escalation"]
+    assert provider.messages == [] and "score" not in gate and "constraints" not in gate
+
+
+@pytest.mark.parametrize("response,diagnostic", [
+    ('{"score": 100, "constraints": [', "模型回复不是有效的 JSON"),
+    (json.dumps(dict(score=100, constraints=[dict(name="经验", status="unknown", evidence="未知")],
+                     gaps=[], evidence=[], advice=[], escalation=None)), "硬约束缺少有效名称、状态或证据"),
+], ids=["invalid-json", "invalid-constraint"])
+def test_gate_retries_invalid_model_output_once_then_escalates(tmp_path, db, response, diagnostic):
     source = Source(tmp_path)
     save_gate_job(db)
     provider = FakeAI()
-    provider.response = '{"score": 100, "constraints": ['
+    provider.response = response
 
     result = deliver(db, source, ai_provider=provider)
 
-    gate = assert_gate_stopped(tmp_path, db, source, result, "门控不可用：评审失败")
+    gate = assert_gate_stopped(tmp_path, db, source, result, "AI 升级：")
+    assert len(provider.messages) == 2
+    assert "重试一次" in gate["escalation"] and diagnostic in gate["escalation"]
     assert "score" not in gate and provider.response not in json.dumps(gate)
 
 

@@ -4,7 +4,15 @@
 
 投递在建立 attempt 后做一次门控。门控优先使用本地采集的完整 JD。缺少本地全文时，通过来源只读岗位详情，保存为本地岗位供待处理与详情页使用。门控通过后，投递流程核对使用的 JD 与受评 JD 一致，再继续使用现有的问卷选值与授权。已送达的普通投递直接跳过，已有无证据占位走只读核对。`--reconcile-only` 遇到门控停手记录时，在恢复或创建 attempt 之前返回入口错误。 [Ticket #18](https://github.com/liu-qingyuan/jobpilot/issues/18)
 
-门控模块向 Codex provider 发送标题、公司、最多 12,000 字符的 JD 和六组公共简历事实。硬约束名称由模型从输入推导。结构化结果使用逐项 `satisfied` / `unsatisfied` 和一个可空的升级原因。任一项未满足优先拒绝，其次处理明确升级，最后比较分数和 `ai.json` 的阈值。省略 `threshold` 时门控使用 70。
+门控模块向 Codex provider 发送岗位标题、公司、JD、六组公共简历事实和本次选用的简历正文。以公共简历事实为先，正文补充工作经历、项目、职责及日期等证据。JD 和正文各取前 12,000 字符，各自在评审输入和结果中标记是否截断。正文沿用 JD 的字符预算，给多段经历留出空间，并将两段长文本的总输入限制在 24,000 字符以内。
+
+正文提取复用本次投递已读取的简历字节。`.docx` 用标准库读取 `word/document.xml` 的正文，`.txt` 和 `.md` 按 UTF-8 读取，可带 BOM。PDF、其他不支持的格式、损坏文件和无正文文本的文件直接触发 AI 升级，停因包含「简历正文无法读取，无法核验经历类硬约束」。此时跳过岗位详情读取和模型调用。
+
+模型只从 JD 原文明示的强制要求识别硬约束。语言、执照、签证和年限等以原文为准，不从岗位类型、公司所在地区或行业惯例推断。并列职级、二选一资格和范围式要求各合为一条约束，采用候选人可满足的最低档，例如 `1–3 years` 取 1 年。每条约束的 `evidence` 引用对应的 JD 原文短语，有备选档时注明所采用的档次。
+
+结构化结果使用逐项 `satisfied` / `unsatisfied` 和一个可空的升级原因。某项明确硬约束缺少候选人证据而无法判断时，模型在升级原因写明约束、JD 原文短语和原因。JD 没有明确资格要求时，`constraints` 为空，仅按职责与候选人经历的相关性评分，缺少资格要求本身不触发升级。任何有证据的未满足项优先拒绝，其次处理明确升级，最后比较分数和 `ai.json` 的阈值。省略 `threshold` 时门控使用 70。
+
+模型回复如果 JSON 无法解析，或未通过字段、类型、取值等结构校验，门控携带校验原因，以相同输入重试一次，最多两次调用。第二次校验通过时使用该评审。第二次仍不合法时按 AI 升级停手，记录校验原因。Provider 调用错误仍按门控不可用处理。
 
 门控停手直接结束 attempt，状态为 `failed/materials`。门控以独占方式创建 `evidence/<attempt_id>/gate.json`，保存完整评审或错误诊断。停手的账本详情保留可用评审和停因，通过的账本详情内联摘要。中断恢复从同一份证据读取摘要。证据路径冲突或写入失败时，账本保存可用评审和写入错误。门控在取得岗位详情前停下时，待处理按 JobsDB 岗位编号显示停因。JD 与评审输入不一致时，需要更新本地岗位资料再发起。
 
@@ -27,7 +35,8 @@ flowchart LR
 flowchart LR
     Entry["CLI 或岗位页"] --> Run["run_delivery"]
     Run --> Ledger["ledger"]
-    Run -->|读资料或保存新岗位| Local["本地完整 JD 与公共简历"]
+    Run -->|读资料或保存新岗位| Local["本地完整 JD 与公共简历事实"]
+    Run -->|提取正文| Resume["本次选用的简历文件"]
     Run -->|缺少全文时读详情| Source["JobsDBSource"]
     Run --> Gate["job_gate.review"]
     Gate --> Provider["CodexProvider"]
@@ -73,16 +82,23 @@ sequenceDiagram
     participant Provider as CodexProvider
     Entry->>Run: 发起投递
     Run->>Ledger: open_attempt
-    Run->>Run: 加载 AI 配置及本地 JD
-    opt AI 配置有效且本地缺少全文
-        Run->>Source: 只读岗位详情
-        Run->>Run: 存入本地岗位与完整 JD
-    end
-    opt 取得评审输入
-        Run->>Gate: 岗位信息，JD，六组事实
+    Run->>Run: 授权预检通过后提取简历正文
+    alt 正文无法读取
+        Run->>Run: 记录 AI 升级原因
+    else 正文可读取
+        Run->>Run: 加载 AI 配置及本地 JD
+        opt AI 配置有效且本地缺少全文
+            Run->>Source: 只读岗位详情
+            Run->>Run: 存入本地岗位与完整 JD
+        end
+        Run->>Gate: 岗位信息，JD，六组事实，简历正文
         Gate->>Provider: complete
         Provider-->>Gate: 模型文本或错误
-        Gate-->>Run: 已校验评审或错误
+        opt 回复格式校验失败
+            Gate->>Provider: 携带校验原因重试一次
+            Provider-->>Gate: 模型文本或错误
+        end
+        Gate-->>Run: 已校验评审、AI 升级或错误
     end
     Run->>Run: 保存 gate.json
     alt 门控拒绝、升级或不可用
@@ -192,7 +208,7 @@ classDiagram
     class Facts
     class JobGate {
         <<module>>
-        +review(job, jd, facts, provider) GateReview
+        +review(job, jd, facts, resume_text, provider) GateReview
     }
     class GateReview {
         +score
@@ -202,6 +218,7 @@ classDiagram
         +advice
         +escalation
         +jd_truncated
+        +resume_truncated
     }
     class GateConstraint {
         +name

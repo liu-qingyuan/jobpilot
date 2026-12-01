@@ -12,7 +12,7 @@ from test_jobsdb_delivery import CV, JOB as FORM_JOB, URL as FORM_URL, submittin
 
 @pytest.fixture
 def args(tmp_path):
-    resume, answers = tmp_path / "cv", tmp_path / "answers"
+    resume, answers = tmp_path / "cv.txt", tmp_path / "answers"
     resume.write_bytes(b"synthetic")
     answers.write_text('{"单选":"甲","多选":["乙","丙"]}')
     return ["--data-dir", str(tmp_path), "--resume", str(resume), "--answers", str(answers),
@@ -32,7 +32,7 @@ def test_invalid_answers(args, tmp_path, raw, capsys, monkeypatch):
 @pytest.mark.parametrize("kind", ["directory", "link", "fifo"])
 def test_nonregular_resume(args, tmp_path, kind, capsys, monkeypatch):
     monkeypatch.setattr(cli, "JobsDBSource", lambda *a, **kw: Source(tmp_path))
-    resume = tmp_path / "cv"
+    resume = tmp_path / "cv.txt"
     resume.unlink()
     if kind == "directory":
         resume.mkdir()

@@ -5,13 +5,23 @@ from pathlib import Path
 
 from . import jobsdb_chrome
 from .jobsdb_apply import DeliveryStopped
-from .jobsdb_live import CHALLENGE
+from .jobsdb_live import CHALLENGE, MAX_SOLVES
 
 
 def _session(**options):
     """Scrapling 的私有求解合同随固定版本交付；只在本模块调用。"""
     from scrapling.fetchers import StealthySession
     return StealthySession(**options)
+
+
+def _async_session(**options):
+    from scrapling.fetchers import AsyncStealthySession
+    return AsyncStealthySession(**options)
+
+
+def solve_challenge(session, page):
+    """唯一的 Scrapling 求解调用点：投递用同步会话，读取用异步会话。"""
+    return session._cloudflare_solver(page)
 
 
 def _profile_owner(profile):
@@ -62,7 +72,7 @@ class Browser:
         if self._session is None:
             raise RuntimeError("JobsDB 投递浏览器尚未打开")
         try:
-            self._session._cloudflare_solver(page)
+            solve_challenge(self._session, page)
         except Exception as exc:
             raise DeliveryStopped(CHALLENGE) from exc
 
@@ -71,3 +81,16 @@ class Browser:
         self.page = None
         if session is not None:
             session.close()
+
+
+class AsyncSolver:
+    """读取命令的异步求解器。复用同一私有合同，只求解传入的已连接页面。"""
+
+    def __init__(self):
+        self._session = None
+
+    async def solve(self, page):
+        if self._session is None:
+            self._session = _async_session(
+                headless=False, real_chrome=True, google_search=False, timeout=60000, retries=1)
+        await solve_challenge(self._session, page)

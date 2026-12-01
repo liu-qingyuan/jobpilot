@@ -16,11 +16,10 @@ from playwright.sync_api import TimeoutError as BrowserTimeout
 from .job_answer import DEFAULT_TEXT_MAX_LENGTH, AnswerItem, validate_text_answer
 from .jobsdb_apply import DeliveryStopped, Facts, Review, job_id, read_resume
 from .jobsdb_live import CHALLENGE, LOGIN, Job, Page
-from .jobsdb_stealth import Browser
+from .jobsdb_stealth import MAX_SOLVES, Browser
 
 logger = logging.getLogger(__name__)
 
-MAX_SOLVES = 2
 WAIT_FORM_SECONDS = 30
 DOC = 'input[type="radio"]:is([name="document-select"],[name^="document-select-"])'
 FILE = 'input[type="file"]#resume-fileFile'

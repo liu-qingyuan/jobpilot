@@ -6,6 +6,7 @@ import json
 import re
 import socket
 import subprocess
+from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from time import monotonic
@@ -111,10 +112,32 @@ def _profile_owner(profile, proxy_flags):
     return pid, None
 
 
-def _connected(port, version):
+@dataclass(frozen=True)
+class ChromeEndpoint:
+    ws_url: str
+    process: subprocess.Popen | None = None
+
+    def close(self):
+        """只回收这次启动的 Chrome，复用和接入的 Chrome 归原调用者管理。"""
+        if self.process is not None:
+            _stop(self.process)
+
+
+def _stop(proc):
+    if proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+def _connected(port, version, process=None):
     print(f"CDP http://127.0.0.1:{port}/json/version，{version['Browser']}，"
           f"协议 {version.get('Protocol-Version', '未知')}", flush=True)
-    return version["webSocketDebuggerUrl"]
+    return ChromeEndpoint(version["webSocketDebuggerUrl"], process)
 
 
 def _unavailable(port):
@@ -161,15 +184,22 @@ async def endpoint(data_dir, attach=None):
     while True:
         if owner is None:
             proc, port = _launch(profile, proxy_flags)
-            startup = monotonic() + 15
-            while proc.poll() is None and monotonic() < startup:
-                if (version := _version(port)) and _listens(proc.pid, port):
-                    return _connected(port, version)
-                await asyncio.sleep(0.2)
-            # 同时启动时，另一进程可能在检查与 Popen 之间取得专用 profile。
-            owner = _profile_owner(profile, proxy_flags)
-            if proc.poll() is None or owner is None:
-                raise _unavailable(port)
+            try:
+                startup = monotonic() + 15
+                while proc.poll() is None and monotonic() < startup:
+                    if (version := _version(port)) and _listens(proc.pid, port):
+                        return _connected(port, version, proc)
+                    await asyncio.sleep(0.2)
+                # 同时启动时，另一进程可能在检查与 Popen 之间取得专用 profile。
+                owner = _profile_owner(profile, proxy_flags)
+                if proc.poll() is None or owner is None:
+                    raise _unavailable(port)
+            except BaseException as exc:
+                try:
+                    _stop(proc)
+                except Exception as cleanup_error:
+                    exc.add_note(f"关闭刚启动的 Chrome 失败：{type(cleanup_error).__name__}: {cleanup_error}")
+                raise
 
         pid, port = owner
         if port and (version := _version(port)) and _listens(pid, port):

@@ -17,7 +17,7 @@ from jobpilot.jobsdb_apply import run_delivery
 
 JOB = '123456'
 URL = 'https://hk.jobsdb.com/job/' + JOB
-CV = 'sample.pdf'
+CV = 'sample.txt'
 JD = ('Sample responsibilities. ' * 10).strip()
 DETAIL = (f'<h1 data-automation="job-detail-title">Engineer</h1>'
           f'<span data-automation="advertiser-name">Company</span><div data-automation="jobAdDetails">{JD}</div>')
@@ -995,7 +995,7 @@ def test_verified_bytes_new_document_and_review(tmp_path, review_id):
     form = Form(question=True, review_id=review_id)
     result = deliver(tmp_path, form, {Q: 'No'})
     staged = tmp_path / 'upload' / (sha256(b'checked bytes').hexdigest()[:16] + '-' + CV)
-    assert form.payload == dict(name=CV, buffer=staged.read_bytes(), mimeType='application/pdf')
+    assert form.payload == dict(name=CV, buffer=staged.read_bytes(), mimeType='text/plain')
     assert form.payload['buffer'] == b'checked bytes' and form.answer == 'No'
     assert result['review']['review_source'] == 'review_radio'
     assert result['review']['review_selected'] == review_id

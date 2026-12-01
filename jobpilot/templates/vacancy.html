@@ -69,6 +69,7 @@
           <h2>最近一次门控评审</h2>
           <p>匹配分 {{ gate_review.score }} / 100 · 通过阈值 {{ gate_review.threshold }}</p>
           {% if gate_review.jd_truncated %}<p>JD 已截断（仅评审前 12,000 字符）。</p>{% endif %}
+          {% if gate_review.resume_truncated %}<p>简历正文已截断。</p>{% endif %}
           {% if gate_review.escalation %}<p>AI 升级：{{ gate_review.escalation }}</p>{% endif %}
           {% set unmet = gate_review.constraints | selectattr('status', 'equalto', 'unsatisfied') | list %}
           {% if unmet %}

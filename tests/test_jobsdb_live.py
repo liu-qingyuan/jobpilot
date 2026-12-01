@@ -7,8 +7,9 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
-from jobpilot import storage
-from jobpilot.jobsdb_live import BrowserPages, CHALLENGE, LIST_URL, LOGIN, Job, Page, Summary, read_jobs, run_browser, save_job, validate
+from jobpilot import jobsdb_chrome, storage
+from jobpilot.jobsdb_live import (BrowserPages, CHALLENGE, LIST_URL, LOGIN, MAX_SOLVES, Job, Page, Summary,
+                                  read_jobs, run_browser, save_job, validate)
 from jobpilot.jobsdb_read_cli import main
 
 
@@ -143,7 +144,7 @@ def test_cli_passes_browser_mode_and_wait(tmp_path, monkeypatch, options, expect
     run = AsyncMock(return_value=Summary())
     monkeypatch.setattr("jobpilot.jobsdb_read_cli.run_browser", run)
     assert main(["--data-dir", str(tmp_path), *options]) == 0
-    run.assert_awaited_once_with(tmp_path, LIST_URL, 40, 120, wait_seconds=expected, attach=attach)
+    run.assert_awaited_once_with(tmp_path, LIST_URL, 40, 120, wait_seconds=expected, no_wait=False, attach=attach)
 
 
 def test_manual_wait_resumes_with_unused_read_time():
@@ -246,6 +247,206 @@ def test_main_document_challenge_resumes_only_after_recognized_list(monkeypatch,
     assert "请在浏览器窗口里完成 JobsDB 的安全验证" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(("failure", "stage"), [
+    ("content", "页面快照"), ("screenshot", "截图"), ("title", "页面摘要"),
+])
+def test_challenge_diagnostic_failure_still_allows_manual_recovery(tmp_path, monkeypatch, capsys, failure, stage):
+    from playwright.async_api import Error
+
+    page = MagicMock(url=LIST_URL, main_frame=object(), goto=AsyncMock(), screenshot=AsyncMock(),
+                     title=AsyncMock(return_value="岗位"), content=AsyncMock())
+    page.is_closed.return_value = False
+    page.locator.return_value.inner_text = AsyncMock(return_value="岗位")
+    source = BrowserPages(page, tmp_path)
+    respond = page.on.call_args.args[1]
+    request = SimpleNamespace(is_navigation_request=lambda: True, frame=page.main_frame)
+    html = '<a data-automation="jobTitle" href="/job/42">岗位</a>'
+    now = 0
+
+    def response(status, headers):
+        respond(SimpleNamespace(url=page.url, request=request, status=status, headers=headers))
+
+    async def navigate(url, **kwargs):
+        page.url = url
+        if url == LIST_URL:
+            response(403, {"cf-mitigated": "challenge"})
+            page.content.return_value = "<title>Just a moment...</title>"
+        else:
+            response(200, {})
+            page.content.return_value = detail_html()
+
+    async def manual_navigation(seconds):
+        assert seconds == 5
+        response(200, {})
+        page.content.return_value = html
+
+    method = getattr(page, failure)
+
+    def fail_once(*args, **kwargs):
+        nonlocal now
+        method.side_effect = None
+        if failure == "screenshot":
+            now += 2
+        raise Error("synthetic failure at https://example.test/jobs?access_token=fake-secret&job=42")
+
+    method.side_effect = fail_once
+    page.goto.side_effect = navigate
+    monkeypatch.setattr(asyncio, "sleep", manual_navigation)
+
+    result = asyncio.run(read_jobs(source.load, lambda job: job.number == "42", seconds=1,
+                                  wait_for_user=source.wait_for_user, clock=lambda: now))
+    output = capsys.readouterr().out
+    assert (result.status, result.read, result.inserted) == ("ok", 1, 1), result.reason
+    assert "请在浏览器窗口里完成 JobsDB 的安全验证" in output
+    assert f"{stage}失败" in output and "Error: synthetic failure" in output
+    assert "fake-secret" not in output and "job=42" in output
+
+
+class Solver:
+    """假求解器：清除验证时把当前页面换成无断点的 DOM，不访问站点。"""
+
+    def __init__(self, page, *, clears=True, error=None, cost=0, clock=None, slow_first=False):
+        self.page = page
+        self.calls = 0
+        self.clears = clears
+        self.error = error
+        self.cost = cost
+        self.clock = clock
+        self.slow_first = slow_first
+
+    async def solve(self, page):
+        self.calls += 1
+        if self.slow_first and self.calls == 1:
+            await asyncio.sleep(3600)
+        if self.clock is not None:
+            self.clock[0] += self.cost
+        if self.error is not None:
+            raise self.error
+        if self.clears:
+            self.page.solved = True
+            self.page.content.return_value = "<main></main>"
+
+
+def challenge_page(*, clears=True, error=None, cost=0, clock=None, slow_first=False, recognizes=True):
+    page = MagicMock(url=LIST_URL, main_frame=object(), goto=AsyncMock(), screenshot=AsyncMock(),
+                     title=AsyncMock(return_value="岗位"), content=AsyncMock())
+    page.is_closed.return_value = False
+    page.solved = False
+    page.locator.return_value.inner_text = AsyncMock(return_value="岗位")
+    solver = Solver(page, clears=clears, error=error, cost=cost, clock=clock, slow_first=slow_first)
+    source = BrowserPages(page, solver=solver)
+    respond = page.on.call_args.args[1]
+    request = SimpleNamespace(is_navigation_request=lambda: True, frame=page.main_frame)
+
+    def response(status, headers):
+        respond(SimpleNamespace(url=page.url, request=request, status=status, headers=headers))
+
+    async def navigate(url, **kwargs):
+        page.url = url
+        if not page.solved:
+            response(403, {"cf-mitigated": "challenge"})
+            page.content.return_value = "<title>Just a moment...</title>"
+        elif not recognizes:
+            response(200, {})
+            page.content.return_value = "<main></main>"
+        elif url == LIST_URL:
+            response(200, {})
+            page.content.return_value = '<a data-automation="jobTitle" href="/job/42">岗位</a>'
+        else:
+            response(200, {})
+            page.content.return_value = detail_html()
+    page.goto.side_effect = navigate
+    return page, solver, source
+
+
+def test_auto_solve_clears_challenge_and_continues_reading(capsys):
+    page, solver, source = challenge_page()
+
+    result = asyncio.run(read_jobs(source.load, lambda job: job.number == "42", solve=source.solve))
+
+    output = capsys.readouterr().out
+    assert (result.status, result.read, result.inserted) == ("ok", 1, 1), result.reason
+    assert solver.calls == 1
+    assert "自动处理第 1 次" in output and "JobsDB 安全验证已通过" in output
+    assert "【需要你操作】" not in output
+    assert [call.args[0] for call in page.goto.await_args_list] == [
+        LIST_URL, LIST_URL, "https://hk.jobsdb.com/job/42"]
+
+
+def test_two_unresolved_solves_fall_back_to_manual_wait_with_kept_window(monkeypatch, capsys):
+    page, solver, source = challenge_page(clears=False)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock(side_effect=TimeoutError))
+
+    result = asyncio.run(read_jobs(source.load, pytest.fail, wait_for_user=source.wait_for_user,
+                                  solve=source.solve, wait_seconds=60))
+
+    output = capsys.readouterr().out
+    assert solver.calls == MAX_SOLVES == 2
+    assert result.status == "stopped" and result.keep_window
+    assert "60 秒，窗口已保留" in result.reason
+    assert "自动处理第 2 次后仍有 JobsDB 安全验证" in output
+    assert "浏览器窗口已保留" in output and "专用 Chrome 仍占用 profile" in output
+    assert "【需要你操作】请在浏览器窗口里完成 JobsDB 的安全验证" in output
+    assert page.goto.await_count == 1 + MAX_SOLVES
+
+
+def test_first_solve_timeout_still_uses_second_quota(monkeypatch, capsys):
+    monkeypatch.setattr("jobpilot.jobsdb_live.SOLVE_SECONDS", 0.01)
+    page, solver, source = challenge_page(slow_first=True)
+
+    result = asyncio.run(read_jobs(source.load, lambda job: job.number == "42", solve=source.solve))
+
+    output = capsys.readouterr().out
+    assert (result.status, result.read, result.inserted) == ("ok", 1, 1), result.reason
+    assert solver.calls == MAX_SOLVES
+    assert "自动求解失败：TimeoutError" in output
+    assert "自动处理第 2 次" in output and "JobsDB 安全验证已通过" in output
+    # 初始挑战 + 超时后回读 + 成功回读 + 详情。
+    assert page.goto.await_count == 4
+
+
+def test_solver_errors_use_both_quotas_then_manual_wait(monkeypatch, capsys):
+    page, solver, source = challenge_page(error=RuntimeError("solver unavailable"))
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock(side_effect=TimeoutError))
+
+    result = asyncio.run(read_jobs(source.load, pytest.fail, wait_for_user=source.wait_for_user,
+                                  solve=source.solve, wait_seconds=60))
+
+    output = capsys.readouterr().out
+    assert solver.calls == MAX_SOLVES
+    assert result.status == "stopped" and result.keep_window
+    assert output.count("自动求解失败：RuntimeError: solver unavailable") == 2
+    assert "浏览器窗口已保留" in output
+    assert page.goto.await_count == 1 + MAX_SOLVES
+
+
+def test_200_without_recognizable_structure_is_not_success(monkeypatch, capsys):
+    page, solver, source = challenge_page(recognizes=False)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock(side_effect=TimeoutError))
+
+    result = asyncio.run(read_jobs(source.load, pytest.fail, wait_for_user=source.wait_for_user,
+                                  solve=source.solve, wait_seconds=60))
+
+    output = capsys.readouterr().out
+    assert solver.calls == MAX_SOLVES
+    assert page.goto.await_count == 1 + MAX_SOLVES
+    assert result.status == "stopped" and result.keep_window
+    assert "自动处理第 2 次后仍未识别目标页面" in output
+    assert "自动求解 2 次后仍未识别目标页面" in output
+    assert "JobsDB 安全验证已通过" not in output
+
+
+def test_auto_solve_time_is_not_charged_to_the_read_deadline():
+    now = [0]
+    _, solver, source = challenge_page(cost=100, clock=now)
+
+    result = asyncio.run(read_jobs(source.load, lambda job: job.number == "42", seconds=60,
+                                  clock=lambda: now[0], solve=source.solve))
+
+    assert (result.status, result.read, result.inserted) == ("ok", 1, 1), result.reason
+    assert solver.calls == 1 and now[0] == 100
+
+
 def test_challenge_after_observed_recovery_stops_before_next_job(monkeypatch):
     page = SimpleNamespace(url=LIST_URL, on=Mock())
 
@@ -271,8 +472,28 @@ def test_full_job_control_marks_truncated_detail(control):
     assert page.job("123") is None
 
 
-@pytest.mark.parametrize("challenge", [True, False])
-def test_cdp_reads_only_own_tab_and_keeps_timeout_window(tmp_path, monkeypatch, capsys, challenge):
+class NoSolve:
+    """CLI 测试用求解器：不碰页面，只记录读取器是否接线。"""
+
+    calls = 0
+
+    async def solve(self, page):
+        type(self).calls += 1
+
+
+class ClearingSolver:
+    """CLI 测试用求解器：把验证页换成无断点的 DOM，模拟求解成功。"""
+
+    calls = 0
+
+    async def solve(self, page):
+        type(self).calls += 1
+        page.solved = True
+        page.content.return_value = "<main></main>"
+
+
+@pytest.fixture
+def fake_cdp(monkeypatch):
     page = MagicMock()
     page.url = LIST_URL
     page.is_closed.return_value = False
@@ -281,7 +502,7 @@ def test_cdp_reads_only_own_tab_and_keeps_timeout_window(tmp_path, monkeypatch, 
     page.screenshot = AsyncMock()
     page.title = AsyncMock(return_value="现场标题")
     page.locator.return_value.inner_text = AsyncMock(return_value="甲" * 210)
-    page.content = AsyncMock(return_value="<title>Just a moment...</title>" if challenge else "<main/>")
+    page.content = AsyncMock(return_value="<main/>")
     context = MagicMock()
     context.new_page = AsyncMock(return_value=page)
     browser = MagicMock(contexts=[context])
@@ -289,7 +510,17 @@ def test_cdp_reads_only_own_tab_and_keeps_timeout_window(tmp_path, monkeypatch, 
     chromium = pw.__aenter__.return_value.chromium
     chromium.connect_over_cdp = AsyncMock(return_value=browser)
     monkeypatch.setattr("playwright.async_api.async_playwright", lambda: pw)
-    monkeypatch.setattr("jobpilot.jobsdb_chrome.endpoint", AsyncMock(return_value="ws://test"))
+    NoSolve.calls = 0
+    monkeypatch.setattr("jobpilot.jobsdb_stealth.AsyncSolver", NoSolve)
+    return page, context, browser, chromium
+
+
+@pytest.mark.parametrize("challenge", [True, False])
+def test_cdp_reads_only_own_tab_and_keeps_timeout_window(tmp_path, monkeypatch, capsys, fake_cdp, challenge):
+    page, context, browser, chromium = fake_cdp
+    if challenge:
+        page.content.return_value = "<title>Just a moment...</title>"
+    monkeypatch.setattr(jobsdb_chrome, "endpoint", AsyncMock(return_value=jobsdb_chrome.ChromeEndpoint("ws://test")))
     sleep = AsyncMock(side_effect=TimeoutError)
     monkeypatch.setattr(asyncio, "sleep", sleep)
 
@@ -306,14 +537,143 @@ def test_cdp_reads_only_own_tab_and_keeps_timeout_window(tmp_path, monkeypatch, 
     else:
         assert "结构变化" in summary["reason"]
         page.close.assert_awaited_once()
+    assert NoSolve.calls == (MAX_SOLVES if challenge else 0)
     context.new_page.assert_awaited_once()
-    page.goto.assert_awaited_once()
+    assert page.goto.await_count == 1 + (MAX_SOLVES if challenge else 0)
     context.close.assert_not_called()
     browser.close.assert_not_called()
     browser.new_context.assert_not_called()
     chromium.launch.assert_not_called()
     chromium.launch_persistent_context.assert_not_called()
     chromium.connect_over_cdp.assert_awaited_once()
+
+
+@pytest.mark.parametrize(("html", "reason"), [
+    ("<h1>Sign in to continue</h1>", LOGIN),
+    ("<title>Just a moment...</title>", CHALLENGE),
+], ids=["login", "challenge"])
+def test_cli_no_wait_exits_and_keeps_window(tmp_path, monkeypatch, capsys, fake_cdp, html, reason):
+    page, _, browser, _ = fake_cdp
+    page.content.return_value = html
+    process = Mock()
+    process.poll.return_value = None
+    connection = jobsdb_chrome.ChromeEndpoint("ws://test", process)
+    monkeypatch.setattr(jobsdb_chrome, "endpoint", AsyncMock(return_value=connection))
+    sleep = AsyncMock(side_effect=TimeoutError)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+
+    assert main(["--data-dir", str(tmp_path), "--no-wait"]) == 1
+    output = capsys.readouterr().out
+    summary = json.loads(output.splitlines()[-1])
+    assert summary["status"] == "stopped"
+    assert summary["keep_window"] is True
+    assert reason in summary["reason"] and "窗口已保留，需要人工处理" in output
+    sleep.assert_not_awaited()
+    page.close.assert_not_awaited()
+    browser.close.assert_not_called()
+    process.terminate.assert_not_called()
+    assert NoSolve.calls == (MAX_SOLVES if reason == CHALLENGE else 0)
+
+
+def test_cli_auto_solves_challenge_and_continues_reading(tmp_path, monkeypatch, capsys, fake_cdp):
+    page, _, _, _ = fake_cdp
+    page.solved = False
+    handlers = {}
+    page.on.side_effect = lambda event, handler: handlers.setdefault(event, handler)
+    request = SimpleNamespace(is_navigation_request=lambda: True, frame=page.main_frame)
+
+    def response(status, headers):
+        handlers["response"](SimpleNamespace(url=page.url, request=request, status=status, headers=headers))
+
+    async def navigate(url, **kwargs):
+        page.url = url
+        if not page.solved:
+            response(403, {"cf-mitigated": "challenge"})
+            page.content.return_value = "<title>Just a moment...</title>"
+        elif url == LIST_URL:
+            response(200, {})
+            page.content.return_value = '<a data-automation="jobTitle" href="/job/42">岗位</a>'
+        else:
+            response(200, {})
+            page.content.return_value = detail_html()
+
+    page.goto.side_effect = navigate
+    monkeypatch.setattr(jobsdb_chrome, "endpoint", AsyncMock(return_value=jobsdb_chrome.ChromeEndpoint("ws://test")))
+    ClearingSolver.calls = 0
+    monkeypatch.setattr("jobpilot.jobsdb_stealth.AsyncSolver", ClearingSolver)
+
+    assert main(["--data-dir", str(tmp_path)]) == 0
+    output = capsys.readouterr().out
+    summary = json.loads(output.splitlines()[-1])
+    assert (summary["status"], summary["read"], summary["inserted"]) == ("ok", 1, 1)
+    assert ClearingSolver.calls == 1
+    assert "自动处理第 1 次" in output and "JobsDB 安全验证已通过" in output
+    page.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("outcome", ["ok", "login", "navigation", "connection", "startup", "termination_timeout"])
+def test_reader_manages_only_the_chrome_it_started(tmp_path, monkeypatch, capsys, fake_cdp, outcome):
+    from subprocess import TimeoutExpired
+    from playwright.async_api import Error
+
+    page, _, _, chromium = fake_cdp
+    chrome = tmp_path / "Chrome"
+    chrome.touch()
+    process = Mock(pid=1234)
+    process.poll.return_value = None
+    monkeypatch.setattr(jobsdb_chrome, "CHROME", chrome)
+    monkeypatch.setattr(jobsdb_chrome, "_proxy_flags", lambda: ())
+    monkeypatch.setattr(jobsdb_chrome, "_port_free", lambda _: True)
+    monkeypatch.setattr(jobsdb_chrome, "_listens", lambda *_: True)
+    probe = Mock(return_value={"Browser": "Chrome/test", "webSocketDebuggerUrl": "ws://test"})
+    monkeypatch.setattr(jobsdb_chrome, "_version", probe)
+    launch = Mock(return_value=process)
+    monkeypatch.setattr(jobsdb_chrome.subprocess, "Popen", launch)
+
+    async def navigate(url, **kwargs):
+        page.url = url
+
+    page.goto.side_effect = navigate
+    page.content.side_effect = ['<a data-automation="jobTitle" href="/job/42">岗位</a>', detail_html()]
+    if outcome == "login":
+        page.content.side_effect = None
+        page.content.return_value = "<h1>Sign in to continue</h1>"
+        monkeypatch.setattr(asyncio, "sleep", AsyncMock(side_effect=TimeoutError))
+    elif outcome == "navigation":
+        page.goto.side_effect = Error("navigation failed")
+        page.screenshot.side_effect = Error("screenshot failed")
+    elif outcome == "connection":
+        chromium.connect_over_cdp.side_effect = Error("CDP connection failed")
+    elif outcome == "startup":
+        probe.side_effect = OSError("CDP startup failed")
+    elif outcome == "termination_timeout":
+        process.wait.side_effect = [TimeoutExpired("Chrome", 5), 0]
+
+    assert main(["--data-dir", str(tmp_path), "--wait", "60"]) == int(outcome not in ("ok", "termination_timeout"))
+    output = capsys.readouterr().out
+    summary = json.loads(output.splitlines()[-1])
+    launch.assert_called_once()
+    if outcome == "login":
+        assert summary["status"] == "stopped" and summary["keep_window"]
+        assert "窗口保留" in output and "profile 仍被占用" in output
+        page.close.assert_not_awaited()
+        process.terminate.assert_not_called()
+    else:
+        assert not summary["keep_window"]
+        process.terminate.assert_called_once()
+        assert process.wait.call_count == (2 if outcome == "termination_timeout" else 1)
+        assert process.kill.call_count == int(outcome == "termination_timeout")
+    if outcome in ("ok", "termination_timeout"):
+        assert (summary["status"], summary["inserted"]) == ("ok", 1)
+        page.close.assert_awaited_once()
+    elif outcome == "navigation":
+        assert "截图失败：Error: screenshot failed" in output
+        assert "Error: navigation failed" in summary["reason"]
+        page.close.assert_awaited_once()
+    elif outcome == "connection":
+        assert "Error: CDP connection failed" in summary["reason"]
+    elif outcome == "startup":
+        assert "OSError: CDP startup failed" in summary["reason"]
 
 
 def test_closed_page_during_manual_verification_stops_read(monkeypatch):

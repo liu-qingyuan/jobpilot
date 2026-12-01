@@ -43,7 +43,9 @@ def launcher(tmp_path, monkeypatch):
 
 
 def test_launch_starts_split_proxy_chrome_in_dedicated_profile(tmp_path, launcher):
-    assert asyncio.run(chrome.endpoint(tmp_path)) == version(9222)["webSocketDebuggerUrl"]
+    connection = asyncio.run(chrome.endpoint(tmp_path))
+    assert connection.ws_url == version(9222)["webSocketDebuggerUrl"]
+    assert connection.process is launcher.return_value
     command = launcher.call_args.args[0]
     assert command[0] == str(chrome.CHROME)
     assert set(command[1:]) == {
@@ -58,7 +60,7 @@ def test_busy_foreign_port_is_probed_and_skipped(tmp_path, launcher, monkeypatch
     monkeypatch.setattr(chrome, "_port_free", lambda port: port != 9222)
     probe = Mock(side_effect=lambda port: version(port) if port != 9222 or other_cdp else None)
     monkeypatch.setattr(chrome, "_version", probe)
-    assert asyncio.run(chrome.endpoint(tmp_path)) == version(9223)["webSocketDebuggerUrl"]
+    assert asyncio.run(chrome.endpoint(tmp_path)).ws_url == version(9223)["webSocketDebuggerUrl"]
     assert [call.args[0] for call in probe.call_args_list] == [9222, 9223]
     assert "--remote-debugging-port=9223" in launcher.call_args.args[0]
     assert "127.0.0.1:9223/json/version" in capsys.readouterr().out
@@ -81,7 +83,7 @@ def test_reuse_verified_running_profile(tmp_path, monkeypatch):
     monkeypatch.setattr(chrome.subprocess, "Popen", pytest.fail)
     # 文件检查使用真实路径的字符串；测试无需安装 Chrome。
     monkeypatch.setattr(chrome.Path, "is_file", lambda self: True)
-    assert asyncio.run(chrome.endpoint(tmp_path)) == version(9222)["webSocketDebuggerUrl"]
+    assert asyncio.run(chrome.endpoint(tmp_path)) == chrome.ChromeEndpoint(version(9222)["webSocketDebuggerUrl"])
 
 
 @pytest.mark.parametrize("release_at", [4, None])
@@ -95,7 +97,7 @@ def test_profile_in_use_retries_until_released_or_timeout(tmp_path, launcher, mo
     monkeypatch.setattr(chrome.asyncio, "sleep", sleep)
     monkeypatch.setattr(chrome, "_profile_owner", lambda *_: None if now == release_at else (123, None))
     if release_at:
-        assert asyncio.run(chrome.endpoint(tmp_path)) == version(9222)["webSocketDebuggerUrl"]
+        assert asyncio.run(chrome.endpoint(tmp_path)).ws_url == version(9222)["webSocketDebuggerUrl"]
         launcher.assert_called_once()
     else:
         with pytest.raises(RuntimeError, match="120 秒"):
@@ -123,7 +125,7 @@ def test_attach_probes_loopback_and_never_launches(tmp_path, monkeypatch, failur
         with pytest.raises(RuntimeError, match=r"无法连接 http://127.0.0.1:9333/json/version"):
             asyncio.run(call)
     else:
-        assert asyncio.run(call) == version(9333)["webSocketDebuggerUrl"]
+        assert asyncio.run(call) == chrome.ChromeEndpoint(version(9333)["webSocketDebuggerUrl"])
     http.assert_called_once_with("127.0.0.1", 9333, timeout=1)
     connection.request.assert_called_once_with("GET", "/json/version")
     assert not list(tmp_path.iterdir())
@@ -139,7 +141,7 @@ def test_profile_acquired_during_launch_reuses_winner(tmp_path, launcher, monkey
     launcher.return_value.poll.return_value = 0
     owner = Mock(side_effect=[None, (123, 9222)])
     monkeypatch.setattr(chrome, "_profile_owner", owner)
-    assert asyncio.run(chrome.endpoint(tmp_path)) == version(9222)["webSocketDebuggerUrl"]
+    assert asyncio.run(chrome.endpoint(tmp_path)) == chrome.ChromeEndpoint(version(9222)["webSocketDebuggerUrl"])
     launcher.assert_called_once()
 
 
