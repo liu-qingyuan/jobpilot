@@ -15,7 +15,7 @@ from xml.etree.ElementTree import TreeBuilder
 
 import pytest
 
-from apply_worker import ANSWERS, FILE, JOB, FakeAI, Source, fake_codex, write_ai_config
+from apply_worker import ANSWERS, FILE, JOB, KEY, FakeAI, Source, fake_codex, save_gate_job, write_ai_config
 from jobpilot import create_app, jobsdb_apply, jobsdb_apply_cli, jobsdb_delivery, jobsdb_live, ledger, storage
 from test_jobsdb_delivery import JD as FORM_JD, JOB as FORM_JOB, URL as FORM_URL, submitting_browser
 
@@ -129,6 +129,7 @@ def test_profile_shows_local_management_and_platform_summary(client, app):
     assert profile.find(".//script") is None
     assert {rule.endpoint: rule.rule for rule in app.url_map.iter_rules() if "POST" in rule.methods} == {
         "deliver": "/vacancies/<alias_id>/deliver",
+        "score_vacancy": "/pool/<alias_id>/score",
         "authorization": "/platforms/<channel>/authorization",
         "save_fact": "/profile/facts",
         "delete_fact": "/profile/facts/delete",
@@ -1249,7 +1250,8 @@ def test_navigation_assets_and_forms_stay_local(client):
         elif path.startswith("/vacancies/jobsdb-"):
             expected = [path + "/deliver"]
         elif path == "/pool":
-            expected = [f"/vacancies/jobsdb-{job}/deliver" for job in ("cedar", "field", "naze")]
+            for job in ("cedar", "field", "naze"):
+                expected.extend([f"/vacancies/jobsdb-{job}/deliver", f"/pool/jobsdb-{job}/score"])
         assert [form.attrib["action"] for form in forms] == expected
         for form in forms:
             assert form.attrib["method"].lower() == "post"
@@ -1521,6 +1523,51 @@ def test_local_profile_writes_require_csrf_and_same_origin(client, data_dir, sam
 def post_delivery(client):
     return client.post(VACANCY + "/deliver", data={"csrf_token": token(client, VACANCY)},
                        headers={"Origin": "http://localhost"})
+
+
+def test_pool_rescores_with_csrf_and_same_origin_and_updates_order(client, sample_data, materials, monkeypatch):
+    sample_data.row_factory = sqlite3.Row
+    save_gate_job(sample_data)
+    save_gate_job(sample_data, number="20")
+    other = ledger.open_attempt(sample_data, **{**KEY, "platform_job_id": "20"}, material_sha256="a" * 64)
+    ledger.finish_attempt(sample_data, other, state="failed", stage="materials", reason="旧评分",
+                          detail={"gate": {"score": 70}})
+    (materials.directory / "delivery.json").write_text(json.dumps({"resume": str(materials.directory / FILE)}))
+    before = snapshot(sample_data)
+    source_factory = Mock(return_value=materials)
+    monkeypatch.setattr(jobsdb_delivery, "JobsDBSource", source_factory)
+
+    score_path = "/pool/jobsdb-cedar/score"
+    document = page(client, "/pool")
+    form = document.find(f".//form[@action='{score_path}']")
+    assert form is not None and form.get("method") == "post"
+    assert form.find("button").text == "重新评分"
+    payload = {"csrf_token": form.find("input[@name='csrf_token']").get("value")}
+    for fields, headers in (
+        ({}, {}), ({"csrf_token": "invalid"}, {}), (payload, {"Origin": "https://example.invalid"}),
+        (payload, {"Origin": "http://localhost", "Referer": "http://localhost:9999/pool"}),
+    ):
+        assert client.post(score_path, data=fields, headers=headers).status_code == 403
+    source_factory.assert_not_called()
+    assert ledger.attempt_history(sample_data, **KEY) == []
+
+    target = (VACANCY, "85.5")
+    competitor = ("/vacancies/jobsdb-20", "70")
+    for score, order in [(85.5, [target, competitor]), (62, [competitor, (VACANCY, "62")])]:
+        provider = FakeAI(score=score)
+        fake_codex(monkeypatch, provider=provider)
+        response = client.post(score_path, data=payload, headers={
+            "Origin": "http://localhost", "Referer": "http://localhost/pool",
+        })
+        assert (response.status_code, response.location) == (303, "/pool")
+        rows = page(client, response.location).findall(".//tbody/tr")
+        assert [(row.find("th/a").get("href"), row.find("td").text) for row in rows[:2]] == order
+        assert all(row.find("td").text == "未评分" for row in rows[2:])
+        attempt = ledger.attempt_history(sample_data, **KEY)[0]
+        assert attempt["detail"]["gate"]["score"] == score and attempt["reason"].startswith("仅评分：")
+        assert len(provider.messages) == 1
+    assert snapshot(sample_data) == before and materials.actions() == []
+    assert materials.job_reads == materials.reads == materials.reconciles == 0
 
 
 @pytest.mark.parametrize("unmet", [[], ["叉车执照"]])

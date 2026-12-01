@@ -297,6 +297,8 @@ def delivery_state(conn, *, platform, platform_job_id, now=None):
         running_detail = row["detail"] or {}
         if "override" in running_detail:
             detail = {"override": running_detail["override"], "gate": running_detail["gate"]}
+        elif running_detail.get("score_only"):
+            detail = dict(source="job_gate", score_only=True, gate=_load_gate(path.parent, row["id"]) or {})
         else:
             gate = _load_gate_summary(path.parent, row["id"])
             detail = {"gate": gate} if gate is not None else {}
@@ -308,6 +310,8 @@ def delivery_state(conn, *, platform, platform_job_id, now=None):
         else:
             stage = "reconcile" if claims else "materials"
             reason = "对账未完成：上次进程中断" if claims else f"上次进程中断。{_NO_CLAIM_TO_RECONCILE}"
+            if detail.get("score_only"):
+                reason = "仅评分：上次进程中断"
             detail.update(platform_job_id=platform_job_id, stage=stage, judge="run_lock", url=None,
                           evidence_path=str(path), expected="进程内终态", observed="上次进程已结束")
             if claims:
@@ -484,11 +488,11 @@ def latest_scored_review(data_dir, attempts):
             continue  # A human override reuses an assessment already in the history.
         summary = detail.get("gate")
         stored = _load_gate(data_dir, attempt["id"]) or {}
-        if isinstance(summary, dict) and type(summary.get("score")) is int:
+        if isinstance(summary, dict) and type(summary.get("score")) in (int, float):
             if stored.get("score") != summary["score"]:
                 stored = {}
             return attempt["id"], {**stored, **summary}
-        if type(stored.get("score")) is int:
+        if type(stored.get("score")) in (int, float):
             return attempt["id"], stored
 
 
@@ -575,8 +579,10 @@ def _job_for_gate(conn, platform_job_id, source):
 
 def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, source: DeliverySource,
                  filename, now=None, existing_document=None, reconcile_attempt=None, input_error=None,
-                 ai_provider: CompletionProvider | None = None, manual_override=False):
-    """Run a delivery. Explicit human approval reuses the latest score and skips gate evaluation."""
+                 ai_provider: CompletionProvider | None = None, manual_override=False, score_only=False):
+    """Run a delivery, or record a gate review without entering the application flow."""
+    if score_only and (manual_override or reconcile_attempt is not None):
+        raise ValueError("仅评分不能用于人工放行或对账")
     key = dict(platform=platform, platform_job_id=platform_job_id)
 
     def snapshot():
@@ -607,12 +613,17 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
         reconcile_claims = _attempt_claims(conn, state, previous) if previous is not None else set()
     else:
         previous = None
-        reconcile_claims = set(state["claims"]) if input_error is None and state["needs_verification"] else set()
+        reconcile_claims = (
+            set(state["claims"]) if not score_only and input_error is None and state["needs_verification"] else set()
+        )
     # Under run.lock, new claim rows since this snapshot belong to the running attempt.
-    attempt_id = ledger._open_attempt(conn, **key, material_sha256=fingerprint, now=override_at, detail={
+    initial_detail = {
         "claims_at_start": state["claims"], "reconcile_claims": sorted(reconcile_claims),
         **override_detail,
-    })
+    }
+    if score_only:
+        initial_detail.update(source="job_gate", score_only=True)
+    attempt_id = ledger._open_attempt(conn, **key, material_sha256=fingerprint, now=override_at, detail=initial_detail)
     if attempt_id is None:
         return skipped_delivery(snapshot())
 
@@ -644,15 +655,16 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
         return job_answer.answer(job, jd, public_facts, items, provider=ai_provider)
 
     try:
-        if input_error is not None:
-            raise input_error
-        if reconcile_attempt is not None or state["needs_verification"]:
-            raise _Stopped("仅对账" if reconcile_attempt is not None else "已有未取证占位")
+        if not score_only:
+            if input_error is not None:
+                raise input_error
+            if reconcile_attempt is not None or state["needs_verification"]:
+                raise _Stopped("仅对账" if reconcile_attempt is not None else "已有未取证占位")
 
-        upload = state["evidence"].get("upload")
-        if upload is None:
-            ledger.require_authorization(conn, platform=platform, action="upload", now=now)
-        ledger.require_authorization(conn, platform=platform, action="apply", now=now)
+            upload = state["evidence"].get("upload")
+            if upload is None:
+                ledger.require_authorization(conn, platform=platform, action="upload", now=now)
+            ledger.require_authorization(conn, platform=platform, action="apply", now=now)
 
         if manual_override:
             job, jd = _job_for_gate(conn, platform_job_id, source)
@@ -663,6 +675,8 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
         else:
             evaluating_gate = True
             try:
+                if input_error is not None:
+                    raise input_error
                 resume_text, resume_error = extract_resume_text(filename, original)
                 if resume_error is not None:
                     raise job_gate.GateEscalation(f"简历正文无法读取，无法核验经历类硬约束（{resume_error}）")
@@ -694,6 +708,9 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
                 _save_gate(db_path.parent, attempt_id, gate)
             except Exception as exc:
                 raise _PreClaimStopped("门控不可用：无法保存评审证据", log_error=str(exc)) from exc
+            if score_only:
+                reason = gate["reason"].removeprefix("门控未通过：") if "reason" in gate else f"通过，{gate['score']} 分"
+                raise _PreClaimStopped(reason)
             if "reason" in gate:
                 raise _PreClaimStopped(gate["reason"])
             evaluating_gate = False
@@ -826,7 +843,12 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
 
     except _PreClaimStopped as exc:
         status, trigger = "STOPPED", str(exc)
-        if exc.questions is None:
+        if score_only:
+            if "score" in gate and exc.log_error is None:
+                status = "SCORED"
+            trigger = "仅评分：" + trigger
+            detail = dict(source="job_gate", score_only=True, gate=gate)
+        elif exc.questions is None:
             if manual_override:
                 detail = dict(source="manual_override")
             else:

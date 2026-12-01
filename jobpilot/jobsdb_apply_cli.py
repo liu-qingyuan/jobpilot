@@ -28,6 +28,7 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--reconcile-only", type=int, metavar="ATTEMPT_ID", help="只读复核指定投递记录")
     mode.add_argument("--submit", action="store_true", help="兼容参数；投递默认提交一次申请")
+    mode.add_argument("--score-only", action="store_true", help="仅执行并保存门控评审，不上传简历或提交申请")
     try:
         args = parser.parse_args(argv)
         target = args.job if re.fullmatch("[0-9]+", args.job) else job_id(args.job)
@@ -59,22 +60,23 @@ def main(argv=None):
                     document = detail.get("platform_ref") or upload.get("platform_ref")
                     resume, answers = b"", {}
                 else:
-                    if args.resume is None or args.answers is None:
-                        raise ValueError("投递需要 --resume 和 --answers")
+                    if args.resume is None or (not args.score_only and args.answers is None):
+                        raise ValueError("仅评分需要 --resume" if args.score_only else "投递需要 --resume 和 --answers")
                     filename, resume = args.resume.name, partial(read_resume, args.resume)
                     document, answers = None, {}
-                    try:
-                        config = db.parent / "delivery.json"
-                        document = configured_document(read_json(config)) if config.exists() else None
-                        answers = validate_answers(read_json(args.answers))
-                    except (OSError, ValueError, RecursionError) as exc:
-                        input_error = exc
+                    if not args.score_only:
+                        try:
+                            config = db.parent / "delivery.json"
+                            document = configured_document(read_json(config)) if config.exists() else None
+                            answers = validate_answers(read_json(args.answers))
+                        except (OSError, ValueError, RecursionError) as exc:
+                            input_error = exc
                 with redirect_stdout(sys.stderr), JobsDBSource(target, db.parent) as source:
                     result = run_delivery(conn, platform="jobsdb", platform_job_id=target, filename=filename,
                                           resume_bytes=resume, answers=answers, source=source,
                                           existing_document=document, reconcile_attempt=previous,
-                                          input_error=input_error)
-        code = 0 if result["status"] in ("SUBMITTED", "SKIPPED") else 1
+                                          input_error=input_error, score_only=args.score_only)
+        code = 0 if result["status"] in ("SUBMITTED", "SKIPPED", "SCORED") else 1
     except Exception as exc:
         code = 2 if isinstance(exc, RunLocked) else 1
         result = dict(status="ERROR", reason=str(exc), attempt=None, claims=[], evidence={})

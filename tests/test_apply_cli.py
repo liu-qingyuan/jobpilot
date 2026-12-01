@@ -1,10 +1,11 @@
 import json
 import os
 from contextlib import closing
+from unittest.mock import Mock
 
 import pytest
 
-from apply_worker import JOB, KEY, URL, FakeAI, Source, authorize_delivery, deliver, fake_codex, write_ai_config
+from apply_worker import JOB, KEY, URL, FakeAI, Source, authorize_delivery, deliver, fake_codex, save_gate_job, write_ai_config
 from jobpilot import ledger, storage
 from jobpilot import jobsdb_apply_cli as cli
 from test_jobsdb_delivery import CV, JOB as FORM_JOB, URL as FORM_URL, submitting_browser
@@ -17,6 +18,56 @@ def args(tmp_path):
     answers.write_text('{"单选":"甲","多选":["乙","丙"]}')
     return ["--data-dir", str(tmp_path), "--resume", str(resume), "--answers", str(answers),
             "--job", "12345678"]
+
+
+@pytest.mark.parametrize("score,authorized,local_jd,prior_claim,reason", [
+    (85, True, True, False, "仅评分：通过，85 分"),
+    (62, False, False, False, "仅评分：62 分，低于阈值 65"),
+    (85, True, True, True, "仅评分：通过，85 分"),
+], ids=["above-threshold", "below-threshold", "existing-unverified-claim"])
+def test_score_only_records_gate_without_delivery(tmp_path, capsys, monkeypatch,
+                                                 score, authorized, local_jd, prior_claim, reason):
+    resume = tmp_path / "cv.txt"
+    resume.write_text("synthetic")
+    write_ai_config(tmp_path, threshold=65)
+    provider = FakeAI(score=score, gaps=["补充项目经历"], evidence=["合成 JD"], advice=["说明项目职责"])
+    fake_codex(monkeypatch, provider=provider)
+    source = Source(tmp_path)
+    monkeypatch.setattr(cli, "JobsDBSource", lambda *_: source)
+    db = storage.initialize(tmp_path)
+    with closing(ledger.connect_writer(db)) as conn:
+        if authorized:
+            authorize_delivery(conn)
+        if local_jd:
+            save_gate_job(conn)
+        if prior_claim:
+            ledger.claim_step(conn, **KEY, step="upload", material_sha256="a" * 64)
+        before = ledger.status(conn, **KEY)
+    claim_step = Mock(wraps=ledger.claim_step)
+    monkeypatch.setattr(ledger, "claim_step", claim_step)
+
+    argv = ["--data-dir", str(tmp_path), "--job", JOB, "--resume", str(resume), "--score-only"]
+    code = cli.main(argv)
+    result = json.loads(capsys.readouterr().out)
+    assert (code, result["status"]) == (0, "SCORED"), result
+    assert result["reason"] == reason
+    attempt = result["attempt"]
+    assert (attempt["state"], attempt["stage"], attempt["reason"]) == ("failed", "materials", reason)
+    gate = attempt["detail"]["gate"]
+    assert gate == json.loads((tmp_path / "evidence" / str(attempt["id"]) / "gate.json").read_text())
+    assert (gate["score"], gate["threshold"], gate["gaps"], gate["advice"]) == (
+        score, 65, ["补充项目经历"], ["说明项目职责"])
+    assert len(provider.messages) == 1
+    assert source.job_reads == (0 if local_jd else 1)
+    assert source.reads == source.reconciles == 0
+    assert source.actions() == []
+    claim_step.assert_not_called()
+    assert result["claims"] == before["claims"] and result["evidence"] == {}
+    with closing(ledger.connect_writer(db)) as conn:
+        after = ledger.status(conn, **KEY)
+        assert after["attempts"][0]["detail"] == attempt["detail"]
+        assert after["claims"] == before["claims"] and after["authorizations"] == before["authorizations"]
+        assert conn.execute("SELECT jd FROM jobsdb_description").fetchone()["jd"] == "合成 JD"
 
 
 @pytest.mark.parametrize("raw", ['{"q":"x","q":"y"}', '[]', '{"q":""}', '{"q":[]}', '{"q":1}',

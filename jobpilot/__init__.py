@@ -12,7 +12,7 @@ from flask import Flask, abort, flash, g, redirect, render_template, request, se
 from . import facts, jobsdb_apply, jobsdb_delivery, jobsdb_documents, jobsdb_resume, ledger, storage
 from .profile import (
     RESUME_EXTENSIONS, delete_local_resume, delivery_summary, local_resumes, prepare_delivery_lock, read_local_resume,
-    set_local_delivery, upload_local_resume, validate_delivery_config,
+    set_local_delivery, upload_local_resume, validate_delivery_config, validate_delivery_resume,
 )
 
 
@@ -142,13 +142,17 @@ def read_documents(db):
     """).fetchall()
 
 
-def delivery_materials(directory):
+def delivery_materials(directory, *, score_only=False):
     try:
         config = jobsdb_apply.read_json(directory / "delivery.json")
     except (OSError, ValueError, RecursionError):
         abort(400, "delivery.json 缺失或 JSON 格式无效")
     try:
-        resume, answers, document = validate_delivery_config(config)
+        if score_only:
+            resume = validate_delivery_resume(config.get("resume") if isinstance(config, dict) else None)
+            answers, document = {}, None
+        else:
+            resume, answers, document = validate_delivery_config(config)
     except ValueError as exc:
         abort(400, str(exc))
     try:
@@ -209,7 +213,7 @@ def create_app(data_dir: Path) -> Flask:
     @app.before_request
     def protect_write():
         if request.method != "POST" or request.endpoint not in {
-            "authorization", "deliver", "save_fact", "delete_fact",
+            "authorization", "deliver", "score_vacancy", "save_fact", "delete_fact",
             "upload_resume", "delete_resume", "set_delivery",
             "upload_jobsdb_resume", "download_jobsdb_resume", "delete_jobsdb_resume", "default_jobsdb_resume",
         }:
@@ -491,8 +495,10 @@ def create_app(data_dir: Path) -> Flask:
         return redirect(url_for("platform", channel=channel), code=303)
 
     @app.post("/vacancies/<alias_id>/deliver")
+    @app.post("/pool/<alias_id>/score", endpoint="score_vacancy")
     def deliver(alias_id):
         directory = database.parent
+        score_only = request.endpoint == "score_vacancy"
         try:
             with jobsdb_apply.run_lock(directory), closing(ledger.connect_writer(database)) as writer:
                 row = writer.execute("SELECT channel, platform_job_id FROM vacancy_alias WHERE id=?",
@@ -506,15 +512,18 @@ def create_app(data_dir: Path) -> Flask:
                 state = jobsdb_apply.delivery_state(writer, **key)
                 result = jobsdb_apply.skipped_delivery(state)
                 if result is None:
-                    resume, answers, document = delivery_materials(directory)
+                    resume, answers, document = delivery_materials(directory, score_only=score_only)
                     with jobsdb_delivery.JobsDBSource(target, directory) as source:
                         result = jobsdb_apply.run_delivery(
                             writer, **key, resume_bytes=lambda: jobsdb_apply.read_resume(resume),
                             answers=answers, filename=resume.name, source=source, existing_document=document,
-                            manual_override=request.form.get("manual_override") == "1",
+                            manual_override=not score_only and request.form.get("manual_override") == "1",
+                            score_only=score_only,
                         )
         except jobsdb_apply.RunLocked as exc:
             abort(409, str(exc))
+        if score_only:
+            return redirect(url_for("pool"), code=303)
         return vacancy(alias_id, result=result)
 
     @app.get("/vacancies/<alias_id>")

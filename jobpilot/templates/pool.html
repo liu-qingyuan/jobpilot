@@ -37,6 +37,10 @@
                   <input type="hidden" name="manual_override" value="1">
                   <button type="submit">投递</button>
                 </form>
+                <form method="post" action="{{ url_for('score_vacancy', alias_id=job.id) }}">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                  <button type="submit">重新评分</button>
+                </form>
               </td>
             </tr>
           {% endfor %}

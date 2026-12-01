@@ -106,19 +106,23 @@ def _read_delivery_config(directory):
         return json.load(stream, object_pairs_hook=_unique_fields)
 
 
-def validate_delivery_config(config):
-    if not isinstance(config, dict) or not {"resume", "answers"} <= config.keys():
-        raise ValueError("delivery.json 需要 resume 和 answers 字段，document 可选")
-    resume = config["resume"]
+def validate_delivery_resume(resume):
     if not isinstance(resume, str) or "\0" in resume or not Path(resume).is_absolute():
         raise ValueError("resume 须为有效的绝对路径字符串")
     try:
         resume.encode("utf-8")
     except UnicodeEncodeError as error:
         raise ValueError("resume 包含无效字符") from error
+    return Path(resume)
+
+
+def validate_delivery_config(config):
+    if not isinstance(config, dict) or not {"resume", "answers"} <= config.keys():
+        raise ValueError("delivery.json 需要 resume 和 answers 字段，document 可选")
+    resume = validate_delivery_resume(config["resume"])
     document = jobsdb_apply.configured_document(config)
     answers = jobsdb_apply.validate_answers(config["answers"])
-    return Path(resume), answers, document
+    return resume, answers, document
 
 
 def _current_resume_info(folder, resume):
