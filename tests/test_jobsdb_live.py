@@ -1,5 +1,6 @@
 import asyncio
 import json
+import signal
 from contextlib import closing
 from dataclasses import replace
 from types import SimpleNamespace
@@ -7,10 +8,51 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
-from jobpilot import jobsdb_chrome, storage
+from jobpilot import jobsdb_chrome, jobsdb_read_cli, storage
 from jobpilot.jobsdb_live import (BrowserPages, CHALLENGE, LIST_URL, LOGIN, MAX_SOLVES, Job, Page, Summary,
                                   read_jobs, run_browser, save_job, validate)
 from jobpilot.jobsdb_read_cli import main
+
+
+def test_cli_loop_waits_between_rounds_and_continues_after_stops(tmp_path, monkeypatch, capsys):
+    handlers = {}
+    restored = []
+    monkeypatch.setattr(asyncio.SelectorEventLoop, "add_signal_handler", lambda _, sig, callback: handlers.__setitem__(sig, callback))
+    monkeypatch.setattr(asyncio.SelectorEventLoop, "remove_signal_handler", lambda _, sig: restored.append(sig))
+    events = []
+    clock = [0]
+    rounds = iter([
+        SimpleNamespace(status="stopped", reason=CHALLENGE, read=2, inserted=1, encountered_challenge=True, encountered_login=False),
+        SimpleNamespace(status="stopped", reason=LOGIN, read=0, inserted=0, encountered_challenge=False, encountered_login=True),
+        SimpleNamespace(status="ok", reason="", read=3, inserted=2, encountered_challenge=True, encountered_login=False),
+    ])
+
+    async def read(*args, **kwargs):
+        assert kwargs["keep_window_on_stop"] is False
+        events.append("read")
+        clock[0] += 2.5
+        return next(rounds)
+
+    async def sleep(seconds):
+        events.append(seconds)
+        clock[0] += seconds
+        if events.count("read") == 3:
+            handlers[signal.SIGTERM]()
+            await asyncio.Future()
+
+    monkeypatch.setattr(jobsdb_read_cli, "run_browser", read)
+    monkeypatch.setattr(jobsdb_read_cli, "monotonic", lambda: clock[0], raising=False)
+    monkeypatch.setattr(jobsdb_read_cli, "sleep", sleep, raising=False)
+    assert main(["--data-dir", str(tmp_path), "--every", "0.5"]) == 0
+    assert events == ["read", 30, "read", 30, "read", 30]
+    assert set(handlers) == set(restored) == {signal.SIGINT, signal.SIGTERM}
+    output = capsys.readouterr().out
+    assert f"第 1 轮 · 读取 2 · 新增 1 · 遇到验证 是 · 耗时 2.5 秒 · stopped · {CHALLENGE}" in output
+    assert "第 2 轮 · 读取 0 · 新增 0 · 遇到验证 否 · 耗时 2.5 秒 · stopped" in output
+    assert "请人工登录 JobsDB" in output
+    assert "第 3 轮 · 读取 3 · 新增 2 · 遇到验证 是 · 耗时 2.5 秒 · ok" in output
+    assert output.splitlines()[-1] == "收到 SIGTERM，已退出循环，完成 3 轮。"
+    print(output, end="")
 
 
 def test_detail_fields_are_from_the_same_job():
@@ -573,6 +615,63 @@ def test_cli_no_wait_exits_and_keeps_window(tmp_path, monkeypatch, capsys, fake_
     browser.close.assert_not_called()
     process.terminate.assert_not_called()
     assert NoSolve.calls == (MAX_SOLVES if reason == CHALLENGE else 0)
+
+
+def test_cli_loop_closes_failed_and_interrupted_rounds(tmp_path, monkeypatch, capsys, fake_cdp):
+    handlers = {}
+    monkeypatch.setattr(asyncio.SelectorEventLoop, "add_signal_handler",
+                        lambda _, sig, callback: handlers.__setitem__(sig, callback))
+    monkeypatch.setattr(asyncio.SelectorEventLoop, "remove_signal_handler", lambda *_: True)
+    page, _, browser, _ = fake_cdp
+    page.content.return_value = "<h1>Sign in to continue</h1>"
+
+    async def navigate(url, **kwargs):
+        page.url = url
+        if page.goto.await_count == 2:
+            handlers[signal.SIGINT]()
+            await asyncio.Future()
+
+    page.goto.side_effect = navigate
+    processes = [Mock(), Mock()]
+    for process in processes:
+        process.poll.return_value = None
+    endpoint = AsyncMock(side_effect=[jobsdb_chrome.ChromeEndpoint("ws://test", process) for process in processes])
+    monkeypatch.setattr(jobsdb_chrome, "endpoint", endpoint)
+
+    async def sleep(seconds):
+        assert seconds == 60
+        page.close.assert_awaited_once()
+        processes[0].terminate.assert_called_once()
+
+    monkeypatch.setattr(jobsdb_read_cli, "sleep", sleep)
+    assert main(["--data-dir", str(tmp_path), "--every", "1", "--no-wait"]) == 0
+    assert endpoint.await_count == page.close.await_count == 2
+    processes[1].terminate.assert_called_once()
+    browser.close.assert_not_called()
+    output = capsys.readouterr().out
+    assert "需要登录 JobsDB，本轮结束后关闭标签" in output
+    assert output.splitlines()[-1] == "收到 SIGINT，已退出循环，完成 1 轮。"
+    print(output, end="")
+
+
+def test_cli_loop_closes_tab_if_interrupted_during_creation(tmp_path, monkeypatch, capsys, fake_cdp):
+    handlers = {}
+    monkeypatch.setattr(asyncio.SelectorEventLoop, "add_signal_handler",
+                        lambda _, sig, callback: handlers.__setitem__(sig, callback))
+    monkeypatch.setattr(asyncio.SelectorEventLoop, "remove_signal_handler", lambda *_: True)
+    page, context, browser, _ = fake_cdp
+
+    async def new_page():
+        handlers[signal.SIGTERM]()
+        await asyncio.sleep(0)
+        return page
+
+    context.new_page.side_effect = new_page
+    monkeypatch.setattr(jobsdb_chrome, "endpoint", AsyncMock(return_value=jobsdb_chrome.ChromeEndpoint("ws://test")))
+    assert main(["--data-dir", str(tmp_path), "--every", "1", "--attach", "http://127.0.0.1:9222"]) == 0
+    page.close.assert_awaited_once()
+    browser.close.assert_not_called()
+    assert capsys.readouterr().out.splitlines()[-1] == "收到 SIGTERM，已退出循环，完成 0 轮。"
 
 
 def test_cli_auto_solves_challenge_and_continues_reading(tmp_path, monkeypatch, capsys, fake_cdp):

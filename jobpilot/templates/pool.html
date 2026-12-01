@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% set title = "评分池" %}
+{% block content %}
+  <h1>评分池</h1>
+  {% if jobs %}
+    <div class="panel more score-pool">
+      <table aria-label="JobsDB 岗位评分">
+        <thead>
+          <tr><th>分数</th><th>岗位</th><th>公司</th><th>平台</th><th>硬约束</th><th>缺口</th><th>补强建议</th><th>操作</th></tr>
+        </thead>
+        <tbody>
+          {% for job in jobs %}
+            <tr>
+              <td>{{ job.gate.get('score', '未评分') }}</td>
+              <th scope="row"><a href="{{ url_for('vacancy', alias_id=job.id) }}">{{ job.title }}</a></th>
+              <td>{{ job.company }}</td>
+              <td><a href="{{ job.platform_url }}">JobsDB</a></td>
+              <td>
+                {% if job.gate.constraints %}
+                  <ul>
+                    {% for item in job.gate.constraints %}<li>{{ item.name }} · {{ item.status }} · {{ item.evidence }}</li>{% endfor %}
+                  </ul>
+                {% elif not job.gate.escalation %}
+                  —
+                {% endif %}
+                {% if job.gate.escalation %}<p>{{ job.gate.escalation }}</p>{% endif %}
+              </td>
+              <td>
+                {% if job.gate.gaps %}<ul>{% for gap in job.gate.gaps %}<li>{{ gap }}</li>{% endfor %}</ul>{% else %}—{% endif %}
+              </td>
+              <td>
+                {% if job.gate.advice %}<ul>{% for item in job.gate.advice[:2] %}<li>{{ item }}</li>{% endfor %}</ul>{% else %}—{% endif %}
+              </td>
+              <td>
+                <form method="post" action="{{ url_for('deliver', alias_id=job.id) }}">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                  <input type="hidden" name="manual_override" value="1">
+                  <button type="submit">投递</button>
+                </form>
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <p>暂无待投递岗位。</p>
+  {% endif %}
+{% endblock %}

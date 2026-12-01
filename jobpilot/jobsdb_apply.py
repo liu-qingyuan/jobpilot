@@ -12,6 +12,7 @@ from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from time import time
 from typing import Protocol
 from urllib.parse import urlsplit
 
@@ -293,8 +294,12 @@ def delivery_state(conn, *, platform, platform_job_id, now=None):
     path = Path(conn.execute("PRAGMA database_list").fetchone()["file"])
     for row in interrupted:
         claims = _attempt_claims(conn, state, row)
-        gate = _load_gate_summary(path.parent, row["id"])
-        detail = {"gate": gate} if gate is not None else {}
+        running_detail = row["detail"] or {}
+        if "override" in running_detail:
+            detail = {"override": running_detail["override"], "gate": running_detail["gate"]}
+        else:
+            gate = _load_gate_summary(path.parent, row["id"])
+            detail = {"gate": gate} if gate is not None else {}
         detail["reconcile_claims"] = sorted(claims)
         if confirmed and "apply" in claims:
             detail["source"] = "apply_evidence"
@@ -446,10 +451,10 @@ def _save_gate(data_dir, attempt_id, gate):
 
 
 def _gate_summary(gate):
-    return {key: value for key, value in gate.items() if key not in ("gaps", "evidence")}
+    return {key: value for key, value in gate.items() if key not in ("gaps", "evidence", "jd_sha256")}
 
 
-def _load_gate_summary(data_dir, attempt_id):
+def _load_gate(data_dir, attempt_id):
     try:
         with _gate_directory(data_dir, attempt_id) as directory:
             flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -459,12 +464,44 @@ def _load_gate_summary(data_dir, attempt_id):
                     return None
                 gate = json.load(stream)
         if isinstance(gate, dict):
-            summary = _gate_summary(gate)
             # A partial or invalid auxiliary file must not block ledger recovery.
-            json.dumps(summary, ensure_ascii=False, allow_nan=False).encode("utf-8")
-            return summary
+            json.dumps(gate, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            return gate
     except (OSError, ValueError, RecursionError):
         return None
+
+
+def _load_gate_summary(data_dir, attempt_id):
+    gate = _load_gate(data_dir, attempt_id)
+    return _gate_summary(gate) if gate is not None else None
+
+
+def latest_scored_review(data_dir, attempts):
+    """Return the original attempt ID and review from latest-first delivery history."""
+    for attempt in attempts:
+        detail = attempt["detail"] or {}
+        if "override" in detail:
+            continue  # A human override reuses an assessment already in the history.
+        summary = detail.get("gate")
+        stored = _load_gate(data_dir, attempt["id"]) or {}
+        if isinstance(summary, dict) and type(summary.get("score")) is int:
+            if stored.get("score") != summary["score"]:
+                stored = {}
+            return attempt["id"], {**stored, **summary}
+        if type(stored.get("score")) is int:
+            return attempt["id"], stored
+
+
+def _override_detail(data_dir, attempts, at):
+    review_id, gate = latest_scored_review(data_dir, attempts) or (None, None)
+    review = gate or {}
+    score, threshold = review.get("score"), review.get("threshold")
+    label = "未评分" if score is None else f"评分 {score}/阈值 {threshold if threshold is not None else '未记录'}"
+    return dict(gate=gate, override=dict(
+        review_attempt_id=review_id, score=score, threshold=threshold, at=at,
+        unsatisfied=[item["name"] for item in review.get("constraints", []) if item["status"] == "unsatisfied"],
+        message=f"人工放行（{label}）",
+    ))
 
 
 def _read_records(source, number, filename, reference):
@@ -538,8 +575,8 @@ def _job_for_gate(conn, platform_job_id, source):
 
 def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, source: DeliverySource,
                  filename, now=None, existing_document=None, reconcile_attempt=None, input_error=None,
-                 ai_provider: CompletionProvider | None = None):
-    """Run a delivery with an optional completion provider and the data directory's gate threshold."""
+                 ai_provider: CompletionProvider | None = None, manual_override=False):
+    """Run a delivery. Explicit human approval reuses the latest score and skips gate evaluation."""
     key = dict(platform=platform, platform_job_id=platform_job_id)
 
     def snapshot():
@@ -551,6 +588,8 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
     if skipped := skipped_delivery(state):
         return skipped
     db_path = Path(conn.execute("PRAGMA database_list").fetchone()["file"])
+    override_at = int(time()) if manual_override and now is None else now
+    override_detail = _override_detail(db_path.parent, state["attempts"], override_at) if manual_override else {}
 
     def content():
         return resume_bytes() if callable(resume_bytes) else bytes(resume_bytes)
@@ -570,8 +609,9 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
         previous = None
         reconcile_claims = set(state["claims"]) if input_error is None and state["needs_verification"] else set()
     # Under run.lock, new claim rows since this snapshot belong to the running attempt.
-    attempt_id = ledger._open_attempt(conn, **key, material_sha256=fingerprint, now=now, detail={
+    attempt_id = ledger._open_attempt(conn, **key, material_sha256=fingerprint, now=override_at, detail={
         "claims_at_start": state["claims"], "reconcile_claims": sorted(reconcile_claims),
+        **override_detail,
     })
     if attempt_id is None:
         return skipped_delivery(snapshot())
@@ -580,7 +620,7 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
     judge = "judge_upload"
     details = {"reconcile_attempt_id": reconcile_attempt["id"]} if reconcile_attempt is not None else {}
     gate = {}
-    gate_summary = None
+    gate_summary = override_detail.get("gate")
     evaluating_gate = False
 
     def observe(read=None):
@@ -594,6 +634,15 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
         if current.jd.strip() != reviewed.strip():
             raise _PreClaimStopped("门控不可用：受评 JD 与当前 JD 不一致，请更新岗位资料后重试")
 
+    def answer_missing(items):
+        nonlocal ai_provider
+        if ai_provider is None:
+            try:
+                ai_provider = CodexProvider(db_path.parent, default_threshold=_DEFAULT_GATE_THRESHOLD)
+            except Exception as exc:
+                raise DeliveryStopped(f"AI 作答不可用：{str(exc) or type(exc).__name__}") from exc
+        return job_answer.answer(job, jd, public_facts, items, provider=ai_provider)
+
     try:
         if input_error is not None:
             raise input_error
@@ -605,42 +654,49 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
             ledger.require_authorization(conn, platform=platform, action="upload", now=now)
         ledger.require_authorization(conn, platform=platform, action="apply", now=now)
 
-        evaluating_gate = True
-        try:
-            resume_text, resume_error = extract_resume_text(filename, original)
-            if resume_error is not None:
-                raise job_gate.GateEscalation(f"简历正文无法读取，无法核验经历类硬约束（{resume_error}）")
-            if ai_provider is None:
-                ai_provider = CodexProvider(db_path.parent, default_threshold=_DEFAULT_GATE_THRESHOLD)
-                config = ai_provider.config
-            else:
-                config = AIConfig.load(db_path.parent, default_threshold=_DEFAULT_GATE_THRESHOLD)
-            gate["threshold"] = config.threshold
+        if manual_override:
             job, jd = _job_for_gate(conn, platform_job_id, source)
+            reviewed_hash = (gate_summary or {}).get("jd_sha256")
+            if reviewed_hash is not None and hashlib.sha256(jd.strip().encode()).hexdigest() != reviewed_hash:
+                raise _PreClaimStopped("受评 JD 与当前 JD 不一致，请重新评分后再放行")
             public_facts = grouped_facts(conn)
-            assessment = job_gate.review(job, jd, public_facts, resume_text=resume_text, provider=ai_provider)
-            gate.update(asdict(assessment))
-            unmet = [item.name for item in assessment.constraints if item.status == "unsatisfied"]
-            if unmet:
-                gate["reason"] = "门控未通过：未满足 " + "、".join(unmet)
-            elif assessment.escalation is not None:
-                gate["reason"] = "AI 升级：" + assessment.escalation
-            elif assessment.score < config.threshold:
-                gate["reason"] = f"门控未通过：{assessment.score} 分，低于阈值 {config.threshold}"
-            else:
-                gate_summary = _gate_summary(gate)
-        except job_gate.GateEscalation as exc:
-            gate["escalation"] = str(exc)
-            gate["reason"] = "AI 升级：" + gate["escalation"]
-        except Exception as exc:
-            gate["reason"] = f"门控不可用：{str(exc) or type(exc).__name__}"
-        try:
-            _save_gate(db_path.parent, attempt_id, gate)
-        except Exception as exc:
-            raise _PreClaimStopped("门控不可用：无法保存评审证据", log_error=str(exc)) from exc
-        if "reason" in gate:
-            raise _PreClaimStopped(gate["reason"])
-        evaluating_gate = False
+        else:
+            evaluating_gate = True
+            try:
+                resume_text, resume_error = extract_resume_text(filename, original)
+                if resume_error is not None:
+                    raise job_gate.GateEscalation(f"简历正文无法读取，无法核验经历类硬约束（{resume_error}）")
+                if ai_provider is None:
+                    ai_provider = CodexProvider(db_path.parent, default_threshold=_DEFAULT_GATE_THRESHOLD)
+                    config = ai_provider.config
+                else:
+                    config = AIConfig.load(db_path.parent, default_threshold=_DEFAULT_GATE_THRESHOLD)
+                gate["threshold"] = config.threshold
+                job, jd = _job_for_gate(conn, platform_job_id, source)
+                public_facts = grouped_facts(conn)
+                assessment = job_gate.review(job, jd, public_facts, resume_text=resume_text, provider=ai_provider)
+                gate.update(asdict(assessment), jd_sha256=hashlib.sha256(jd.strip().encode()).hexdigest())
+                unmet = [item.name for item in assessment.constraints if item.status == "unsatisfied"]
+                if unmet:
+                    gate["reason"] = "门控未通过：未满足 " + "、".join(unmet)
+                elif assessment.escalation is not None:
+                    gate["reason"] = "AI 升级：" + assessment.escalation
+                elif assessment.score < config.threshold:
+                    gate["reason"] = f"门控未通过：{assessment.score} 分，低于阈值 {config.threshold}"
+                else:
+                    gate_summary = _gate_summary(gate)
+            except job_gate.GateEscalation as exc:
+                gate["escalation"] = str(exc)
+                gate["reason"] = "AI 升级：" + gate["escalation"]
+            except Exception as exc:
+                gate["reason"] = f"门控不可用：{str(exc) or type(exc).__name__}"
+            try:
+                _save_gate(db_path.parent, attempt_id, gate)
+            except Exception as exc:
+                raise _PreClaimStopped("门控不可用：无法保存评审证据", log_error=str(exc)) from exc
+            if "reason" in gate:
+                raise _PreClaimStopped(gate["reason"])
+            evaluating_gate = False
 
         first = observe()
         check_reviewed_jd(first, jd)
@@ -655,9 +711,7 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
         refresh_questionnaire = getattr(source, 'refresh_questionnaire', None)
 
         try:
-            planned = plan_questionnaire(
-                first, answers, lambda items: job_answer.answer(job, jd, public_facts, items, provider=ai_provider),
-            )
+            planned = plan_questionnaire(first, answers, answer_missing)
             # Even preselected answers must be read from the page after planning.
             if planned:
                 source.answer(planned)
@@ -773,12 +827,18 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
     except _PreClaimStopped as exc:
         status, trigger = "STOPPED", str(exc)
         if exc.questions is None:
-            gate["reason"] = trigger
-            detail = dict(source="job_gate", gate=gate)
+            if manual_override:
+                detail = dict(source="manual_override")
+            else:
+                gate["reason"] = trigger
+                detail = dict(source="job_gate", gate=gate)
         else:
             details["questions"] = exc.questions
             detail = dict(source="job_answer", gate=gate_summary, url=last_url, **details)
-        if exc.log_error is None:
+        detail.update(override_detail)
+        if manual_override:
+            detail["evidence_path"] = str(db_path)
+        elif exc.log_error is None:
             detail["evidence_path"] = str(db_path.parent / "evidence" / str(attempt_id))
         else:
             detail.update(evidence_path=str(db_path), log_error=exc.log_error)
@@ -804,6 +864,7 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
                                       reconcile_attempt_evidence_path=(previous["detail"] or {}).get("evidence_path"))
         if gate_summary is not None:
             detail["gate"] = gate_summary
+        detail.update(override_detail)
         _save_diagnostics(db_path, attempt_id, detail)
         ledger.finish_attempt(conn, attempt_id, state=outcome, stage=stage, reason=reason, detail=detail, now=now)
         if outcome == "delivered":
@@ -816,6 +877,7 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
                 trigger = reason
     else:
         detail = dict(source="judge_submit", filename=filename, gate=gate_summary, **details)
+        detail.update(override_detail)
         _save_diagnostics(db_path, attempt_id, detail)
         ledger.finish_attempt(conn, attempt_id, state="delivered", detail=detail, now=now)
         status, trigger = "SUBMITTED", ""

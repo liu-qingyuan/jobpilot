@@ -123,7 +123,7 @@ def test_profile_shows_local_management_and_platform_summary(client, app):
     ]
     assert [(visible_text(link), link.get("href"), link.get("aria-current"))
             for link in profile.findall(".//nav/a")] == [
-        ("工作台", "/", None), ("公共简历", "/profile", "page"), ("待处理", "/inbox", None),
+        ("工作台", "/", None), ("公共简历", "/profile", "page"), ("待处理", "/inbox", None), ("评分池", "/pool", None),
     ]
     assert profile.find(".//footer/a[@href='/'][.='返回工作台']") is not None
     assert profile.find(".//script") is None
@@ -1236,7 +1236,7 @@ def test_navigation_assets_and_forms_stay_local(client):
         page_ids[path] = {element.attrib["id"] for element in document.iter() if "id" in element.attrib}
         nav_links = document.findall(".//nav/a")
         assert [(visible_text(link), link.attrib["href"]) for link in nav_links] == [
-            ("工作台", "/"), ("公共简历", "/profile"), ("待处理", "/inbox"),
+            ("工作台", "/"), ("公共简历", "/profile"), ("待处理", "/inbox"), ("评分池", "/pool"),
         ]
         assert not any(element.tag in {"iframe", "base"}
                        for element in document.iter())
@@ -1248,6 +1248,8 @@ def test_navigation_assets_and_forms_stay_local(client):
             expected = ["/profile/facts"] * 6 + ["/profile/resumes"]
         elif path.startswith("/vacancies/jobsdb-"):
             expected = [path + "/deliver"]
+        elif path == "/pool":
+            expected = [f"/vacancies/jobsdb-{job}/deliver" for job in ("cedar", "field", "naze")]
         assert [form.attrib["action"] for form in forms] == expected
         for form in forms:
             assert form.attrib["method"].lower() == "post"
@@ -1281,7 +1283,7 @@ def test_navigation_assets_and_forms_stay_local(client):
         assert "default-src 'none'" in policy and "form-action 'self'" in policy
 
     assert visited == {
-        "/", "/profile", "/inbox", "/platforms/boss", "/platforms/jobsdb", "/platforms/offertoday",
+        "/", "/profile", "/inbox", "/pool", "/platforms/boss", "/platforms/jobsdb", "/platforms/offertoday",
         "/vacancies/boss-shio", "/vacancies/jobsdb-cedar",
         "/vacancies/boss-tide", "/vacancies/jobsdb-field",
         "/vacancies/boss-kita", "/vacancies/jobsdb-naze", "/vacancies/offertoday-isle",
@@ -1519,6 +1521,72 @@ def test_local_profile_writes_require_csrf_and_same_origin(client, data_dir, sam
 def post_delivery(client):
     return client.post(VACANCY + "/deliver", data={"csrf_token": token(client, VACANCY)},
                        headers={"Origin": "http://localhost"})
+
+
+@pytest.mark.parametrize("unmet", [[], ["叉车执照"]])
+def test_pool_override_reuses_failed_review_and_submits(client, sample_data, materials, monkeypatch, unmet):
+    constraints = [dict(name=name, status="unsatisfied", evidence="未列持证证明") for name in unmet]
+    provider = FakeAI(score=62, constraints=constraints, gaps=["补强材料"])
+    write_ai_config(materials.directory, threshold=65)
+    fake_codex(monkeypatch, provider=provider)
+    monkeypatch.setattr(jobsdb_delivery, "JobsDBSource", lambda *_: materials)
+    assert "门控未通过" in post_delivery(client).get_data(as_text=True)
+    assert materials.actions() == [] and len(provider.messages) == 1
+    sample_data.row_factory = sqlite3.Row
+    previous = ledger.attempt_history(sample_data, platform="jobsdb", platform_job_id=JOB)[0]
+    assert "override" not in previous["detail"]
+
+    form = page(client, "/pool").find(f".//form[@action='{VACANCY}/deliver']")
+    fields = {field.get("name"): field.get("value") for field in form.findall("input")}
+    for rejected_fields, headers in (({"manual_override": "1"}, {}), (fields, {"Origin": "https://example.org"})):
+        assert client.post(form.get("action"), data=rejected_fields, headers=headers).status_code == 403
+    assert materials.actions() == [] and len(provider.messages) == 1
+
+    response = client.post(form.get("action"), data=fields, headers={"Origin": "http://localhost"})
+    assert response.status_code == 200
+    assert "人工放行（评分 62/阈值 65）" in response.get_data(as_text=True)
+    attempt = ledger.attempt_history(sample_data, platform="jobsdb", platform_job_id=JOB)[0]
+    assert attempt["state"] == "delivered" and attempt["detail"]["gate"] == previous["detail"]["gate"]
+    override = attempt["detail"]["override"]
+    assert override == dict(score=62, threshold=65, at=attempt["started_at"], unsatisfied=unmet,
+                            review_attempt_id=previous["id"], message="人工放行（评分 62/阈值 65）")
+    assert materials.actions() == ["upload", "apply"] and len(provider.messages) == 1
+    print(json.dumps(override, ensure_ascii=False))
+    assert "SKIPPED" in client.post(form.get("action"), data=fields).get_data(as_text=True)
+    assert materials.actions() == ["upload", "apply"] and len(provider.messages) == 1
+
+
+@pytest.mark.parametrize("authorized", [False, True])
+def test_unscored_pool_override_respects_authorization(client, sample_data, materials, monkeypatch, authorized):
+    provider = FakeAI(score=62)
+    fake_codex(monkeypatch, provider=provider)
+    monkeypatch.setattr(jobsdb_delivery, "JobsDBSource", lambda *_: materials)
+    if not authorized:
+        sample_data.execute("DELETE FROM authorization WHERE action='apply'")
+    response = client.post(VACANCY + "/deliver", data={"csrf_token": token(client, "/pool"), "manual_override": "1"})
+    assert response.status_code == 200 and "人工放行（未评分）" in response.get_data(as_text=True)
+    sample_data.row_factory = sqlite3.Row
+    attempt = ledger.attempt_history(sample_data, platform="jobsdb", platform_job_id=JOB)[0]
+    override = attempt["detail"]["override"]
+    assert override["score"] is override["threshold"] is override["review_attempt_id"] is None
+    assert attempt["state"] == ("delivered" if authorized else "failed")
+    assert materials.actions() == (["upload", "apply"] if authorized else [])
+    assert provider.messages == []
+
+
+def test_pool_override_stops_if_reader_updates_the_reviewed_jd(client, sample_data, materials, monkeypatch):
+    provider = FakeAI(score=62)
+    fake_codex(monkeypatch, provider=provider)
+    monkeypatch.setattr(jobsdb_delivery, "JobsDBSource", lambda *_: materials)
+    assert "门控未通过" in post_delivery(client).get_data(as_text=True)
+    sample_data.execute("UPDATE jobsdb_description SET jd='新版 JD' WHERE alias_id='jobsdb-cedar'")
+    response = client.post(VACANCY + "/deliver", data={"csrf_token": token(client, "/pool"), "manual_override": "1"})
+    assert "受评 JD 与当前 JD 不一致" in response.get_data(as_text=True)
+    sample_data.row_factory = sqlite3.Row
+    current, previous = ledger.attempt_history(sample_data, platform="jobsdb", platform_job_id=JOB)
+    assert current["state"] == "failed"
+    assert current["detail"]["override"]["review_attempt_id"] == previous["id"]
+    assert materials.actions() == [] and materials.reads == 0 and len(provider.messages) == 1
 
 
 @pytest.fixture

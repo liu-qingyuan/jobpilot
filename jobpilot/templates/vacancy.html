@@ -52,6 +52,9 @@
           </form>
           {% if result %}
             <p>本次投递结果：{{ result.status }} {{ public_reason(result.attempt.reason) if result.attempt and result.attempt.state == "failed" else result.reason }}</p>
+            {% if result.attempt and result.attempt.detail and result.attempt.detail.override %}
+              <p>{{ result.attempt.detail.override.message }}</p>
+            {% endif %}
             {% if result.questions %}
               <ul aria-label="岗位问卷">
                 {% for name, question in result.questions.items() %}

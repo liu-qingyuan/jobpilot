@@ -511,6 +511,7 @@ def create_app(data_dir: Path) -> Flask:
                         result = jobsdb_apply.run_delivery(
                             writer, **key, resume_bytes=lambda: jobsdb_apply.read_resume(resume),
                             answers=answers, filename=resume.name, source=source, existing_document=document,
+                            manual_override=request.form.get("manual_override") == "1",
                         )
         except jobsdb_apply.RunLocked as exc:
             abort(409, str(exc))
@@ -533,7 +534,7 @@ def create_app(data_dir: Path) -> Flask:
         labels = ("发现", "匹配", "备料", job["contact_label"], "回执")
         gate_review = None
         for attempt in (job["ledger_status"] or {}).get("attempts", ()):
-            gate = (attempt["detail"] or {}).get("gate", {})
+            gate = (attempt["detail"] or {}).get("gate") or {}
             if "score" in gate:
                 gate_review = gate
                 break
@@ -543,5 +544,28 @@ def create_app(data_dir: Path) -> Flask:
     @app.get("/inbox")
     def inbox():
         return render_template("inbox.html", todos=read_todos(db()))
+
+    @app.get("/pool")
+    def pool():
+        conn = db()
+        jobs = []
+        for row in conn.execute("""
+            SELECT a.id, a.channel, a.platform_job_id, v.title, v.company
+            FROM vacancy_alias AS a JOIN vacancy AS v ON v.id = a.vacancy_id
+            WHERE a.channel = 'jobsdb' AND NOT EXISTS (
+                SELECT 1 FROM delivery_attempt AS d
+                WHERE d.platform = a.channel AND d.platform_job_id = a.platform_job_id AND d.state = 'delivered'
+            )
+            ORDER BY CASE WHEN a.platform_job_id NOT GLOB '*[^0-9]*'
+                          THEN CAST(a.platform_job_id AS INTEGER) END NULLS LAST, a.platform_job_id, a.id
+        """):
+            number = row["platform_job_id"]
+            attempts = ledger.attempt_history(conn, platform=row["channel"], platform_job_id=number)
+            review = jobsdb_apply.latest_scored_review(database.parent, attempts)
+            platform_url = (f"https://hk.jobsdb.com/job/{number}" if is_live_job(row)
+                            else url_for("platform", channel="jobsdb"))
+            jobs.append(dict(row, gate=review[1] if review else {}, platform_url=platform_url))
+        jobs.sort(key=lambda job: ("score" not in job["gate"], -job["gate"].get("score", 0)))
+        return render_template("pool.html", jobs=jobs)
 
     return app

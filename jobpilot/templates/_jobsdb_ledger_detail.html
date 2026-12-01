@@ -10,7 +10,9 @@
       {% for a in status.attempts %}
         <tr><td>{{ utc_time(a.started_at) }}</td><td>{{ attempt_label(a) }}</td>
           <td>{{ {'materials':'材料交接', 'submit':'提交', 'reconcile':'只读对账'}.get(a.stage, '—') }}</td>
-          <td>{{ public_reason(a.reason) or '—' }}</td><td>{{ (a.detail or {}).get('evidence_path', 'jobpilot.sqlite3') }}</td></tr>
+          {% set override = (a.detail or {}).get('override') %}
+          <td>{% if override %}{{ override.message }}{% if a.reason %} · {% endif %}{% endif %}{{ public_reason(a.reason) or ('' if override else '—') }}</td>
+          <td>{{ (a.detail or {}).get('evidence_path', 'jobpilot.sqlite3') }}</td></tr>
       {% else %}
         <tr><td colspan="5">尚无投递记录</td></tr>
       {% endfor %}

@@ -205,6 +205,12 @@ dd:last-child { margin-bottom: 0; }
 .next-step a { display: inline-block; margin-top: .6rem; }
 .more { padding: 1rem; }
 .more summary { color: var(--forest); font-weight: 650; cursor: pointer; }
+.score-pool { overflow-x: auto; }
+.score-pool table { width: 100%; border-collapse: collapse; }
+.score-pool th, .score-pool td { padding: .65rem; text-align: left; vertical-align: top; }
+.score-pool tr + tr, .score-pool tbody { border-top: 1px solid var(--line); }
+.score-pool thead, .score-pool button { white-space: nowrap; }
+.score-pool ul { margin: 0; padding-inline-start: 1.2rem; }
 #job-facts { scroll-margin-top: 1rem; }
 .timeline ol {
   margin: 1rem 1.25rem;

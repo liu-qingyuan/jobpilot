@@ -200,6 +200,8 @@ class Summary:
     skipped: int = 0
     reason: str = ""
     keep_window: bool = False
+    encountered_challenge: bool = False
+    encountered_login: bool = False
 
 
 class StopRead(Exception):
@@ -242,12 +244,19 @@ def recognized(page, target):
 
 
 async def read_jobs(load, save, *, url=LIST_URL, limit=40, seconds=120, wait_seconds=DEFAULT_WAIT,
-                    no_wait=False, wait_for_user=None, solve=None, clock=monotonic):
-    """load(url, 剩余秒数) 仅导航并观察。no_wait 在人工断点保留窗口并直接返回。"""
+                    no_wait=False, wait_for_user=None, solve=None, clock=monotonic, keep_window_on_stop=True):
+    """load(url, 剩余秒数) 仅导航并观察。no_wait 在人工断点直接返回。"""
     validate(url, limit, seconds, wait_seconds)
     deadline = clock() + seconds
     human_seconds = wait_seconds
     result = Summary()
+    disposition = "窗口已保留" if keep_window_on_stop else "本轮结束后关闭标签"
+
+    def observe_breakpoint(page):
+        reason = page.stop_reason()
+        result.encountered_challenge |= reason == CHALLENGE
+        result.encountered_login |= reason == LOGIN
+        return reason
 
     def remaining():
         left = deadline - clock()
@@ -261,7 +270,7 @@ async def read_jobs(load, save, *, url=LIST_URL, limit=40, seconds=120, wait_sec
         async with asyncio.timeout(left):
             page = await load(target, left)
         remaining()
-        reason = page.stop_reason()
+        reason = observe_breakpoint(page)
         attempts = 0
         resolved = False
         retry = reason == CHALLENGE
@@ -277,7 +286,7 @@ async def read_jobs(load, save, *, url=LIST_URL, limit=40, seconds=120, wait_sec
             left = remaining()
             async with asyncio.timeout(left):
                 page = await load(target, left)
-            reason = page.stop_reason()
+            reason = observe_breakpoint(page)
             resolved = not reason and recognized(page, target)
             if resolved:
                 print("JobsDB 安全验证已通过，继续读取。", flush=True)
@@ -299,7 +308,7 @@ async def read_jobs(load, save, *, url=LIST_URL, limit=40, seconds=120, wait_sec
                 print(f"自动求解 {attempts} 次后仍有 JobsDB 安全验证，浏览器窗口已保留，"
                       "转入人工处理。", flush=True)
         if no_wait and reason in (LOGIN, CHALLENGE):
-            raise StopRead(f"{reason}，窗口已保留，需要人工处理。", keep_window=True)
+            raise StopRead(f"{reason}，{disposition}，需要人工处理。", keep_window=True)
         if reason in (LOGIN, CHALLENGE) and wait_for_user:
             started = clock()
             try:
@@ -309,10 +318,10 @@ async def read_jobs(load, save, *, url=LIST_URL, limit=40, seconds=120, wait_sec
                 if elapsed >= human_seconds:
                     raise TimeoutError
             except TimeoutError:
-                raise StopRead(f"{reason}，人工等待已满 {wait_seconds} 秒，窗口已保留。", keep_window=True) from None
+                raise StopRead(f"{reason}，人工等待已满 {wait_seconds} 秒，{disposition}。", keep_window=True) from None
             deadline += elapsed
             human_seconds -= elapsed
-            reason = page.stop_reason()
+            reason = observe_breakpoint(page)
         if reason:
             raise StopRead(reason)
         remaining()
@@ -349,7 +358,7 @@ async def read_jobs(load, save, *, url=LIST_URL, limit=40, seconds=120, wait_sec
             url = listing.next_url
         result.reason = f"达到 {limit} 岗上限" if len(numbers) == limit else "列表没有下一页"
     except StopRead as exc:
-        result.keep_window = exc.keep_window
+        result.keep_window = exc.keep_window and keep_window_on_stop
         result.status = "stopped"
         result.reason = str(exc) or DEADLINE
     except TimeoutError as exc:
@@ -362,7 +371,7 @@ async def read_jobs(load, save, *, url=LIST_URL, limit=40, seconds=120, wait_sec
 
 
 class BrowserPages:
-    def __init__(self, page, evidence=None, solver=None):
+    def __init__(self, page, evidence=None, solver=None, *, keep_window_on_stop=True):
         self.page = page
         self.evidence = evidence
         self.solver = solver
@@ -371,6 +380,8 @@ class BrowserPages:
         self.status = 200
         self.header_challenge = False
         self.challenge_resolved = False
+        self.keep_window_on_stop = keep_window_on_stop
+        self.human_breakpoints = set()
         page.on("response", self._response)
 
     def _response(self, response):
@@ -459,10 +470,12 @@ class BrowserPages:
         number = platform_job_id(target)
         destination = destination or ("原岗位详情页" if number else "岗位列表页")
         if reason == CHALLENGE and self.challenge_resolved:
-            raise StopRead("恢复后再次出现 JobsDB 安全验证，已停止读取并保留窗口。", keep_window=True)
+            disposition = "并保留窗口" if self.keep_window_on_stop else "并关闭本轮标签"
+            raise StopRead(f"恢复后再次出现 JobsDB 安全验证，已停止读取{disposition}。", keep_window=True)
         if reason == CHALLENGE and self.solves:
+            close_hint = "，完成后请关闭整个窗口" if self.keep_window_on_stop else ""
             print(f"自动求解 {self.solves} 次未通过 JobsDB 安全验证，浏览器窗口已保留。"
-                  "等待期间专用 Chrome 仍占用 profile，完成后请关闭整个窗口。", flush=True)
+                  f"等待期间专用 Chrome 仍占用 profile{close_hint}。", flush=True)
         action = "JobsDB 的安全验证" if reason == CHALLENGE else "JobsDB 登录"
         print(f"【需要你操作】请在浏览器窗口里完成 {action}，完成后停留在{destination}即可自动继续。"
               f"剩余人工时间 {seconds:.0f} 秒。", flush=True)
@@ -483,6 +496,8 @@ class BrowserPages:
                     return page
                 continue
             reason = page.stop_reason()
+            if reason in (CHALLENGE, LOGIN):
+                self.human_breakpoints.add(reason)
             if reason and reason not in (LOGIN, CHALLENGE):
                 return page
             if reason == CHALLENGE:
@@ -494,6 +509,14 @@ class BrowserPages:
                     self.challenge_resolved = True
                     await self.capture()
                 return page
+
+
+async def _close_tab(page):
+    try:
+        async with asyncio.timeout(5):
+            await page.close()
+    except Exception as exc:
+        _report_failure("关闭本轮标签", exc)
 
 
 @asynccontextmanager
@@ -508,11 +531,23 @@ async def chrome_tab(connection):
         # 新版 Playwright 可保留现有 context 的显示与下载设置。
         options = {"no_defaults": True} if "no_defaults" in signature(connect).parameters else {}
         browser = await connect(connection.ws_url, **options)
-        yield await browser.contexts[0].new_page()
+        opening = asyncio.create_task(browser.contexts[0].new_page())
+        try:
+            page = await asyncio.shield(opening)
+        except asyncio.CancelledError:
+            # Chrome may already have created the tab even though its response is still in flight.
+            try:
+                page = await asyncio.wait_for(opening, timeout=5)
+            except Exception as exc:
+                _report_failure("等待本轮标签创建以便关闭", exc)
+            else:
+                await _close_tab(page)
+            raise
+        yield page
 
 
 async def run_browser(data_dir, url, limit, seconds, *, wait_seconds=DEFAULT_WAIT, no_wait=False,
-                      attach=None, solver=None):
+                      attach=None, solver=None, keep_window_on_stop=True):
     connection = await jobsdb_chrome.endpoint(data_dir, attach)
     result = None
     keep = False
@@ -526,22 +561,21 @@ async def run_browser(data_dir, url, limit, seconds, *, wait_seconds=DEFAULT_WAI
                         solver = AsyncSolver()
                     except Exception as exc:
                         _report_failure("加载自动求解器", exc)
-                source = BrowserPages(page, path.parent / "evidence", solver=solver)
+                source = BrowserPages(page, path.parent / "evidence", solver=solver,
+                                      keep_window_on_stop=keep_window_on_stop)
                 with closing(storage.connect(path)) as db:
                     result = await read_jobs(source.load, lambda job: save_job(db, job), url=url,
                                              limit=limit, seconds=seconds, wait_seconds=wait_seconds,
                                              no_wait=no_wait, wait_for_user=source.wait_for_user,
-                                             solve=source.solve)
+                                             solve=source.solve, keep_window_on_stop=keep_window_on_stop)
+                result.encountered_challenge |= CHALLENGE in source.human_breakpoints
+                result.encountered_login |= LOGIN in source.human_breakpoints
             finally:
                 if page.is_closed():
                     if result is not None:
                         result.keep_window = False
                 elif result is None or not result.keep_window:
-                    try:
-                        async with asyncio.timeout(5):
-                            await page.close()
-                    except Exception as exc:
-                        _report_failure("关闭本轮标签", exc)
+                    await _close_tab(page)
         if result is not None and result.keep_window:
             print("窗口保留：Chrome 的 profile 仍被占用。请完成人工操作后关闭专用 Chrome，"
                   "再运行读取或投递。", flush=True)

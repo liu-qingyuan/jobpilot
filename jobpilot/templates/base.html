@@ -16,6 +16,7 @@
           <a href="{{ url_for('home') }}"{% if request.endpoint == 'home' %} aria-current="page"{% endif %}>工作台</a>
           <a href="{{ url_for('profile') }}"{% if request.endpoint == 'profile' %} aria-current="page"{% endif %}>公共简历</a>
           <a href="{{ url_for('inbox') }}"{% if request.endpoint == 'inbox' %} aria-current="page"{% endif %}>待处理</a>
+          <a href="{{ url_for('pool') }}"{% if request.endpoint == 'pool' %} aria-current="page"{% endif %}>评分池</a>
         </nav>
       </div>
     </header>
