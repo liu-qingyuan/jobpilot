@@ -31,3 +31,8 @@
   > 独立问卷答案只在问卷页可读；平台若每次 Back 都随机改写且前两次重进读到的值恰好都匹配，最后一次 Back 造成的隐藏变化只能在前往复核时发现，新上传此时可能已占位、扣量并交接材料，随后进入只读对账；复用 upload 证据时回读仍在申请占位前
 
 - 2026-12-01　门控与作答紧邻不可回滚动作。**「认为没变化」是这一族缺陷的共同根因**。门控停手不能漏进对账，问卷快照不能替掉实际回读，跨页返回后必须重读。[#18 提交 `685197f`](https://github.com/liu-qingyuan/jobpilot/commit/685197f571d0120d180e02399061ed9a11705304) · [#19 提交 `518df1a`](https://github.com/liu-qingyuan/jobpilot/commit/518df1ab4d6f87e0e6d8765272f5c891eeb7dc98) · [#20 提交 `4f9dd4f`](https://github.com/liu-qingyuan/jobpilot/commit/4f9dd4f7f7ac49595b497b6899206b0ff995bbb9)
+
+## 自动提交交付
+
+- 2026-12-01　#21 将自动提交设为默认。用户从 CLI 或岗位页显式发起后，投递流程通过现有检查即提交。CLI 的 `--submit` 保留为兼容别名。授权上限与已投递时的 `SKIPPED` 是取消人工提交确认后仅剩的两道刹车。[#21 提交 `d4249c9`](https://github.com/liu-qingyuan/jobpilot/commit/d4249c957ad13e2da265603852d8460f5bf9ac11) · [#21 交付证据](https://github.com/liu-qingyuan/jobpilot/issues/21#issuecomment-7299303996)
+- 2026-12-01　**任何平台动作前先预检本次所需的 upload/apply 授权**，否则会「先传简历再告诉你没额度」。首次交接材料时两项都检查，复用同岗已取证材料时检查 apply。所需授权不可用时，投递在打开浏览器、取得占位和扣量前停止。[#21 交付证据](https://github.com/liu-qingyuan/jobpilot/issues/21#issuecomment-7299303996)
