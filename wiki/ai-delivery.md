@@ -22,3 +22,12 @@
 
 - 2026-12-01　#19 交付 JobsDB 单选、多选和下拉问卷的 AI 作答。显式配置优先，AI 根据岗位信息、公共简历事实和当页缺题的可选项一次返回整批选值。适配器将批内标识映射到控件，在 claim 前读取页面结构和实际选值。非法选值、升级或回读不符时，尝试直接记为材料阶段停手，待处理保留题面、选项及原因。[提交 `518df1a`](https://github.com/liu-qingyuan/jobpilot/commit/518df1ab4d6f87e0e6d8765272f5c891eeb7dc98) · [#19 交付证据](https://github.com/liu-qingyuan/jobpilot/issues/19#issuecomment-7298245252)
 - 2026-12-01　**门控与作答都紧邻不可回滚的平台动作，任何失败路径都必须先停手；尤其不能因为「看起来没变化」跳过真实回读或让停手漏进对账**。[#18 提交 `685197f`](https://github.com/liu-qingyuan/jobpilot/commit/685197f571d0120d180e02399061ed9a11705304) · [#19 提交 `518df1a`](https://github.com/liu-qingyuan/jobpilot/commit/518df1ab4d6f87e0e6d8765272f5c891eeb7dc98)
+
+## 文本框交付
+
+- 2026-12-01　#20 将 JobsDB 的单行和多行文本控件作为 `text` 作答项。显式配置优先，缺题由 AI 作答。有效文本原样写入并逐条回读。空白或超出 `maxlength` 时，整批在写入前停手。缺省上限为 2,000 个 UTF-16 代码单元。本票取消生成文本的事实溯源检查。待处理页只显示文本题的题意。[#20 提交 `4f9dd4f`](https://github.com/liu-qingyuan/jobpilot/commit/4f9dd4f7f7ac49595b497b6899206b0ff995bbb9) · [#20 交付证据](https://github.com/liu-qingyuan/jobpilot/issues/20#issuecomment-7298852730)
+- 2026-12-01　独立问卷占位前的前两次 Back 都会重进问卷，回读结构与实际值。最后一次 Back 留在选文档页，核对该页可见的问卷状态。已知限制如下。[功能记录](../docs/features/local-workbench.md#限制与剩余)
+
+  > 独立问卷答案只在问卷页可读；平台若每次 Back 都随机改写且前两次重进读到的值恰好都匹配，最后一次 Back 造成的隐藏变化只能在前往复核时发现，新上传此时可能已占位、扣量并交接材料，随后进入只读对账；复用 upload 证据时回读仍在申请占位前
+
+- 2026-12-01　门控与作答紧邻不可回滚动作。**「认为没变化」是这一族缺陷的共同根因**。门控停手不能漏进对账，问卷快照不能替掉实际回读，跨页返回后必须重读。[#18 提交 `685197f`](https://github.com/liu-qingyuan/jobpilot/commit/685197f571d0120d180e02399061ed9a11705304) · [#19 提交 `518df1a`](https://github.com/liu-qingyuan/jobpilot/commit/518df1ab4d6f87e0e6d8765272f5c891eeb7dc98) · [#20 提交 `4f9dd4f`](https://github.com/liu-qingyuan/jobpilot/commit/4f9dd4f7f7ac49595b497b6899206b0ff995bbb9)
