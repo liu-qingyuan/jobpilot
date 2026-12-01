@@ -17,3 +17,8 @@
 
 - 2026-12-01　#18 交付 JobsDB 投递前的 AI 匹配门控。评审通过后继续投递，门控停手进入待处理并保留评审证据。[提交 `685197f`](https://github.com/liu-qingyuan/jobpilot/commit/685197f571d0120d180e02399061ed9a11705304) · [#18 交付证据](https://github.com/liu-qingyuan/jobpilot/issues/18#issuecomment-7297815293) · [ADR 0006](../docs/adr/0006-jobsdb-delivery-gate.md)
 - 2026-12-01　门控紧邻对账。进入对账前，所有门控失败路径都必须先被识别为停手，否则对账可能把本次尝试改写为已投递。判定所依据的不变量是「无 claim 不得判送达」。[#18 交付证据](https://github.com/liu-qingyuan/jobpilot/issues/18#issuecomment-7297815293)
+
+## 问卷作答交付
+
+- 2026-12-01　#19 交付 JobsDB 单选、多选和下拉问卷的 AI 作答。显式配置优先，AI 根据岗位信息、公共简历事实和当页缺题的可选项一次返回整批选值。适配器将批内标识映射到控件，在 claim 前读取页面结构和实际选值。非法选值、升级或回读不符时，尝试直接记为材料阶段停手，待处理保留题面、选项及原因。[提交 `518df1a`](https://github.com/liu-qingyuan/jobpilot/commit/518df1ab4d6f87e0e6d8765272f5c891eeb7dc98) · [#19 交付证据](https://github.com/liu-qingyuan/jobpilot/issues/19#issuecomment-7298245252)
+- 2026-12-01　**门控与作答都紧邻不可回滚的平台动作，任何失败路径都必须先停手；尤其不能因为「看起来没变化」跳过真实回读或让停手漏进对账**。[#18 提交 `685197f`](https://github.com/liu-qingyuan/jobpilot/commit/685197f571d0120d180e02399061ed9a11705304) · [#19 提交 `518df1a`](https://github.com/liu-qingyuan/jobpilot/commit/518df1ab4d6f87e0e6d8765272f5c891eeb7dc98)
