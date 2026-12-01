@@ -1,0 +1,14 @@
+# AI 门控与自动投递
+
+2026-12-01　本页记录当日的投递决策。Provider 由 #17 交付，门控、表单作答与自动提交是 #15 的后续实施范围。[提交 `038a478c48056ada079cb5fce4b93f5b1d506664`](https://github.com/liu-qingyuan/jobpilot/commit/038a478c48056ada079cb5fce4b93f5b1d506664) · [#17 交付证据](https://github.com/liu-qingyuan/jobpilot/issues/17#issuecomment-7297045607) · [#15 父规格](https://github.com/liu-qingyuan/jobpilot/issues/15)
+
+## Provider
+
+- 2026-12-01　采用本机已登录的 Codex CLI，取代自建 OAuth 和直连 HTTP 方案。Codex 管理授权、续期和请求协议，JobPilot 通过 stdin 传入请求，从最终答案文件读取补全结果。[#17](https://github.com/liu-qingyuan/jobpilot/issues/17) · [ADR 0005](../docs/adr/0005-chatgpt-plan-provider.md#方案取舍)
+- 2026-12-01　调用依赖 POSIX、本机 CLI 版本、ChatGPT 登录态、模型权限及订阅额度。登录探测读取本机配置，补全忽略用户配置，keyring 行为可能有差异。已验证固定文本补全，实测未触发会话续期。Provider 失败时停止当前请求。[#17 交付证据](https://github.com/liu-qingyuan/jobpilot/issues/17#issuecomment-7297045607) · [ADR 0005](../docs/adr/0005-chatgpt-plan-provider.md#实测与约束)
+
+## 投递流程
+
+- 2026-12-01　门控先用 JD 和公共简历事实判断岗位是否可投，由 AI 识别硬约束。通过后才逐页调用 AI 作答，代码读取控件、验证选值并执行页面动作。评审不通过或作答缺乏依据时进入待处理。[#15 父规格](https://github.com/liu-qingyuan/jobpilot/issues/15) · [#15 修订](https://github.com/liu-qingyuan/jobpilot/issues/15#issuecomment-7296029116)
+- 2026-12-01　从 CLI 或岗位页显式发起后，流程按评审与作答结果继续上传、提交和取证。保留已投递跳过、运行锁和 upload/apply 授权上限。[#15 父规格](https://github.com/liu-qingyuan/jobpilot/issues/15)
+- 2026-12-01　答案库与文本机器护栏不纳入本阶段。控件选值仍由代码校验，AI 无法作答时沿用现有停手流程并保留题面。[#15 父规格](https://github.com/liu-qingyuan/jobpilot/issues/15) · [#15 修订](https://github.com/liu-qingyuan/jobpilot/issues/15#issuecomment-7296029116)
