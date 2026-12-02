@@ -4,10 +4,9 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
-from patchright.sync_api import TimeoutError as PatchrightTimeout
+from patchright.sync_api import Error as PatchrightError
 
 from apply_worker import FILE, JOB, KEY, URL, Source, authorize_delivery, deliver, write_ai_config
 from jobpilot import jobsdb_apply_cli as cli, ledger, storage
@@ -217,21 +216,19 @@ class InlinePage:
         return getattr(self.dom, name)
 
 
-def test_reconcile_detail_marker_confirms_delivery_without_jd_or_history(db, tmp_path, offline_dom):
+@pytest.mark.parametrize("detail", [
+    pytest.param('<span data-automation="account name">Account</span>'
+                 '<p data-automation="jobAdDetails">Description</p>', id="with-jd"),
+    pytest.param("", id="without-jd"),
+])
+def test_reconcile_detail_marker_confirms_delivery(db, tmp_path, offline_dom, detail):
     from jobpilot.jobsdb_delivery import JobsDBSource
 
     db.execute("INSERT INTO attempt VALUES ('jobsdb', ?, ?, 1)", (JOB, SHA))
     db.execute("INSERT INTO claim VALUES ('jobsdb', ?, 'upload', NULL, 2)", (JOB,))
     before = snapshot(db, ("claim", "authorization", "attempt"))
 
-    class NoDescription(InlinePage):
-        def locator(self, selector):
-            control = self.dom.locator(selector)
-            if selector == '[data-automation="jobAdDetails"]':
-                return Mock(wraps=control, wait_for=Mock(side_effect=PatchrightTimeout("JD is absent")))
-            return control
-
-    page = NoDescription(offline_dom, {URL: "<p>You applied on 3 Dec 2026</p>"})
+    page = InlinePage(offline_dom, {URL: detail + "<p>You applied on 3 Dec 2026</p>"})
     source = JobsDBSource(JOB, tmp_path)
     source.page = page
 
@@ -239,57 +236,79 @@ def test_reconcile_detail_marker_confirms_delivery_without_jd_or_history(db, tmp
 
     assert result["status"] == "SUBMITTED"
     assert result["attempt"]["state"] == "delivered"
+    assert result["claims"] == ["upload"] and result["evidence"] == {}
     assert result["attempt"]["detail"]["observed"]["platform"] == {"applied": True, "url": URL}
     assert page.visited == [URL]
     assert snapshot(db, before) == before
 
 
-@pytest.mark.parametrize("case,failure", [
-    pytest.param("unrecognized", "未发现可识别的申请日期、空列表或带日期的岗位条目", id="unrecognized"),
-    pytest.param("ambiguous", "申请历史条目无法定位到单一岗位", id="ambiguous"),
-])
-def test_unrecognized_history_records_retry_and_page_diagnostics(
-        db, tmp_path, offline_dom, monkeypatch, capsys, case, failure):
+def test_reconcile_detail_without_marker_stops_at_submit_with_upload_evidence(db, tmp_path, offline_dom):
     from jobpilot.jobsdb_delivery import JobsDBSource
 
     db.execute("INSERT INTO attempt VALUES ('jobsdb', ?, ?, 1)", (JOB, SHA))
-    db.execute("INSERT INTO claim VALUES ('jobsdb', ?, 'upload', NULL, 2)", (JOB,))
+    upload = dict(platform_ref="doc", filename=FILE)
+    db.execute("INSERT INTO claim VALUES ('jobsdb', ?, 'upload', ?, 2)", (JOB, json.dumps(upload)))
+    db.execute("INSERT INTO claim VALUES ('jobsdb', ?, 'apply', NULL, 3)", (JOB,))
     before = snapshot(db, ("claim", "authorization", "attempt"))
-    history = "https://hk.jobsdb.com/my-activity/applied-jobs"
-    account = '<span data-automation="account name">Account</span>'
-    title = "Jobsdb - Applied jobs"
-    intro = "Applied jobs " + "记录" * 270
-    row = (f'<article><a href="{URL}">Position</a><a href="/job/666">Another position</a>'
-           '<p>Applied on Jobsdb 3 Dec 2026</p></article>' if case == "ambiguous" else "")
     page = InlinePage(offline_dom, {
-        URL: account + '<p data-automation="jobAdDetails">Description</p>',
-        history: (f'<title>{title}</title>{account}<main><p hidden>Hidden diagnostic</p><p>{intro}</p>'
-                  f'{row}</main>'),
+        URL: '<span data-automation="account name">Account</span><p data-automation="jobAdDetails">Description</p>',
     })
-    locator_type = type(offline_dom.locator("body"))
-    wait_for = locator_type.wait_for
-    monkeypatch.setattr(locator_type, "wait_for",
-                        lambda locator, *, state, timeout=None: wait_for(locator, state=state, timeout=100))
     source = JobsDBSource(JOB, tmp_path)
     source.page = page
 
     result = deliver(db, source)
 
-    assert result["status"] == "STOPPED"
     attempt = result["attempt"]
-    assert (attempt["state"], attempt["stage"]) == ("failed", "reconcile")
+    assert (result["status"], attempt["state"], attempt["stage"], attempt["reason"]) == (
+        "STOPPED", "failed", "submit", "材料已交接、申请未提交",
+    )
+    assert result["evidence"] == {"upload": upload}
+    assert page.visited == [URL] and snapshot(db, before) == before
+
+
+@pytest.mark.parametrize("failure,html,cause", [
+    pytest.param("network", "", "Page.goto: net::ERR_CONNECTION_RESET", id="navigation-error"),
+    pytest.param("no-response", "", "平台未返回页面", id="no-response"),
+    pytest.param("wall", "<title>Sign in to continue</title>", "需要登录 JobsDB", id="login-wall"),
+    pytest.param("wall", "<title>Just a moment...</title>", "需要完成安全验证或验证码", id="challenge"),
+])
+def test_reconcile_unreadable_job_detail_returns_unknown_and_keeps_read_only_retry(
+        db, tmp_path, offline_dom, monkeypatch, capsys, failure, html, cause):
+    from jobpilot.jobsdb_delivery import JobsDBSource
+
+    db.execute("INSERT INTO attempt VALUES ('jobsdb', ?, ?, 1)", (JOB, SHA))
+    db.execute("INSERT INTO claim VALUES ('jobsdb', ?, 'upload', NULL, 2)", (JOB,))
+    before = snapshot(db, ("claim", "authorization", "attempt"))
+
+    class UnavailableDetail(InlinePage):
+        def goto(self, url, **kwargs):
+            response = super().goto(url, **kwargs)
+            if failure == "network":
+                raise PatchrightError(cause)
+            if failure == "no-response":
+                return None
+            return response
+
+    page = UnavailableDetail(offline_dom, {URL: html})
+    source = JobsDBSource(JOB, tmp_path)
+    source.page = page
+
+    result = deliver(db, source)
+
+    attempt = result["attempt"]
+    assert (result["status"], attempt["state"], attempt["stage"]) == ("UNKNOWN", "failed", "reconcile")
+    problem = "读取岗位详情页失败" if failure == "wall" else "岗位详情页不可达"
+    assert attempt["reason"] == f"对账未完成：{problem}（{URL}）：{cause}"
     assert attempt["reason"] == result["reason"]
     detail = attempt["detail"]
-    assert detail["observed"]["application_history"] == {
-        "url": history, "title": title, "visible_text": ("Account " + intro)[:500], "reason": failure,
-    }
+    assert detail["observed"]["reconcile_url"] == URL
     command = shlex.split(detail["retry_reconcile"])
     assert command[1:] == [
         "-m", "jobpilot.jobsdb_apply_cli", "--data-dir", str(tmp_path.resolve()),
         "--job", JOB, "--reconcile-only", str(attempt["id"]),
     ]
     assert json.loads((Path(detail["evidence_path"]) / "result.json").read_text()) == detail
-    assert page.visited == [URL, history] + ([history] if case == "unrecognized" else [])
+    assert page.visited == [URL]
     assert snapshot(db, before) == before
     original = ledger.attempt_history(db, **KEY)[0]
 
@@ -304,172 +323,33 @@ def test_unrecognized_history_records_retry_and_page_diagnostics(
     assert recovered.visited == [URL] and snapshot(db, before) == before
 
 
-@pytest.mark.parametrize("case,applied,material", [
-    ("detail", True, None), ("history", True, None), ("page2", True, None), ("filename", False, True),
-    ("ref", False, True), ("absent", False, False), ("empty", False, False),
-    ("captcha", None, None), ("unknown-row", None, None),
-    pytest.param("history-date", True, None, id="date-only-history-row"),
-    pytest.param("history-date-absent", False, False, id="date-only-history-excludes-recommendations"),
-    pytest.param("history-date-empty", False, False, id="empty-history-with-dated-recommendations"),
-    pytest.param("history-date-ambiguous", None, None, id="date-only-history-row-has-two-ids"),
-    pytest.param("history-date-invalid", None, None, id="date-only-history-row-has-unparseable-id"),
-])
-def test_read_platform_records_uses_only_expected_pages(offline_dom, case, applied, material):
-    from jobpilot.jobsdb_apply import DeliveryStopped, read_platform_records
+@pytest.mark.parametrize("match", ["filename", "ref", "absent"])
+def test_reconcile_detail_without_marker_checks_library_for_unconfirmed_material(db, tmp_path, offline_dom, match):
+    from jobpilot.jobsdb_delivery import JobsDBSource
     from jobpilot.jobsdb_documents import RESUME_URL
     from test_jobsdb_documents import FIRST, item, library
 
-    history = "https://hk.jobsdb.com/my-activity/applied-jobs"
-    account = '<span data-automation="account name">Account</span>'
-    def record(job):
-        return f'<li><a href="{URL.rsplit("/", 1)[0]}/{job}">Position</a><p>Applied on Jobsdb 30 Nov 2026</p></li>'
-    html = {URL: account + '<p data-automation="jobAdDetails">Description</p>',
-            history: account + record("666") + f'<a href="{URL}">Recommended job</a>',
-            RESUME_URL: library(item(FIRST, "Example.pdf", "Added today"), 1)}
-    if case == "detail":
-        html[URL] += "<p>You applied on 30 Nov 2026</p>"
-    elif case == "history":
-        html[history] += record(JOB)
-    elif case == "page2":
-        html[history] += f'<a rel="next" href="{history}?page=2">Next</a>'
-        html[history + "?page=2"] = account + record(JOB)
-    elif case == "empty":
-        html[history] = account + "<p>No applied jobs</p>"
-    elif case == "captcha":
-        html[history] = "<h1>Just a moment...</h1>"
-    elif case == "unknown-row":
-        html[history] = account + f"<p>Applied on Jobsdb 30 Nov 2026</p><aside><a href='{URL}'>Recommended</a></aside>"
-    elif case.startswith("history-date"):
-        other = URL.rsplit("/", 1)[0] + "/666"
-        recommended = f'<ul><li><a href="{URL}">Recommended</a><p>2 Dec 2026</p></li></ul>'
-        links = f'<a href="{URL}">Position</a>'
-        if case == "history-date-absent":
-            links = f'<a href="{other}">Other position</a>'
-        elif case == "history-date-ambiguous":
-            links += f'<a href="{other}">Another position</a>'
-        elif case == "history-date-invalid":
-            links = '<a href="https://hk.jobsdb.com/job/unrecognized">Position</a>'
-        records = f'<ul><li>{links}<p>2 Dec 2026</p></li></ul>'
-        if case == "history-date-empty":
-            records = f'<p>No applied jobs</p>{recommended}'
-        elif case == "history-date-absent":
-            records += f'<section><h2>Recommended jobs</h2>{recommended}</section>'
-        html[history] = (account + '<title>Jobsdb - Applied jobs</title><main>' + records
-                         + f'<aside>{recommended}</aside></main>')
+    db.execute("INSERT INTO attempt VALUES ('jobsdb', ?, ?, 1)", (JOB, SHA))
+    db.execute("INSERT INTO claim VALUES ('jobsdb', ?, 'upload', NULL, 2)", (JOB,))
+    before = snapshot(db, ("claim", "authorization", "attempt"))
+    name = FILE if match == "filename" else "Example.pdf"
+    page = InlinePage(offline_dom, {
+        URL: '<span data-automation="account name">Account</span><p data-automation="jobAdDetails">Description</p>',
+        RESUME_URL: library(item(FIRST, name, "Added today"), 1),
+    })
+    source = JobsDBSource(JOB, tmp_path)
+    source.page = page
 
-    page = InlinePage(offline_dom, html)
-    if case in {"history-date-ambiguous", "history-date-invalid"}:
-        with pytest.raises(DeliveryStopped, match="^申请历史条目无法定位到单一岗位$"):
-            read_platform_records(page, JOB, FILE, None)
-    elif applied is None:
-        with pytest.raises(DeliveryStopped):
-            read_platform_records(page, JOB, FILE, None)
-    else:
-        try:
-            result = read_platform_records(page, JOB, "Example.pdf" if case == "filename" else FILE,
-                                           FIRST if case == "ref" else None)
-        except DeliveryStopped as exc:
-            pytest.fail(f"应能从申请历史确定状态，实际停因：{exc}", pytrace=False)
-        assert result["applied"] is applied and result.get("material") is material
-    visited = page.visited
-    assert visited[0] == URL and (RESUME_URL in visited) == (applied is False)
-    if case == "page2":
-        assert visited == [URL, history, history + "?page=2"]
-    elif case in {"absent", "empty", "history-date-absent", "history-date-empty"}:
-        assert visited == [URL, history, RESUME_URL]
+    result = deliver(db, source, existing_document=FIRST if match == "ref" else None)
 
-
-@pytest.mark.parametrize("history_rounds,applied", [
-    pytest.param(("target",), True, id="account-before-marker"),
-    pytest.param(("missing", "target"), True, id="retry-recovers"),
-    pytest.param(("missing", "missing"), None, id="authenticated-without-markers"),
-    pytest.param(("anonymous", "anonymous"), None, id="anonymous-shell"),
-])
-def test_read_platform_records_waits_for_history_hydration(history_rounds, applied):
-    from jobpilot.jobsdb_apply import DeliveryStopped, read_platform_records
-
-    history = "https://hk.jobsdb.com/my-activity/applied-jobs"
-    account_selector = '[data-automation="account name"]:visible'
-    events = []
-    rounds = iter(history_rounds)
-    state = None
-    account_visible = False
-    markers_visible = False
-    page = Mock()
-    page.content.return_value = "<main></main>"
-    html = Mock()
-    html.evaluate.return_value = ["Jobsdb - Applied jobs", "Applied jobs"]
-    detail, account, detail_applied, markers, empty, dates, list_items, links = (Mock() for _ in range(8))
-    dated_rows = list_items.filter.return_value.filter.return_value
-    dated_rows.all.return_value = []
-
-    def css_locator(selector):
-        if selector.startswith(':is(main,'):
-            return list_items
-        return {account_selector: account, '[data-automation="jobAdDetails"]': detail,
-                'a[href*="/job/"]:visible': links, 'html': html}[selector]
-
-    page.locator.side_effect = css_locator
-
-    def navigate(url, **kwargs):
-        nonlocal state, account_visible, markers_visible
-        assert url in (URL, history), url
-        page.url = url
-        events.append(url)
-        state = next(rounds) if url == history else None
-        account_visible = markers_visible = False
-        return SimpleNamespace(status=200, headers={})
-
-    def text_locator(pattern):
-        for text, locator in (("You applied on 30 Nov 2026", detail_applied),
-                              ("Applied on Jobsdb 30 Nov 2026", markers), ("No applied jobs", empty),
-                              ("2 Dec 2026", dates)):
-            if pattern.fullmatch(text):
-                return locator
-        pytest.fail(f"unexpected text locator {pattern}")
-
-    def wait_for_account(**kwargs):
-        nonlocal account_visible
-        assert kwargs == dict(state="visible", timeout=30000)
-        events.append("account")
-        if state == "anonymous":
-            raise PatchrightTimeout("account not visible")
-        account_visible = True
-
-    def wait_for_markers(**kwargs):
-        nonlocal markers_visible
-        assert account_visible
-        assert kwargs == dict(state="visible", timeout=30000)
-        events.append("markers")
-        if state != "target":
-            raise PatchrightTimeout("neither history marker visible")
-        markers_visible = True
-
-    page.goto.side_effect = navigate
-    page.get_by_text.side_effect = text_locator
-    detail_applied.filter.return_value.count.return_value = 0
-    account.first.wait_for.side_effect = wait_for_account
-    account.count.side_effect = lambda: int(account_visible)
-    visible_markers = markers.filter.return_value
-    ready = visible_markers.or_.return_value.or_.return_value
-    ready.first.wait_for.side_effect = wait_for_markers
-    ready.count.side_effect = lambda: int(markers_visible)
-    empty.filter.return_value.count.return_value = 0
-    record = Mock()
-    record.locator.return_value.locator.return_value.evaluate_all.return_value = [URL]
-    visible_markers.all.return_value = [record]
-
-    if applied:
-        assert read_platform_records(page, JOB, FILE, None) == dict(applied=True, url=history)
-    else:
-        with pytest.raises(DeliveryStopped, match="^申请历史结构未识别$"):
-            read_platform_records(page, JOB, FILE, None)
-    expected = [URL]
-    for outcome in history_rounds:
-        expected += [history, "account"]
-        if outcome != "anonymous":
-            expected += ["markers"]
-    assert events == expected
+    found = match != "absent"
+    attempt = result["attempt"]
+    assert (result["status"], attempt["state"], attempt["stage"]) == (
+        "STOPPED", "failed", "submit" if found else "materials",
+    )
+    assert attempt["reason"] == ("材料已交接、申请未提交" if found else "材料未在平台留下记录")
+    assert attempt["detail"]["observed"]["platform"] == dict(applied=False, material=found, url=RESUME_URL)
+    assert page.visited == [URL, RESUME_URL] and snapshot(db, before) == before
 
 
 def test_interrupted_form_is_reconciled_before_return(db, tmp_path):

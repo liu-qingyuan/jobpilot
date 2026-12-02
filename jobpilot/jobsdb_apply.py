@@ -331,12 +331,6 @@ _CONTENT_NAVIGATION_ERROR = re.compile(
     r"unable to retrieve content because the page is navigating|execution context was destroyed|"
     r"cannot find context with specified id|most likely because of a navigation", re.I,
 )
-_MONTH = (r"Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|"
-          r"Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?")
-_HISTORY_DATE = re.compile(
-    rf"^(?:\d{{1,2}} (?:{_MONTH})\.? \d{{4}}|(?:{_MONTH})\.? \d{{1,2}},? \d{{4}}|"
-    r"\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}/\d{1,2}/\d{4}|\d{4}年\d{1,2}月\d{1,2}日)$", re.I,
-)
 
 
 def read_page_content(page):
@@ -397,18 +391,16 @@ def wait_for_job_details(page, *, applied=None):
                               f'首屏文本前 200 字={text}\n{exc}') from exc
 
 
-class _ApplicationHistoryUnreadable(DeliveryStopped):
-    def __init__(self, message, diagnostics):
-        super().__init__(message)
-        self.diagnostics = diagnostics
-
-
-def read_platform_records(page, number, filename, platform_ref):
-    """Use only detail, account history and library GET navigations on the existing session."""
-    def navigate(url):
-        response = page.goto(url, wait_until="domcontentloaded", timeout=30000)
+def read_platform_records(page, number, filename, platform_ref, *, upload_confirmed=False):
+    """Read the same job's application marker and check the library if material is unconfirmed."""
+    def navigate(url, destination):
+        try:
+            response = page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        except (PatchrightError, BrowserError, OSError) as exc:
+            raise DeliveryStopped(f"{destination}不可达（{url}）：{exc}") from exc
         if not response:
-            raise DeliveryStopped("平台未返回页面")
+            raise DeliveryStopped(f"{destination}不可达（{url}）：平台未返回页面")
+
         def check():
             html = read_page_content(page)
             reason = Page(page.url, html, response.status,
@@ -416,101 +408,29 @@ def read_platform_records(page, number, filename, platform_ref):
             if reason or page.url != url:
                 raise DeliveryStopped(reason or "平台页面已重定向")
             return html
-        check()
+
         return check
 
-    def history_error(message, reason=None):
-        url = page.url
-        title, text = first_screen(page, 500)
-        return _ApplicationHistoryUnreadable(message, dict(
-            url=url, title=title, visible_text=text, reason=reason or message,
-        ))
-
     detail_url = f"https://hk.jobsdb.com/job/{number}"
-    check = navigate(detail_url)
-    account = page.locator('[data-automation="account name"]:visible')
-    applied = page.get_by_text(re.compile(r"^You applied on \d+ \w+ \d{4}[.]?$", re.I)).filter(visible=True)
-    wait_for_job_details(page, applied=applied)
-    applied.or_(account).first.wait_for(state="visible")
-    check()
-    if applied.count():
-        return dict(applied=True, url=page.url)
-
-    history = "https://hk.jobsdb.com/my-activity/applied-jobs"
-    markers = page.get_by_text(re.compile(r"^Applied on (?:Jobsdb )?\d+ \w+ \d{4}$", re.I)).filter(visible=True)
-    empty = page.get_by_text(re.compile(r"^(?:No applied jobs|You haven.t applied for any jobs(?: yet)?)[.!]?$",
-                                        re.I)).filter(visible=True)
-    job_links = 'a[href*="/job/"]:visible'
-    # A bare date is evidence only in a list item in the history content, outside recommendations and navigation.
-    unrelated = (
-        'aside,nav,[role="complementary"],[role="navigation"],'
-        '[aria-label*="recommend" i],[data-automation*="recommend" i],'
-        ':is(section,[role="region"]):has(> :is(h2,h3,h4):text-matches("^(Recommended|Suggested|Similar) jobs", "i"))'
-    )
-    list_items = page.locator(
-        ':is(main,[role="main"],[data-automation*="applied-job"]) :is(li,[role="listitem"]):visible'
-        f':not(:is({unrelated}), :is({unrelated}) *)'
-    )
-    dated_rows = list_items.filter(has=page.locator(job_links)).filter(
-        has=page.get_by_text(_HISTORY_DATE).filter(visible=True))
-    history_ready = markers.or_(empty).or_(dated_rows)
-    structure_error = "申请历史结构未识别"
-    missing_records = "未发现可识别的申请日期、空列表或带日期的岗位条目"
-    url = history
-    visited = set()
-    while url not in visited and len(visited) < 20:
-        visited.add(url)
-        for retry in (False, True):
-            check = navigate(url)
-            # The anonymous shell can arrive before the authenticated records.
-            try:
-                account.first.wait_for(state="visible", timeout=30000)
-                check()
-                history_ready.first.wait_for(state="visible", timeout=30000)
-            except (PatchrightTimeout, BrowserTimeout) as exc:
-                check()
-                if retry:
-                    reason = missing_records if account.count() else "申请历史账户入口未显示"
-                    raise history_error(structure_error, reason) from exc
-                continue
-            check()
-            if account.count() and history_ready.count():
-                break
-        else:
-            raise history_error(structure_error, "账户入口或申请记录在回读时消失")
-        rows = [marker.locator("xpath=ancestor::*[self::article or self::li or @role='listitem' "
-                               "or contains(@data-automation,'applied-job')][.//a[contains(@href,'/job/')]][1]")
-                for marker in markers.all()]
-        empty_visible = empty.count()
-        if not empty_visible:
-            rows.extend(dated_rows.all())
-        if not account.count() or (not rows and not empty_visible):
-            raise history_error(structure_error, "回读时找不到账户入口、申请条目或空列表")
-        applied_jobs = set()
-        for row in rows:
-            links = row.locator(job_links).evaluate_all("(links) => links.map(link => link.href)")
-            numbers = {job_id(link) for link in links}
-            if len(numbers) != 1 or None in numbers:
-                raise history_error("申请历史条目无法定位到单一岗位")
-            applied_jobs.update(numbers)
-        if number in applied_jobs:
+    check = navigate(detail_url, "岗位详情页")
+    try:
+        check()
+        account = page.locator('[data-automation="account name"]:visible')
+        applied = page.get_by_text(re.compile(r"^You applied on \d+ \w+ \d{4}[.]?$", re.I)).filter(visible=True)
+        wait_for_job_details(page, applied=applied)
+        applied.or_(account).first.wait_for(state="visible")
+        check()
+        if applied.count():
             return dict(applied=True, url=page.url)
-        more = re.compile(r"next|load more|show more", re.I)
-        following = page.locator('a[rel="next"]:visible').or_(page.get_by_role("link", name=more))
-        if following.count():
-            if following.count() != 1:
-                raise history_error("申请历史下一页不唯一")
-            url = following.evaluate("a => a.href")
-            if not url.startswith(history + "?"):
-                raise history_error("无法确认申请历史下一页地址")
-        elif page.get_by_role("button", name=more).filter(visible=True).count():
-            raise history_error("申请历史还有未读取的条目")
-        else:
-            break
-    else:
-        raise history_error("申请历史分页未读完")
+        if not account.count():
+            raise DeliveryStopped("岗位详情页账户入口未显示")
+    except (DeliveryStopped, PatchrightError, BrowserError) as exc:
+        raise DeliveryStopped(f"读取岗位详情页失败（{detail_url}）：{exc}") from exc
+    if upload_confirmed:
+        return dict(applied=False, material=True, url=page.url)
 
-    check = navigate(RESUME_URL)
+    check = navigate(RESUME_URL, "账户简历库页")
+    check()
     page.locator('[data-automation="resume-item-list"]').wait_for(state="attached")
     documents = parse_documents(check())
     if not (platform_ref or filename):
@@ -615,7 +535,7 @@ def _override_detail(data_dir, attempts, at):
     ))
 
 
-def _read_records(source, number, filename, reference):
+def _read_records(source, number, filename, reference, *, upload_confirmed):
     reader = getattr(source, "reconcile", None)
     if reader is not None:
         return reader(filename, reference)
@@ -629,7 +549,7 @@ def _read_records(source, number, filename, reference):
         raise DeliveryStopped("需要同一 JobsDB 数字岗位编号")
     if source.page is None:
         source._open()
-    return read_platform_records(source.page, number, filename, reference)
+    return read_platform_records(source.page, number, filename, reference, upload_confirmed=upload_confirmed)
 
 
 def _reconcile(source, platform_job_id, filename, existing_document, evidence, judge, last_url,
@@ -649,7 +569,7 @@ def _reconcile(source, platform_job_id, filename, existing_document, evidence, j
         if "apply" in evidence:
             records = dict(applied=True, source="apply_evidence", platform_ref=evidence["apply"]["platform_ref"])
         else:
-            records = _read_records(source, platform_job_id, filename, reference)
+            records = _read_records(source, platform_job_id, filename, reference, upload_confirmed="upload" in evidence)
         detail["observed"]["platform"] = records
         if records["applied"]:
             outcome, stage, reason = "delivered", None, None
@@ -662,8 +582,6 @@ def _reconcile(source, platform_job_id, filename, existing_document, evidence, j
         outcome, stage, reason = "failed", "reconcile", f"对账未完成：{str(read_error) or type(read_error).__name__}"
         detail["observed"]["reconcile_error"] = str(read_error)
         detail["observed"]["reconcile_url"] = getattr(getattr(source, "page", None), "url", None)
-        if isinstance(read_error, _ApplicationHistoryUnreadable):
-            detail["observed"]["application_history"] = read_error.diagnostics
         detail["retry_reconcile"] = _retry_command(db_path, platform_job_id, attempt_id)
     detail["stage"] = stage
     return outcome, stage, reason, detail
@@ -1019,7 +937,7 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
         if outcome == "delivered":
             status, trigger = "SUBMITTED", ""
         elif stage == "reconcile":
-            status = "STOPPED" if "application_history" in detail["observed"] else "UNKNOWN"
+            status = "UNKNOWN"
             trigger = reason
         else:
             status = "STOPPED"
