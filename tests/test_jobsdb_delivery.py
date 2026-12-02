@@ -17,6 +17,7 @@ from test_delivery_attempt import offline_dom
 from jobpilot import create_app, delivery_materials, jobsdb_apply, jobsdb_apply_cli as cli, ledger, storage
 from jobpilot import jobsdb_delivery as live
 from jobpilot.ai_provider import CodexTimeout
+from jobpilot.facts import save_fact
 from jobpilot.jobsdb_apply import run_delivery
 
 JOB = '123456'
@@ -339,7 +340,7 @@ class Solver:
 
 
 def deliver(tmp_path, form, answers=None, browser=None, *, existing_document=None, provider=None,
-            reconcile=None, stop_at='apply_claim'):
+            reconcile=None, stop_at='apply_claim', resume_bytes=b'checked bytes', manual_override=False):
     write_ai_config(tmp_path)
     with live.JobsDBSource(JOB, tmp_path, browser=browser) as source:
         source.page = form
@@ -351,8 +352,9 @@ def deliver(tmp_path, form, answers=None, browser=None, *, existing_document=Non
         with closing(ledger.connect_writer(storage.initialize(tmp_path))) as db, delivery_stop:
             authorize_delivery(db)
             return run_delivery(db, platform='jobsdb', platform_job_id=JOB, source=source,
-                                filename=CV, resume_bytes=b'checked bytes', answers=answers or {},
-                                existing_document=existing_document, ai_provider=provider or FakeAI())
+                                filename=CV, resume_bytes=resume_bytes, answers=answers or {},
+                                existing_document=existing_document, ai_provider=provider or FakeAI(),
+                                manual_override=manual_override)
 
 
 def test_unstable_page_content_stops_after_three_reads_with_original_error(tmp_path, monkeypatch):
@@ -388,12 +390,12 @@ class QuestionnaireForm(Form):
 
 
 class OptionsForm(Form):
-    def __init__(self):
+    def __init__(self, *, checkbox=('Spoken languages?', ('Cantonese', 'English', 'Mandarin'))):
         super().__init__(question=True)
         self.groups = {}
         for name, kind, title, labels in (
             ('questionnaire.q2', 'radio', 'Available location?', ['Hong Kong', 'Singapore']),
-            ('questionnaire.q3', 'checkbox', 'Spoken languages?', ['Cantonese', 'English', 'Mandarin']),
+            ('questionnaire.q3', 'checkbox', *checkbox),
         ):
             group = Mock()
             group.first.evaluate.side_effect = (
@@ -536,11 +538,53 @@ def test_ai_answers_select_radio_and_checkbox_in_one_page_batch(tmp_path):
     payload = loads(provider.complete.call_args.args[0][1]['content'])
     facts = loads(provider.complete.call_args_list[0].args[0][1]['content'])['facts']
     assert len(facts) == 6 and all(not group['rows'] for group in facts)
-    assert payload == dict(job={'title': 'Engineer', 'company': 'Company'}, jd=JD, facts=facts, items=[
+    assert payload == dict(job={'title': 'Engineer', 'company': 'Company'}, jd=JD, facts=facts,
+                          resume_text='checked bytes', resume_truncated=False, items=[
         dict(id='1', label='Work eligibility?', type='select-one', options=['Yes', 'No']),
         dict(id='2', label='Available location?', type='radio', options=['Hong Kong', 'Singapore']),
         dict(id='3', label='Spoken languages?', type='checkbox', options=['Cantonese', 'English', 'Mandarin']),
     ])
+
+
+@pytest.mark.parametrize('manual_override', [False, True], ids=['gate', 'manual-override'])
+def test_ai_selects_only_programming_languages_supported_by_resume(tmp_path, monkeypatch, manual_override):
+    question = 'Which of the following programming languages are you experienced in?'
+    options = ['Python', 'Java', 'C/C++']
+    form = OptionsForm(checkbox=(question, options))
+    evidence = 'Built a reconciliation tool using Python.'
+    body = evidence + '\n' + '歷' * 12_000 + '\nJava project outside the provided text.'
+    extract = Mock(wraps=jobsdb_apply.extract_resume_text)
+    monkeypatch.setattr(jobsdb_apply, 'extract_resume_text', extract)
+    provider = Mock()
+
+    def complete(messages):
+        if not manual_override and provider.complete.call_count == 1:
+            return FakeAI().response
+        payload = loads(messages[1]['content'])
+        if (evidence in payload.get('resume_text', '')
+                and '公共简历事实优先' in messages[0]['content']
+                and '有明确证据支持的选项必须选择' in messages[0]['content']
+                and '不得猜测未获证实的语言、证书或年限' in messages[0]['content']):
+            return dumps({'answers': {'1': ['Python']}})
+        return dumps({'escalation': {'id': '1', 'reason': '缺少选项中任一编程语言的实际使用经历'}})
+
+    provider.complete.side_effect = complete
+    result = deliver(tmp_path, form, {Q: 'Yes', 'questionnaire.q2': 'Hong Kong'},
+                     provider=provider, resume_bytes=body.encode(), manual_override=manual_override)
+
+    assert provider.complete.call_count == (1 if manual_override else 2)
+    answer = loads(provider.complete.call_args.args[0][1]['content'])
+    assert answer.get('resume_text', '').splitlines()[:1] == [evidence]
+    assert answer['resume_text'] == body[:12_000] and answer['resume_truncated'] is True
+    if not manual_override:
+        gate = loads(provider.complete.call_args_list[0].args[0][1]['content'])
+        for key in ('resume_text', 'resume_truncated', 'facts'):
+            assert answer[key] == gate[key]
+    assert answer['items'] == [dict(id='1', label=question, type='checkbox', options=options)]
+    extract.assert_called_once_with(CV, body.encode())
+    assert result['reason'] == APPLY_CLAIM_STOP
+    controls = form.groups['questionnaire.q3'].all.return_value
+    assert [control.evaluate.return_value for control in controls if control.is_checked()] == ['Python']
 
 
 @pytest.mark.parametrize('inline', [False, True], ids=['separate', 'inline'])
@@ -851,6 +895,39 @@ def test_ai_escalation_leaves_questionnaire_for_inbox(tmp_path):
     }
     inbox = create_app(tmp_path).test_client().get('/inbox').get_data(as_text=True)
     assert result['reason'] in inbox and '<li>Yes</li>' in inbox and '<li>No</li>' in inbox
+
+
+def test_ai_escalates_with_specific_gap_when_both_sources_lack_language_experience(tmp_path):
+    question = 'Which of the following programming languages are you experienced in?'
+    form = OptionsForm(checkbox=(question, ['Python', 'Java', 'C/C++']))
+    form.goto = Mock(wraps=form.goto)
+    reconcile = Mock()
+    body = 'Coordinated QA for a web application.'
+    fact = '仅记录 AI 辅助使用，未确认实际经验。'
+    with closing(ledger.connect_writer(storage.initialize(tmp_path))) as db:
+        save_fact(db, group='skills', original_label=None, label='C/C++', value=fact)
+    provider = Mock()
+    gap = '缺少 Python、Java 或 C/C++ 的实际使用经历'
+
+    def complete(messages):
+        if provider.complete.call_count == 1:
+            return FakeAI().response
+        prompt, request = messages
+        payload = loads(request['content'])
+        skills = next(group['rows'] for group in payload['facts'] if group['key'] == 'skills')
+        assert skills == [dict(label='C/C++', value=fact)]
+        if (payload.get('resume_text') == body
+                and '只有公共简历事实和简历正文都无法为该题提供足够依据时才升级' in prompt['content']
+                and '具体说明缺少什么信息' in prompt['content']):
+            return dumps({'escalation': {'id': '1', 'reason': gap}})
+        return dumps({'escalation': {'id': '1', 'reason': '资料不足'}})
+
+    provider.complete.side_effect = complete
+    result = deliver(tmp_path, form, {Q: 'Yes', 'questionnaire.q2': 'Hong Kong'},
+                     provider=provider, reconcile=reconcile, resume_bytes=body.encode())
+
+    assert result['reason'] == f'AI 升级：「{question}」{gap}'
+    assert_questionnaire_stopped(tmp_path, form, result, reconcile, trace='缺少语言经验证据')
 
 
 def test_ai_provider_timeout_after_gate_uses_independent_stop(tmp_path):

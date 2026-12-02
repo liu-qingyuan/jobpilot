@@ -681,6 +681,7 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
     gate = {}
     gate_summary = override_detail.get("gate")
     evaluating_gate = False
+    resume_text = None
 
     def observe(read=None):
         nonlocal last_url
@@ -698,13 +699,16 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
             raise _PreClaimStopped("门控不可用：受评 JD 与当前 JD 不一致，请更新岗位资料后重试")
 
     def answer_missing(items):
-        nonlocal ai_provider
+        nonlocal ai_provider, resume_text
         if ai_provider is None:
             try:
                 ai_provider = CodexProvider(db_path.parent, default_threshold=_DEFAULT_GATE_THRESHOLD)
             except Exception as exc:
                 raise DeliveryStopped(f"AI 作答不可用：{str(exc) or type(exc).__name__}") from exc
-        return job_answer.answer(job, jd, public_facts, items, provider=ai_provider)
+        if resume_text is None:
+            # Manual override skips the gate, so only extract if there are missing answers.
+            resume_text, _ = extract_resume_text(filename, original)
+        return job_answer.answer(job, jd, public_facts, items, resume_text=resume_text, provider=ai_provider)
 
     try:
         if not score_only:

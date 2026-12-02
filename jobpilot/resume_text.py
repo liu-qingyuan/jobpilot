@@ -8,10 +8,16 @@ from zipfile import BadZipFile, ZipFile
 from zlib import error as DeflateError
 
 
+_MAX_RESUME_TEXT = 12_000
 _WORD_NAMESPACES = (
     "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}",
     "{http://purl.oclc.org/ooxml/wordprocessingml/main}",
 )
+
+
+def truncate_resume_text(text: str) -> tuple[str, bool]:
+    """Return the first 12,000 characters and whether any text was omitted."""
+    return text[:_MAX_RESUME_TEXT], len(text) > _MAX_RESUME_TEXT
 
 
 def _docx_text(content: bytes) -> str:

@@ -14,17 +14,18 @@ ITEMS = [
 ]
 
 
-def test_answer_sends_only_job_facts_and_items_when_jd_is_absent():
+def test_answer_sends_job_candidate_evidence_and_items_when_jd_is_absent():
     facts = [{"key": "experience", "rows": [{"label": "Spoken", "value": "English"}]}]
+    resume = "Provided customer support in English."
     provider = Mock()
     provider.complete.return_value = '{"answers":{"a":"Hong Kong","b":["English"]}}'
 
-    result = answer({**JOB, "extra": "Ad text"}, None, facts, ITEMS, provider=provider)
+    result = answer({**JOB, "extra": "Ad text"}, None, facts, ITEMS, resume_text=resume, provider=provider)
 
     assert result == {"a": "Hong Kong", "b": ["English"]}
     assert provider.complete.call_count == 1
     payload = json.loads(provider.complete.call_args.args[0][1]["content"])
-    assert payload == {"job": JOB, "facts": facts, "items": [
+    assert payload == {"job": JOB, "facts": facts, "resume_text": resume, "resume_truncated": False, "items": [
         {"id": "a", "label": "Available location?", "type": "radio", "options": ["Hong Kong", "Singapore"]},
         {"id": "b", "label": "Spoken languages?", "type": "checkbox", "options": ["Cantonese", "English"]},
     ]}
@@ -44,7 +45,7 @@ def test_answer_rejects_invalid_batch(reply, reason):
     provider = Mock()
     provider.complete.return_value = reply
     with pytest.raises(DeliveryStopped) as exc:
-        answer(JOB, "合成 JD", [], ITEMS, provider=provider)
+        answer(JOB, "合成 JD", [], ITEMS, resume_text="", provider=provider)
     assert reason in str(exc.value)
 
 
@@ -52,5 +53,5 @@ def test_answer_raises_existing_delivery_stop_with_question_and_reason():
     provider = Mock()
     provider.complete.return_value = '{"escalation":{"id":"b","reason":"缺少语言能力的事实"}}'
     with pytest.raises(DeliveryStopped) as exc:
-        answer(JOB, "合成 JD", [], ITEMS, provider=provider)
+        answer(JOB, "合成 JD", [], ITEMS, resume_text="", provider=provider)
     assert str(exc.value) == "AI 升级：「Spoken languages?」缺少语言能力的事实"
