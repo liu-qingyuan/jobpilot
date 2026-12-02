@@ -247,6 +247,15 @@ class JobsDBSource:
         if req.is_navigation_request() and req.frame == self.page.main_frame:
             self._response = response
 
+    def _try_solve_challenge(self):
+        if not self._browser or self._solves >= MAX_SOLVES:
+            return False
+        self._solves += 1
+        self._response = None  # 求解后以当前 DOM 为准，旧的 403 响应不再代表页面。
+        print(f"遇到 JobsDB 安全验证，自动处理第 {self._solves} 次。", flush=True)
+        self._browser.solve(self.page)
+        return True
+
     def _guard(self, *, application=True):
         while True:
             html = read_page_content(self.page)
@@ -260,12 +269,7 @@ class JobsDBSource:
             page = Page(url, html, response.status if response else 200,
                         challenge=bool(response and response.headers.get("cf-mitigated") == "challenge"))
             reason = page.stop_reason()
-            if reason == CHALLENGE and self._browser and not self._clicked and self._solves < MAX_SOLVES:
-                # 验证只在新导航和页面步骤之间处理；提交点击后出现验证即停止，不重放申请。
-                self._solves += 1
-                self._response = None  # 求解后以当前 DOM 为准，旧的 403 响应不再代表页面。
-                print(f"遇到 JobsDB 安全验证，自动处理第 {self._solves} 次。", flush=True)
-                self._browser.solve(self.page)
+            if reason == CHALLENGE and not self._clicked and self._try_solve_challenge():
                 continue
             if reason:
                 raise DeliveryStopped(reason)

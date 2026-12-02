@@ -20,7 +20,7 @@ from patchright.sync_api import Error as PatchrightError, TimeoutError as Patchr
 from playwright.sync_api import Error as BrowserError, TimeoutError as BrowserTimeout
 
 from .jobsdb_documents import RESUME_URL, parse_documents
-from .jobsdb_live import Job, Page, save_job
+from .jobsdb_live import CHALLENGE, Job, Page, save_job
 from uuid import UUID
 
 from . import job_answer, job_gate, ledger
@@ -391,8 +391,8 @@ def wait_for_job_details(page, *, applied=None):
                               f'首屏文本前 200 字={text}\n{exc}') from exc
 
 
-def read_platform_records(page, number, filename, platform_ref, *, upload_confirmed=False):
-    """Read the same job's application marker and check the library if material is unconfirmed."""
+def read_platform_records(page, number, filename, platform_ref, *, upload_confirmed=False, try_solve=None):
+    """Read the same job's records, retrying detail navigation when try_solve handles a challenge."""
     def navigate(url, destination):
         try:
             response = page.goto(url, wait_until="domcontentloaded", timeout=30000)
@@ -411,21 +411,42 @@ def read_platform_records(page, number, filename, platform_ref, *, upload_confir
 
         return check
 
-    detail_url = f"https://hk.jobsdb.com/job/{number}"
-    check = navigate(detail_url, "岗位详情页")
-    try:
+    def read_detail(check):
         check()
         account = page.locator('[data-automation="account name"]:visible')
         applied = page.get_by_text(re.compile(r"^You applied on \d+ \w+ \d{4}[.]?$", re.I)).filter(visible=True)
-        wait_for_job_details(page, applied=applied)
-        applied.or_(account).first.wait_for(state="visible")
+        try:
+            wait_for_job_details(page, applied=applied)
+            applied.or_(account).first.wait_for(state="visible")
+        except (DeliveryStopped, PatchrightTimeout, BrowserTimeout):
+            check()  # The detail page may have been replaced by a verification page during the wait.
+            raise
         check()
         if applied.count():
-            return dict(applied=True, url=page.url)
+            return True
         if not account.count():
             raise DeliveryStopped("岗位详情页账户入口未显示")
-    except (DeliveryStopped, PatchrightError, BrowserError) as exc:
-        raise DeliveryStopped(f"读取岗位详情页失败（{detail_url}）：{exc}") from exc
+        return False
+
+    detail_url = f"https://hk.jobsdb.com/job/{number}"
+    while True:
+        check = navigate(detail_url, "岗位详情页")
+        try:
+            if read_detail(check):
+                return dict(applied=True, url=page.url)
+            break
+        except (DeliveryStopped, PatchrightError, BrowserError) as exc:
+            if str(exc) != CHALLENGE:
+                raise DeliveryStopped(f"读取岗位详情页失败（{detail_url}）：{exc}") from exc
+            reason = f"岗位详情页安全验证未通过（{detail_url}）"
+            if try_solve is not None and urlsplit(page.url).hostname == "hk.jobsdb.com":
+                try:
+                    if try_solve():
+                        continue
+                except Exception as solve_error:
+                    original = solve_error.__cause__ or solve_error
+                    raise DeliveryStopped(f"{reason}：{str(original) or type(original).__name__}") from solve_error
+            raise DeliveryStopped(reason) from exc
     if upload_confirmed:
         return dict(applied=False, material=True, url=page.url)
 
@@ -549,7 +570,8 @@ def _read_records(source, number, filename, reference, *, upload_confirmed):
         raise DeliveryStopped("需要同一 JobsDB 数字岗位编号")
     if source.page is None:
         source._open()
-    return read_platform_records(source.page, number, filename, reference, upload_confirmed=upload_confirmed)
+    return read_platform_records(source.page, number, filename, reference,
+                                 upload_confirmed=upload_confirmed, try_solve=source._try_solve_challenge)
 
 
 def _reconcile(source, platform_job_id, filename, existing_document, evidence, judge, last_url,

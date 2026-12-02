@@ -4,12 +4,13 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock, call
 
 import pytest
 from patchright.sync_api import Error as PatchrightError
 
 from apply_worker import FILE, JOB, KEY, URL, Source, authorize_delivery, deliver, write_ai_config
-from jobpilot import jobsdb_apply_cli as cli, ledger, storage
+from jobpilot import jobsdb_apply_cli as cli, jobsdb_stealth, ledger, storage
 from test_ledger_migration import snapshot, v6_database
 
 SHA = "ab" * 32
@@ -216,6 +217,72 @@ class InlinePage:
         return getattr(self.dom, name)
 
 
+@pytest.fixture
+def reconcile_challenge(db, tmp_path, offline_dom, monkeypatch, capsys):
+    authorize_delivery(db)
+    db.execute("INSERT INTO attempt VALUES ('jobsdb', ?, ?, 1)", (JOB, SHA))
+    db.execute("INSERT INTO claim VALUES ('jobsdb', ?, 'upload', NULL, 2)", (JOB,))
+    previous = ledger.open_attempt(db, **KEY, material_sha256=SHA, now=1)
+    ledger.finish_attempt(db, previous, state="failed", stage="reconcile", reason="上次对账未完成",
+                          detail=dict(reconcile_claims=["upload"], filename=FILE), now=3)
+    before = snapshot(db, ("claim", "authorization", "attempt"))
+
+    page = InlinePage(offline_dom, {URL: "<title>Just a moment...</title>"})
+    session = MagicMock()
+    session.context.new_page.return_value = page
+    monkeypatch.setattr(jobsdb_stealth, "_session", lambda **_: session)
+    monkeypatch.setattr(jobsdb_stealth.jobsdb_chrome, "proxy", lambda: None)
+
+    def run():
+        code = cli.main(["--data-dir", str(tmp_path), "--job", JOB, "--reconcile-only", str(previous)])
+        assert snapshot(db, before) == before
+        return code, json.loads(capsys.readouterr().out)
+
+    return page, session._cloudflare_solver, run
+
+
+def test_reconcile_detail_challenge_is_solved_and_confirms_delivery(reconcile_challenge):
+    page, solver, run = reconcile_challenge
+
+    def accept_challenge(actual_page):
+        assert actual_page is page
+        page.html[URL] = "<p>You applied on 3 Dec 2026</p>"
+
+    solver.side_effect = accept_challenge
+    code, result = run()
+
+    assert result["status"] == "SUBMITTED", result["reason"]
+    assert code == 0 and result["attempt"]["state"] == "delivered"
+    assert result["attempt"]["detail"]["observed"]["platform"] == {"applied": True, "url": URL}
+    solver.assert_called_once_with(page)
+    assert page.visited == [URL, URL]
+
+
+def test_reconcile_detail_challenge_stops_after_two_solves(reconcile_challenge):
+    page, solver, run = reconcile_challenge
+    code, result = run()
+
+    attempt = result["attempt"]
+    assert (code, result["status"], attempt["state"], attempt["stage"]) == (1, "UNKNOWN", "failed", "reconcile")
+    assert result["reason"] == attempt["reason"] == f"对账未完成：岗位详情页安全验证未通过（{URL}）"
+    assert shlex.split(attempt["detail"]["retry_reconcile"])[-2:] == ["--reconcile-only", str(attempt["id"])]
+    assert solver.call_args_list == [call(page), call(page)]
+    assert page.visited == [URL, URL, URL]
+
+
+def test_reconcile_detail_solver_exception_returns_unknown(reconcile_challenge):
+    page, solver, run = reconcile_challenge
+    solver.side_effect = RuntimeError("solver unavailable")
+    code, result = run()
+
+    attempt = result["attempt"]
+    assert (code, result["status"], attempt["state"], attempt["stage"]) == (1, "UNKNOWN", "failed", "reconcile")
+    assert result["reason"] == attempt["reason"] == f"对账未完成：岗位详情页安全验证未通过（{URL}）：solver unavailable"
+    assert shlex.split(attempt["detail"]["retry_reconcile"])[-2:] == ["--reconcile-only", str(attempt["id"])]
+    solver.assert_called_once_with(page)
+    assert page.visited == [URL]
+
+
 @pytest.mark.parametrize("detail", [
     pytest.param('<span data-automation="account name">Account</span>'
                  '<p data-automation="jobAdDetails">Description</p>', id="with-jd"),
@@ -270,7 +337,7 @@ def test_reconcile_detail_without_marker_stops_at_submit_with_upload_evidence(db
     pytest.param("network", "", "Page.goto: net::ERR_CONNECTION_RESET", id="navigation-error"),
     pytest.param("no-response", "", "平台未返回页面", id="no-response"),
     pytest.param("wall", "<title>Sign in to continue</title>", "需要登录 JobsDB", id="login-wall"),
-    pytest.param("wall", "<title>Just a moment...</title>", "需要完成安全验证或验证码", id="challenge"),
+    pytest.param("challenge", "<title>Just a moment...</title>", "岗位详情页安全验证未通过", id="challenge"),
 ])
 def test_reconcile_unreadable_job_detail_returns_unknown_and_keeps_read_only_retry(
         db, tmp_path, offline_dom, monkeypatch, capsys, failure, html, cause):
@@ -297,8 +364,11 @@ def test_reconcile_unreadable_job_detail_returns_unknown_and_keeps_read_only_ret
 
     attempt = result["attempt"]
     assert (result["status"], attempt["state"], attempt["stage"]) == ("UNKNOWN", "failed", "reconcile")
-    problem = "读取岗位详情页失败" if failure == "wall" else "岗位详情页不可达"
-    assert attempt["reason"] == f"对账未完成：{problem}（{URL}）：{cause}"
+    if failure == "challenge":
+        assert attempt["reason"] == f"对账未完成：{cause}（{URL}）"
+    else:
+        problem = "读取岗位详情页失败" if failure == "wall" else "岗位详情页不可达"
+        assert attempt["reason"] == f"对账未完成：{problem}（{URL}）：{cause}"
     assert attempt["reason"] == result["reason"]
     detail = attempt["detail"]
     assert detail["observed"]["reconcile_url"] == URL
