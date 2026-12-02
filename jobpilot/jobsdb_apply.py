@@ -205,8 +205,8 @@ def judge_upload(before_options, after_options, expected_filename, selected_valu
     return evidence, ""
 
 
-_SUCCESS = re.compile(r"(?:Your application has been (?:submitted|sent)(?: to [^\r\n]+)?"
-                      r"|Application (?:submitted|sent)|Successfully submitted)[.!]?", re.I)
+SUBMIT_SUCCESS_LINE = re.compile(r"^(?:Your application has been (?:submitted|sent)(?: to [^\r\n]+)?"
+                                 r"|Application (?:submitted|sent)|Successfully submitted)[.!]?$", re.I)
 
 
 def job_id(url):
@@ -218,7 +218,7 @@ def job_id(url):
 def judge_submit(page_url, expected_job_id, visible_text):
     if not expected_job_id or job_id(page_url) != expected_job_id:
         return None, "成功页不属于该岗位"
-    if not any(_SUCCESS.fullmatch(line.strip()) for line in visible_text.splitlines()):
+    if not any(SUBMIT_SUCCESS_LINE.fullmatch(line.strip()) for line in visible_text.splitlines()):
         return None, "没有成功文案行"
     return {"platform_ref": "https://hk.jobsdb.com" + urlsplit(page_url).path}, ""
 
@@ -888,9 +888,8 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
         url, text = source.success_page()
         last_url = url
         evidence, reason = judge_submit(url, platform_job_id, text)
-        details["submit"] = dict(url=url, judge_submit=evidence, reason=reason)
+        details["submit"] = dict(url=url, judge_submit=evidence, reason=reason, visible_text=text[:2000])
         if reason:
-            details["submit"]["visible_text"] = text[:2000]
             raise _Stopped(reason)
         ledger.record_evidence(conn, **key, step="apply", evidence=evidence, now=now)
 

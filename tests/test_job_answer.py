@@ -55,3 +55,27 @@ def test_answer_raises_existing_delivery_stop_with_question_and_reason():
     with pytest.raises(DeliveryStopped) as exc:
         answer(JOB, "合成 JD", [], ITEMS, resume_text="", provider=provider)
     assert str(exc.value) == "AI 升级：「Spoken languages?」缺少语言能力的事实"
+
+
+@pytest.mark.parametrize(('kind', 'options', 'expected'), [
+    ('checkbox', ['Python', 'C/C++', 'None of these', 'Other'], ['None of these']),
+    ('checkbox', ['Python', 'C/C++', 'Other'], ['Other']),
+    ('radio', ['Python', 'C/C++', 'None'], 'None'),
+    ('select-one', ['Python', 'C/C++', 'N/A'], 'N/A'),
+], ids=['none-of-these', 'other', 'radio', 'dropdown'])
+def test_answer_uses_none_choice_when_evidence_is_missing(kind, options, expected):
+    item = AnswerItem('b', 'Which programming languages are you experienced in?', kind, options)
+    provider = Mock()
+    provider.complete.side_effect = [
+        '{"escalation":{"id":"b","reason":"简历和公共事实均缺少实际编程经验"}}',
+        '{"answers":{"a":"Hong Kong"}}',
+    ]
+
+    try:
+        result = answer(JOB, None, [], [ITEMS[0], item], resume_text='Coordinated QA.', provider=provider)
+    except DeliveryStopped as exc:
+        result = str(exc)
+
+    assert result == {'a': 'Hong Kong', 'b': expected}
+    remaining = json.loads(provider.complete.call_args.args[0][1]['content'])['items']
+    assert [item['id'] for item in remaining] == ['a']

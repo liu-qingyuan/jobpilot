@@ -376,6 +376,66 @@ def test_unstable_page_content_stops_after_three_reads_with_original_error(tmp_p
     reconcile.assert_not_called()
 
 
+@pytest.mark.parametrize('receipt_appears', [True, False], ids=['delayed-receipt', 'read-only-reconcile'])
+def test_submit_rechecks_delayed_receipt_and_records_final_page(tmp_path, monkeypatch, receipt_appears):
+    class DelayedReceipt(SubmittableForm):
+        now = 0.0
+
+        def __init__(self):
+            super().__init__()
+            self.waits = []
+            self.reads = []
+
+        def click_submit(self):
+            assert self.url == URL + '/apply/review'
+            self.actions.append('submit')
+
+        def get_by_text(self, text, **kwargs):
+            if self.actions[-1:] == ['submit'] and hasattr(text, 'fullmatch') and text.fullmatch('Application submitted'):
+                receipt = Mock()
+                receipt.filter.return_value.first.wait_for.side_effect = self.wait_for_receipt
+                return receipt
+            return super().get_by_text(text, **kwargs)
+
+        def wait_for_receipt(self, *, state, timeout):
+            assert state == 'visible'
+            self.waits.append(timeout)
+            if len(self.waits) == 2 and receipt_appears:
+                self.now += 2
+                self.url = URL + '/apply/success'
+                return
+            self.now += timeout / 1000
+            raise PatchrightTimeout('receipt still pending')
+
+        def locator(self, selector):
+            if selector == 'body':
+                self.reads.append(self.url)
+                text = 'Application submitted' if self.url.endswith('/success') else 'Review and submit'
+                return Mock(inner_text=Mock(return_value=text))
+            return super().locator(selector)
+
+    form = DelayedReceipt()
+    monkeypatch.setattr(live, 'monotonic', lambda: form.now)
+    reconcile = Mock(return_value=dict(applied=True, source='job_detail', url=URL, marker='You applied on 3 Dec 2026'))
+
+    result = deliver(tmp_path, form, stop_at=None, reconcile=reconcile)
+
+    final_url = URL + ('/apply/success' if receipt_appears else '/apply/review')
+    evidence = dict(platform_ref=final_url) if receipt_appears else None
+    assert result['submit'] == dict(url=final_url, judge_submit=evidence,
+                                    reason='' if receipt_appears else '没有成功文案行',
+                                    visible_text='Application submitted' if receipt_appears else 'Review and submit')
+    assert result['status'] == 'SUBMITTED' and result['evidence'].get('apply') == evidence
+    assert form.waits == [3000, 7000] and form.reads == [URL + '/apply/review', final_url]
+    assert form.actions.count('submit') == 1
+    if receipt_appears:
+        reconcile.assert_not_called()
+        assert result['attempt']['detail']['submit'] == result['submit']
+    else:
+        reconcile.assert_called_once_with(CV, 'new')
+        assert result['attempt']['detail']['observed']['submit'] == result['submit']
+
+
 class QuestionnaireForm(Form):
     def __init__(self, dom):
         super().__init__(question=True)
@@ -549,7 +609,7 @@ def test_ai_answers_select_radio_and_checkbox_in_one_page_batch(tmp_path):
 @pytest.mark.parametrize('manual_override', [False, True], ids=['gate', 'manual-override'])
 def test_ai_selects_only_programming_languages_supported_by_resume(tmp_path, monkeypatch, manual_override):
     question = 'Which of the following programming languages are you experienced in?'
-    options = ['Python', 'Java', 'C/C++']
+    options = ['Python', 'Java', 'C/C++', 'None of these']
     form = OptionsForm(checkbox=(question, options))
     evidence = 'Built a reconciliation tool using Python.'
     body = evidence + '\n' + '歷' * 12_000 + '\nJava project outside the provided text.'
@@ -850,7 +910,7 @@ def test_adjacent_question_title_reaches_ai_and_inbox(tmp_path, offline_dom):
     (' ', 'Aria title', 'Label title', 'Nearby title', 'Aria title'),
     ('', ' ', 'Label title', 'Nearby title', 'Label title'),
     ('', '', ' ', 'Nearby title', 'Nearby title'),
-    ('', '', '', ' ', Q),
+    ('', '', '', ' ', f'未识别题面：{Q}'),
 ])
 def test_question_title_fallback_order(tmp_path, offline_dom, legend, aria, label, adjacent, expected):
     offline_dom.set_content(f'''<main><fieldset><legend>{legend}</legend>
@@ -864,6 +924,37 @@ def test_question_title_fallback_order(tmp_path, offline_dom, legend, aria, labe
     assert source.observe().question_schema == {Q: dict(label=expected, type='select-one', options=['Yes', 'No'])}
 
 
+@pytest.mark.parametrize('described, preceding, expected', [
+    ('Are you available immediately?', 'Intro. Can you start next week?', 'Are you available immediately?'),
+    ('', 'Intro. Is this the right role? Can you start next week? Please choose.', 'Can you start next week?'),
+    ('', '', None),
+], ids=['aria-describedby', 'preceding-text', 'unparsed'])
+def test_question_title_falls_back_or_stops_before_ai(tmp_path, offline_dom, described, preceding, expected):
+    name = 'questionnaire.HK_Q_3131_V_1'
+    offline_dom.set_content(f'''<main><div>
+        <p id="description" hidden>{described}</p>
+        {preceding}<select name="{name}" aria-describedby="missing description">
+            <option value="yes">Yes</option><option value="no">No</option>
+        </select></div></main>''')
+    form = QuestionnaireForm(offline_dom)
+    form.goto = Mock(wraps=form.goto)
+    provider = questionnaire_provider({'answers': {'1': 'Maybe'}})
+    reconcile = Mock()
+
+    result = deliver(tmp_path, form, provider=provider, reconcile=reconcile)
+
+    reason = (f'AI 作答无效：「{expected}」选值不在允许集合' if expected else
+              f'问卷题面未解析：控件名={name}，控件类型=select-one，选项=["Yes", "No"]')
+    assert result['reason'] == reason
+    stored = assert_questionnaire_stopped(tmp_path, form, result, reconcile, trace='题面回退')
+    if expected:
+        items = loads(provider.complete.call_args.args[0][1]['content'])['items']
+        assert [item['label'] for item in items] == [expected]
+    else:
+        assert provider.complete.call_count == 1  # Only the gate provider call.
+        assert stored['detail']['questions'][name]['label'] == f'未识别题面：{name}'
+
+
 def test_titleless_unnamed_question_stops_with_control_diagnostics(tmp_path, offline_dom):
     offline_dom.set_content('''<main><select>
         <option value="yes">Yes</option><option value="no">No</option>
@@ -875,7 +966,7 @@ def test_titleless_unnamed_question_stops_with_control_diagnostics(tmp_path, off
     result = deliver(tmp_path, form, provider=provider, reconcile=reconcile)
 
     assert result['status'] == 'STOPPED' and result['claims'] == []
-    assert result['reason'] == '问卷问题标题为空：控件名=（空），控件类型=select-one，选项=["Yes", "No"]'
+    assert result['reason'] == '问卷题面未解析：控件名=（空），控件类型=select-one，选项=["Yes", "No"]'
     assert provider.complete.call_count == 1 and form.actions == ['Continue']
     reconcile.assert_not_called()
 

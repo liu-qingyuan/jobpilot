@@ -16,7 +16,9 @@ from patchright.sync_api import TimeoutError as PatchrightTimeout
 from playwright.sync_api import TimeoutError as BrowserTimeout
 
 from .job_answer import DEFAULT_TEXT_MAX_LENGTH, AnswerItem, validate_text_answer
-from .jobsdb_apply import DeliveryStopped, Facts, Review, job_id, read_page_content, read_resume
+from .jobsdb_apply import (
+    SUBMIT_SUCCESS_LINE, DeliveryStopped, Facts, Review, job_id, judge_submit, read_page_content, read_resume,
+)
 from .jobsdb_live import CHALLENGE, LOGIN, Job, Page
 from .jobsdb_stealth import MAX_SOLVES, Browser
 
@@ -35,6 +37,7 @@ DOCUMENTS = 'Choose documents'
 PROFILE = 'Update Jobsdb Profile'
 REVIEW = 'Review and submit'
 EMPLOYER = re.compile(r'^(?:Employer questions|Answer employer questions|Role requirements)$', re.I)
+UNPARSED_QUESTION = '未识别题面：'
 
 
 class QuestionnaireChanged(DeliveryStopped):
@@ -50,13 +53,14 @@ def _select_labels(control):
 
 
 def _question_title(control, kind):
-    return control.evaluate("""(e, isText) => {
+    title = control.evaluate("""(e, isText) => {
         const fieldset = e.closest('fieldset');
         const legend = fieldset?.querySelector(':scope > legend')?.innerText.trim();
         if (legend) return legend;
 
-        const labelled = (e.getAttribute('aria-labelledby') || '').trim().split(/\\s+/)
+        const referencedText = attr => (e.getAttribute(attr) || '').trim().split(/\\s+/)
             .map(id => document.getElementById(id)?.innerText?.trim()).filter(Boolean).join(' ');
+        const labelled = referencedText('aria-labelledby');
         if (labelled) return labelled;
 
         const labels = [...(e.labels || [])];
@@ -74,10 +78,13 @@ def _question_title(control, kind):
         const boundary = e.closest('form, main') || document.body;
         const controls = 'input, select, textarea, button';
         const visibility = {visibilityProperty: true, opacityProperty: true, contentVisibilityAuto: true};
+        let precedingQuestion = '';
         for (let node = e; node && node !== boundary; node = node.parentElement) {
             for (let sibling = node.previousSibling; sibling; sibling = sibling.previousSibling) {
-                if (sibling.nodeType === Node.TEXT_NODE && node.parentElement?.checkVisibility(visibility)) {
-                    if (sibling.textContent.trim()) return sibling.textContent.trim();
+                if (!precedingQuestion && sibling.nodeType === Node.TEXT_NODE &&
+                    node.parentElement?.checkVisibility(visibility)) {
+                    const sentences = sibling.textContent.trim().split(/(?<=[.!?])\\s+|(?<=[。！？])\\s*/);
+                    precedingQuestion = sentences.reverse().find(text => /[?？]/.test(text))?.trim() || '';
                 }
                 if (!(sibling instanceof HTMLElement) || !sibling.checkVisibility(visibility)) continue;
                 if (sibling.matches(controls + ', legend, label[for], fieldset, a, nav') ||
@@ -85,13 +92,14 @@ def _question_title(control, kind):
                 if (sibling.innerText.trim()) return sibling.innerText.trim();
             }
         }
-        return e.name?.trim() || '';
+        return referencedText('aria-describedby') || precedingQuestion;
     }""", kind in TEXT_CONTROLS)
+    return title or UNPARSED_QUESTION + (control.get_attribute('name') or '').strip()
 
 
 def _missing_question_title(name, kind, labels):
     options = [label for label in labels if label]
-    return DeliveryStopped(f'问卷问题标题为空：控件名={name or "（空）"}，控件类型={kind}，'
+    return DeliveryStopped(f'问卷题面未解析：控件名={name or "（空）"}，控件类型={kind}，'
                            f'选项={json.dumps(options, ensure_ascii=False)}')
 
 
@@ -107,8 +115,6 @@ def _schema(page, warnings):
         is_text = kind in TEXT_CONTROLS
         title = _question_title(first, kind)
         if is_text and group.count() == 1:
-            if not title:
-                raise _missing_question_title(name, kind, [])
             limit = first.evaluate("e => e.maxLength")
             schema[name] = dict(label=title, type='text', options=[], control_type=kind,
                                 max_length=limit if limit >= 0 else DEFAULT_TEXT_MAX_LENGTH)
@@ -126,11 +132,9 @@ def _schema(page, warnings):
             labels = [_label(c) for c in choices]
             checked = [index for index, control in enumerate(choices) if control.is_checked()]
         else:
-            if not title:
+            if title.startswith(UNPARSED_QUESTION):
                 raise _missing_question_title(name, kind, [])
             raise DeliveryStopped('问卷含未支持的控件：' + name)
-        if not title:
-            raise _missing_question_title(name, kind, labels)
         first_indices = {}
         for index, label in enumerate(labels):
             if not label:
@@ -142,7 +146,7 @@ def _schema(page, warnings):
                     logger.warning('%s', warning)
             else:
                 first_indices[label] = index
-        if not first_indices:
+        if not first_indices and not title.startswith(UNPARSED_QUESTION):
             raise DeliveryStopped('问卷筛选后没有可用选项：' + name)
         schema[name] = dict(label=title, type=kind, options=list(first_indices))
         # Mark checked but ignored choices so they cannot satisfy answer readback.
@@ -160,6 +164,8 @@ def plan_questionnaire(facts, answers, resolve):
     for name, choices in facts.questions.items():
         question = facts.question_schema.get(name, {})
         kind = question.get("type")
+        if question.get("label", "").startswith(UNPARSED_QUESTION):
+            raise _missing_question_title(name, question.get("control_type", kind), choices)
         if name in answers:
             value = answers[name]
             if kind == "text":
@@ -378,12 +384,12 @@ class JobsDBSource:
             if unknown.count():
                 first = unknown.first
                 kind = first.evaluate('e => e.type')
-                if not _question_title(first, kind):
+                if _question_title(first, kind).startswith(UNPARSED_QUESTION):
                     if kind in ('select-one', 'select-multiple'):
                         labels = _select_labels(first)
                     else:
                         labels = [_label(first)] if kind in ('radio', 'checkbox') else []
-                    raise _missing_question_title('', kind, labels)
+                    raise _missing_question_title(first.get_attribute('name'), kind, labels)
                 raise DeliveryStopped('问卷含无法识别的控件')
         return _schema(self.page, self.questionnaire_warnings)
 
@@ -634,5 +640,19 @@ class JobsDBSource:
         self.page.get_by_role('button', name=re.compile(r'^Submit application[\s\u2060]*$', re.I)).click()
 
     def success_page(self):
-        self._guard()
-        return self.page.url, self.page.locator('body').inner_text()
+        started = monotonic()
+        deadline = started + 10
+        receipt = self.page.get_by_text(SUBMIT_SUCCESS_LINE).filter(visible=True).first
+        for read_by in (started + 3, deadline):
+            wait_ms = int((read_by - monotonic()) * 1000)
+            if wait_ms > 0:
+                try:
+                    receipt.wait_for(state='visible', timeout=wait_ms)
+                except (PatchrightTimeout, BrowserTimeout):
+                    pass  # Read once at each deadline even if the receipt locator never matched.
+            self._guard()
+            text = self.page.locator('body').inner_text(timeout=max(1, int((deadline - monotonic()) * 1000)))
+            url = self.page.url
+            if judge_submit(url, self.number, text)[0] or monotonic() >= deadline:
+                break
+        return url, text
