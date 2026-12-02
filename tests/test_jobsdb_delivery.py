@@ -7,11 +7,15 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
+from patchright.sync_api import Error as PatchrightError
 from patchright.sync_api import TimeoutError as PatchrightTimeout
+from playwright.sync_api import Error as BrowserError
 from playwright.sync_api import TimeoutError as BrowserTimeout
 
 from apply_worker import APPLY_CLAIM_STOP, FakeAI, authorize_delivery, stop_before_apply_claim, write_ai_config
-from jobpilot import create_app, delivery_materials, jobsdb_apply_cli as cli, jobsdb_delivery as live, ledger, storage
+from test_delivery_attempt import offline_dom
+from jobpilot import create_app, delivery_materials, jobsdb_apply, jobsdb_apply_cli as cli, ledger, storage
+from jobpilot import jobsdb_delivery as live
 from jobpilot.ai_provider import CodexTimeout
 from jobpilot.jobsdb_apply import run_delivery
 
@@ -26,6 +30,8 @@ SHORT_TEXT = 'questionnaire.summary'
 LONG_TEXT = 'questionnaire.experience'
 LIBRARY_ID = '12345678-1234-4321-8765-123456789abc'
 QUESTIONNAIRE_PREFLIGHT = ['Continue', 'Back', 'Continue', 'Back', 'Continue', 'Back']
+CONTENT_NAVIGATION_ERROR = ('Page.content: Unable to retrieve content because the page is navigating '
+                            'and changing the content.')
 
 
 class Form:
@@ -217,6 +223,31 @@ def test_observe_clicks_continue_once(employer_step, caplog):
     assert 'DOM 级兜底点击' not in caplog.text
 
 
+def test_observe_retries_content_during_application_navigation(tmp_path, monkeypatch):
+    class NavigatingForm(Form):
+        def __init__(self):
+            super().__init__(question=True)
+            self.errors = iter([PatchrightError(CONTENT_NAVIGATION_ERROR), BrowserError(
+                'Page.content: Execution context was destroyed, most likely because of a navigation')])
+
+        def content(self):
+            if self.url == URL + '/apply' and (error := next(self.errors, None)):
+                raise error
+            return super().content()
+
+    form = NavigatingForm()
+    backoff = Mock()
+    monkeypatch.setattr(jobsdb_apply, 'sleep', backoff)
+    source = live.JobsDBSource(JOB, tmp_path)
+    source.page = form
+    try:
+        observed = source.observe()
+    except (PatchrightError, BrowserError, live.DeliveryStopped) as exc:
+        pytest.fail(f'申请页应在导航稳定后继续读取，实际停因：{exc}', pytrace=False)
+    assert observed.url == URL + '/apply/role-requirements'
+    assert backoff.call_args_list == [call(0.1), call(0.2)]
+
+
 @pytest.mark.parametrize('timeout_error', [PatchrightTimeout, BrowserTimeout], ids=['patchright', 'playwright'])
 def test_observe_uses_one_dom_click_when_continue_is_intercepted(employer_step, caplog, timeout_error):
     source, form, button = employer_step
@@ -322,6 +353,38 @@ def deliver(tmp_path, form, answers=None, browser=None, *, existing_document=Non
             return run_delivery(db, platform='jobsdb', platform_job_id=JOB, source=source,
                                 filename=CV, resume_bytes=b'checked bytes', answers=answers or {},
                                 existing_document=existing_document, ai_provider=provider or FakeAI())
+
+
+def test_unstable_page_content_stops_after_three_reads_with_original_error(tmp_path, monkeypatch):
+    form = Form()
+    content = form.content
+    errors = Mock(side_effect=[PatchrightError(CONTENT_NAVIGATION_ERROR), *[
+        BrowserError('Page.content: Cannot find context with specified id') for _ in range(2)
+    ]])
+    form.content = lambda: errors() if form.url == URL + '/apply' else content()
+    backoff = Mock()
+    monkeypatch.setattr(jobsdb_apply, 'sleep', backoff)
+    reconcile = Mock()
+
+    result = deliver(tmp_path, form, reconcile=reconcile)
+
+    assert result['status'] == 'STOPPED' and result['reason'] == CONTENT_NAVIGATION_ERROR
+    assert result['claims'] == [] and result['evidence'] == {} and form.actions == []
+    assert errors.call_count == 3 and backoff.call_args_list == [call(0.1), call(0.2)]
+    reconcile.assert_not_called()
+
+
+class QuestionnaireForm(Form):
+    def __init__(self, dom):
+        super().__init__(question=True)
+        self.dom = dom
+
+    def locator(self, selector):
+        if self.step == 'Employer questions' and (
+            selector == live.QUESTIONS or selector.startswith(('[name=', 'main :is'))
+        ):
+            return self.dom.locator(selector)
+        return super().locator(selector)
 
 
 class OptionsForm(Form):
@@ -710,6 +773,67 @@ def test_ai_out_of_range_stops_without_writing_any_control(tmp_path):
     assert stored['detail']['questionnaire_warnings'] == [f"问卷控件 {Q} 含重复选项 'Yes'，保留首项"]
     payload = loads(provider.complete.call_args.args[0][1]['content'])
     assert payload['items'][0]['options'] == ['Yes', 'No']
+
+
+def test_adjacent_question_title_reaches_ai_and_inbox(tmp_path, offline_dom):
+    name = 'questionnaire.HK_Q_3034_V_2'
+    title = 'Do you have the right to work in Hong Kong?'
+    offline_dom.set_content(f'''<main><fieldset><legend> </legend>
+        <p>{title}</p><p hidden>Hidden copy</p><div>
+        <label><input type="radio" name="{name}" value="yes">Yes</label>
+        <label><input type="radio" name="{name}" value="no">No</label>
+        </div></fieldset></main>''')
+
+    form = QuestionnaireForm(offline_dom)
+    form.goto = Mock(wraps=form.goto)
+    provider = questionnaire_provider({'answers': {'1': 'Maybe'}})
+    reconcile = Mock(return_value=dict(applied=True, url=URL))
+
+    result = deliver(tmp_path, form, provider=provider, reconcile=reconcile)
+
+    assert result['reason'] == f'AI 作答无效：「{title}」选值不在允许集合'
+    stored = assert_questionnaire_stopped(tmp_path, form, result, reconcile, trace='回退题面与选值校验')
+    expected = dict(label=title, type='radio', options=['Yes', 'No'])
+    assert stored['detail']['questions'] == {name: expected}
+    assert loads(provider.complete.call_args.args[0][1]['content'])['items'] == [dict(id='1', **expected)]
+    assert offline_dom.locator('input:checked').count() == 0
+    inbox = create_app(tmp_path).test_client().get('/inbox').get_data(as_text=True)
+    assert title in inbox and '<li>Yes</li>' in inbox and '<li>No</li>' in inbox
+
+
+@pytest.mark.parametrize('legend, aria, label, adjacent, expected', [
+    ('Legend title', 'Aria title', 'Label title', 'Nearby title', 'Legend title'),
+    (' ', 'Aria title', 'Label title', 'Nearby title', 'Aria title'),
+    ('', ' ', 'Label title', 'Nearby title', 'Label title'),
+    ('', '', ' ', 'Nearby title', 'Nearby title'),
+    ('', '', '', ' ', Q),
+])
+def test_question_title_fallback_order(tmp_path, offline_dom, legend, aria, label, adjacent, expected):
+    offline_dom.set_content(f'''<main><fieldset><legend>{legend}</legend>
+        <p id="title" hidden>{aria}</p><p>{adjacent}</p><div role="group">
+        <label>{label}<select name="{Q}" aria-labelledby="missing title">
+        <option value="yes">Yes</option><option value="no">No</option>
+        </select></label></div></fieldset></main>''')
+    source = live.JobsDBSource(JOB, tmp_path)
+    source.page = QuestionnaireForm(offline_dom)
+
+    assert source.observe().question_schema == {Q: dict(label=expected, type='select-one', options=['Yes', 'No'])}
+
+
+def test_titleless_unnamed_question_stops_with_control_diagnostics(tmp_path, offline_dom):
+    offline_dom.set_content('''<main><select>
+        <option value="yes">Yes</option><option value="no">No</option>
+        </select></main>''')
+    form = QuestionnaireForm(offline_dom)
+    provider = questionnaire_provider({'answers': {}})
+    reconcile = Mock()
+
+    result = deliver(tmp_path, form, provider=provider, reconcile=reconcile)
+
+    assert result['status'] == 'STOPPED' and result['claims'] == []
+    assert result['reason'] == '问卷问题标题为空：控件名=（空），控件类型=select-one，选项=["Yes", "No"]'
+    assert provider.complete.call_count == 1 and form.actions == ['Continue']
+    reconcile.assert_not_called()
 
 
 def test_ai_escalation_leaves_questionnaire_for_inbox(tmp_path):

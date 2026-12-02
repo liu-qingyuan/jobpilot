@@ -205,6 +205,11 @@ def offline_dom():
     ("detail", True, None), ("history", True, None), ("page2", True, None), ("filename", False, True),
     ("ref", False, True), ("absent", False, False), ("empty", False, False),
     ("captcha", None, None), ("unknown-row", None, None),
+    pytest.param("history-date", True, None, id="date-only-history-row"),
+    pytest.param("history-date-absent", False, False, id="date-only-history-excludes-recommendations"),
+    pytest.param("history-date-empty", False, False, id="empty-history-with-dated-recommendations"),
+    pytest.param("history-date-ambiguous", None, None, id="date-only-history-row-has-two-ids"),
+    pytest.param("history-date-invalid", None, None, id="date-only-history-row-has-unparseable-id"),
 ])
 def test_read_platform_records_uses_only_expected_pages(offline_dom, case, applied, material):
     from jobpilot.jobsdb_apply import DeliveryStopped, read_platform_records
@@ -231,6 +236,23 @@ def test_read_platform_records_uses_only_expected_pages(offline_dom, case, appli
         html[history] = "<h1>Just a moment...</h1>"
     elif case == "unknown-row":
         html[history] = account + f"<p>Applied on Jobsdb 30 Nov 2026</p><aside><a href='{URL}'>Recommended</a></aside>"
+    elif case.startswith("history-date"):
+        other = URL.rsplit("/", 1)[0] + "/666"
+        recommended = f'<ul><li><a href="{URL}">Recommended</a><p>2 Dec 2026</p></li></ul>'
+        links = f'<a href="{URL}">Position</a>'
+        if case == "history-date-absent":
+            links = f'<a href="{other}">Other position</a>'
+        elif case == "history-date-ambiguous":
+            links += f'<a href="{other}">Another position</a>'
+        elif case == "history-date-invalid":
+            links = '<a href="https://hk.jobsdb.com/job/unrecognized">Position</a>'
+        records = f'<ul><li>{links}<p>2 Dec 2026</p></li></ul>'
+        if case == "history-date-empty":
+            records = f'<p>No applied jobs</p>{recommended}'
+        elif case == "history-date-absent":
+            records += f'<section><h2>Recommended jobs</h2>{recommended}</section>'
+        html[history] = (account + '<title>Jobsdb - Applied jobs</title><main>' + records
+                         + f'<aside>{recommended}</aside></main>')
 
     visited = []
     class InlinePage:
@@ -243,17 +265,23 @@ def test_read_platform_records_uses_only_expected_pages(offline_dom, case, appli
             return getattr(offline_dom, name)
 
     page = InlinePage()
-    if applied is None:
+    if case in {"history-date-ambiguous", "history-date-invalid"}:
+        with pytest.raises(DeliveryStopped, match="^申请历史条目无法定位到单一岗位$"):
+            read_platform_records(page, JOB, FILE, None)
+    elif applied is None:
         with pytest.raises(DeliveryStopped):
             read_platform_records(page, JOB, FILE, None)
     else:
-        result = read_platform_records(page, JOB, "Example.pdf" if case == "filename" else FILE,
-                                       FIRST if case == "ref" else None)
+        try:
+            result = read_platform_records(page, JOB, "Example.pdf" if case == "filename" else FILE,
+                                           FIRST if case == "ref" else None)
+        except DeliveryStopped as exc:
+            pytest.fail(f"应能从申请历史确定状态，实际停因：{exc}", pytrace=False)
         assert result["applied"] is applied and result.get("material") is material
     assert visited[0] == URL and (RESUME_URL in visited) == (applied is False)
     if case == "page2":
         assert visited == [URL, history, history + "?page=2"]
-    elif case in {"absent", "empty"}:
+    elif case in {"absent", "empty", "history-date-absent", "history-date-empty"}:
         assert visited == [URL, history, RESUME_URL]
 
 
@@ -275,8 +303,17 @@ def test_read_platform_records_waits_for_history_hydration(history_rounds, appli
     markers_visible = False
     page = Mock()
     page.content.return_value = "<main></main>"
-    detail, account, detail_applied, markers, empty = (Mock() for _ in range(5))
-    page.locator.side_effect = {account_selector: account, '[data-automation="jobAdDetails"]': detail}.__getitem__
+    detail, account, detail_applied, markers, empty, dates, list_items, links = (Mock() for _ in range(8))
+    dated_rows = list_items.filter.return_value.filter.return_value
+    dated_rows.all.return_value = []
+
+    def css_locator(selector):
+        if selector.startswith(':is(main,'):
+            return list_items
+        return {account_selector: account, '[data-automation="jobAdDetails"]': detail,
+                'a[href*="/job/"]:visible': links}[selector]
+
+    page.locator.side_effect = css_locator
 
     def navigate(url, **kwargs):
         nonlocal state, account_visible, markers_visible
@@ -289,7 +326,8 @@ def test_read_platform_records_waits_for_history_hydration(history_rounds, appli
 
     def text_locator(pattern):
         for text, locator in (("You applied on 30 Nov 2026", detail_applied),
-                              ("Applied on Jobsdb 30 Nov 2026", markers), ("No applied jobs", empty)):
+                              ("Applied on Jobsdb 30 Nov 2026", markers), ("No applied jobs", empty),
+                              ("2 Dec 2026", dates)):
             if pattern.fullmatch(text):
                 return locator
         pytest.fail(f"unexpected text locator {pattern}")
@@ -317,8 +355,9 @@ def test_read_platform_records_waits_for_history_hydration(history_rounds, appli
     account.first.wait_for.side_effect = wait_for_account
     account.count.side_effect = lambda: int(account_visible)
     visible_markers = markers.filter.return_value
-    visible_markers.or_.return_value.first.wait_for.side_effect = wait_for_markers
-    visible_markers.count.side_effect = lambda: int(markers_visible)
+    ready = visible_markers.or_.return_value.or_.return_value
+    ready.first.wait_for.side_effect = wait_for_markers
+    ready.count.side_effect = lambda: int(markers_visible)
     empty.filter.return_value.count.return_value = 0
     record = Mock()
     record.locator.return_value.locator.return_value.evaluate_all.return_value = [URL]

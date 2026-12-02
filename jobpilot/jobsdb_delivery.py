@@ -16,7 +16,7 @@ from patchright.sync_api import TimeoutError as PatchrightTimeout
 from playwright.sync_api import TimeoutError as BrowserTimeout
 
 from .job_answer import DEFAULT_TEXT_MAX_LENGTH, AnswerItem, validate_text_answer
-from .jobsdb_apply import DeliveryStopped, Facts, Review, job_id, read_resume
+from .jobsdb_apply import DeliveryStopped, Facts, Review, job_id, read_page_content, read_resume
 from .jobsdb_live import CHALLENGE, LOGIN, Job, Page
 from .jobsdb_stealth import MAX_SOLVES, Browser
 
@@ -49,6 +49,52 @@ def _select_labels(control):
     return control.locator('option').evaluate_all('(os) => os.map(o => o.value ? o.label.trim() : "")')
 
 
+def _question_title(control, kind):
+    return control.evaluate("""(e, isText) => {
+        const fieldset = e.closest('fieldset');
+        const legend = fieldset?.querySelector(':scope > legend')?.innerText.trim();
+        if (legend) return legend;
+
+        const labelled = (e.getAttribute('aria-labelledby') || '').trim().split(/\\s+/)
+            .map(id => document.getElementById(id)?.innerText?.trim()).filter(Boolean).join(' ');
+        if (labelled) return labelled;
+
+        const labels = [...(e.labels || [])];
+        // The first label on a radio or checkbox names the option (see _label).
+        if (e.type === 'radio' || e.type === 'checkbox') labels.shift();
+        for (const associated of labels) {
+            const label = associated.cloneNode(true);
+            label.querySelectorAll('select, textarea').forEach(control => control.remove());
+            const text = label.textContent.trim();
+            if (text) return text;
+        }
+        const ariaLabel = isText && e.getAttribute('aria-label')?.trim();
+        if (ariaLabel) return ariaLabel;
+
+        const boundary = e.closest('form, main') || document.body;
+        const controls = 'input, select, textarea, button';
+        const visibility = {visibilityProperty: true, opacityProperty: true, contentVisibilityAuto: true};
+        for (let node = e; node && node !== boundary; node = node.parentElement) {
+            for (let sibling = node.previousSibling; sibling; sibling = sibling.previousSibling) {
+                if (sibling.nodeType === Node.TEXT_NODE && node.parentElement?.checkVisibility(visibility)) {
+                    if (sibling.textContent.trim()) return sibling.textContent.trim();
+                }
+                if (!(sibling instanceof HTMLElement) || !sibling.checkVisibility(visibility)) continue;
+                if (sibling.matches(controls + ', legend, label[for], fieldset, a, nav') ||
+                    sibling.querySelector(controls)) break;
+                if (sibling.innerText.trim()) return sibling.innerText.trim();
+            }
+        }
+        return e.name?.trim() || '';
+    }""", kind in TEXT_CONTROLS)
+
+
+def _missing_question_title(name, kind, labels):
+    options = [label for label in labels if label]
+    return DeliveryStopped(f'问卷问题标题为空：控件名={name or "（空）"}，控件类型={kind}，'
+                           f'选项={json.dumps(options, ensure_ascii=False)}')
+
+
 def _schema(page, warnings):
     """Return questionnaire structure and current control values."""
     schema, selections = {}, {}
@@ -59,23 +105,10 @@ def _schema(page, warnings):
         first = group.first
         kind = first.evaluate("e => e.type")
         is_text = kind in TEXT_CONTROLS
-        title = first.evaluate("""(e, isText) => {
-            const legend = e.closest('fieldset')?.querySelector('legend');
-            const labelled = (e.getAttribute('aria-labelledby') || '').split(/\\s+/)
-                .map(id => document.getElementById(id)?.innerText).filter(Boolean).join(' ');
-            if (!isText && (legend?.innerText || labelled)) return (legend?.innerText || labelled).trim();
-            const label = e.labels?.[0]?.cloneNode(true);
-            if (isText) {
-                label?.querySelector('textarea')?.remove();
-                return labelled.trim() || e.getAttribute('aria-label')?.trim() ||
-                    label?.textContent.trim() || legend?.innerText.trim() || '';
-            }
-            label?.querySelectorAll('select').forEach(s => s.remove());
-            return e.tagName === 'SELECT' ? label?.textContent.trim() : '';
-        }""", is_text)
-        if not title:
-            raise DeliveryStopped('问卷问题标题为空：' + name)
+        title = _question_title(first, kind)
         if is_text and group.count() == 1:
+            if not title:
+                raise _missing_question_title(name, kind, [])
             limit = first.evaluate("e => e.maxLength")
             schema[name] = dict(label=title, type='text', options=[], control_type=kind,
                                 max_length=limit if limit >= 0 else DEFAULT_TEXT_MAX_LENGTH)
@@ -93,7 +126,11 @@ def _schema(page, warnings):
             labels = [_label(c) for c in choices]
             checked = [index for index, control in enumerate(choices) if control.is_checked()]
         else:
+            if not title:
+                raise _missing_question_title(name, kind, [])
             raise DeliveryStopped('问卷含未支持的控件：' + name)
+        if not title:
+            raise _missing_question_title(name, kind, labels)
         first_indices = {}
         for index, label in enumerate(labels):
             if not label:
@@ -195,6 +232,7 @@ class JobsDBSource:
 
     def _guard(self, *, application=True):
         while True:
+            html = read_page_content(self.page)
             url = self.page.url
             parts = urlsplit(url)
             if parts.hostname in {'login.seek.com', 'auth.seek.com', 'id.seek.com'}:
@@ -202,7 +240,7 @@ class JobsDBSource:
             if parts.hostname != 'hk.jobsdb.com':
                 raise DeliveryStopped('外部 ATS：' + str(parts.hostname))
             response = self._response
-            page = Page(url, self.page.content(), response.status if response else 200,
+            page = Page(url, html, response.status if response else 200,
                         challenge=bool(response and response.headers.get("cf-mitigated") == "challenge"))
             reason = page.stop_reason()
             if reason == CHALLENGE and self._browser and not self._clicked and self._solves < MAX_SOLVES:
@@ -330,11 +368,23 @@ class JobsDBSource:
         step = self._step()
         if step != DOCUMENTS and not EMPLOYER.fullmatch(step):
             raise DeliveryStopped('未进入同岗问卷步骤')
-        self.page.locator(QUESTIONS).first.wait_for(state='attached')
-        unknown = self.page.locator(
-            'main :is(input:not([type=hidden]),select,textarea):visible:not([name^="questionnaire."])')
-        if step != DOCUMENTS and unknown.count():
-            raise DeliveryStopped('问卷含无法识别的控件')
+        controls = self.page.locator(QUESTIONS)
+        if step == DOCUMENTS:
+            controls.first.wait_for(state='attached')
+        else:
+            unknown = self.page.locator(
+                'main :is(input:not([type=hidden]),select,textarea):visible:not([name^="questionnaire."])')
+            controls.or_(unknown).first.wait_for(state='attached')
+            if unknown.count():
+                first = unknown.first
+                kind = first.evaluate('e => e.type')
+                if not _question_title(first, kind):
+                    if kind in ('select-one', 'select-multiple'):
+                        labels = _select_labels(first)
+                    else:
+                        labels = [_label(first)] if kind in ('radio', 'checkbox') else []
+                    raise _missing_question_title('', kind, labels)
+                raise DeliveryStopped('问卷含无法识别的控件')
         return _schema(self.page, self.questionnaire_warnings)
 
     def _documents(self):

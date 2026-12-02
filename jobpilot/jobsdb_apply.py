@@ -12,7 +12,7 @@ from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from time import time
+from time import sleep, time
 from typing import Protocol
 from urllib.parse import urlsplit
 
@@ -327,6 +327,33 @@ def skipped_delivery(state):
                     attempt=_public_attempt(delivered))
 
 
+_CONTENT_NAVIGATION_ERROR = re.compile(
+    r"unable to retrieve content because the page is navigating|execution context was destroyed|"
+    r"cannot find context with specified id|most likely because of a navigation", re.I,
+)
+_MONTH = (r"Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|"
+          r"Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?")
+_HISTORY_DATE = re.compile(
+    rf"^(?:\d{{1,2}} (?:{_MONTH})\.? \d{{4}}|(?:{_MONTH})\.? \d{{1,2}},? \d{{4}}|"
+    r"\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}/\d{1,2}/\d{4}|\d{4}年\d{1,2}月\d{1,2}日)$", re.I,
+)
+
+
+def read_page_content(page):
+    first_error = None
+    for attempt in range(3):
+        try:
+            return page.content()
+        except (BrowserError, PatchrightError) as exc:
+            if not _CONTENT_NAVIGATION_ERROR.search(str(exc)):
+                raise
+            if first_error is None:
+                first_error = exc
+            if attempt == 2:
+                raise DeliveryStopped(str(first_error)) from exc
+            sleep(0.1 * (attempt + 1))
+
+
 def read_platform_records(page, number, filename, platform_ref):
     """Use only detail, account history and library GET navigations on the existing session."""
     def navigate(url):
@@ -334,10 +361,12 @@ def read_platform_records(page, number, filename, platform_ref):
         if not response:
             raise DeliveryStopped("平台未返回页面")
         def check():
-            reason = Page(page.url, page.content(), response.status,
+            html = read_page_content(page)
+            reason = Page(page.url, html, response.status,
                           challenge=response.headers.get("cf-mitigated") == "challenge").stop_reason()
             if reason or page.url != url:
                 raise DeliveryStopped(reason or "平台页面已重定向")
+            return html
         check()
         return check
 
@@ -355,6 +384,20 @@ def read_platform_records(page, number, filename, platform_ref):
     markers = page.get_by_text(re.compile(r"^Applied on (?:Jobsdb )?\d+ \w+ \d{4}$", re.I)).filter(visible=True)
     empty = page.get_by_text(re.compile(r"^(?:No applied jobs|You haven.t applied for any jobs(?: yet)?)[.!]?$",
                                         re.I)).filter(visible=True)
+    job_links = 'a[href*="/job/"]:visible'
+    # A bare date is evidence only in a list item in the history content, outside recommendations and navigation.
+    unrelated = (
+        'aside,nav,[role="complementary"],[role="navigation"],'
+        '[aria-label*="recommend" i],[data-automation*="recommend" i],'
+        ':is(section,[role="region"]):has(> :is(h2,h3,h4):text-matches("^(Recommended|Suggested|Similar) jobs", "i"))'
+    )
+    list_items = page.locator(
+        ':is(main,[role="main"],[data-automation*="applied-job"]) :is(li,[role="listitem"]):visible'
+        f':not(:is({unrelated}), :is({unrelated}) *)'
+    )
+    dated_rows = list_items.filter(has=page.locator(job_links)).filter(
+        has=page.get_by_text(_HISTORY_DATE).filter(visible=True))
+    history_ready = markers.or_(empty).or_(dated_rows)
     url = history
     visited = set()
     while url not in visited and len(visited) < 20:
@@ -365,28 +408,34 @@ def read_platform_records(page, number, filename, platform_ref):
             try:
                 account.first.wait_for(state="visible", timeout=30000)
                 check()
-                markers.or_(empty).first.wait_for(state="visible", timeout=30000)
+                history_ready.first.wait_for(state="visible", timeout=30000)
             except (PatchrightTimeout, BrowserTimeout) as exc:
                 check()
                 if retry:
                     raise DeliveryStopped("申请历史结构未识别") from exc
                 continue
             check()
-            if account.count() and (markers.count() or empty.count()):
+            if account.count() and history_ready.count():
                 break
         else:
             raise DeliveryStopped("申请历史结构未识别")
-        for marker in markers.all():
-            row = marker.locator("xpath=ancestor::*[self::article or self::li or @role='listitem' "
-                                 "or contains(@data-automation,'applied-job')][.//a[contains(@href,'/job/')]][1]")
-            links = row.locator('a[href*="/job/"]:visible').evaluate_all("(links) => links.map(link => link.href)")
+        rows = [marker.locator("xpath=ancestor::*[self::article or self::li or @role='listitem' "
+                               "or contains(@data-automation,'applied-job')][.//a[contains(@href,'/job/')]][1]")
+                for marker in markers.all()]
+        empty_visible = empty.count()
+        if not empty_visible:
+            rows.extend(dated_rows.all())
+        if not account.count() or (not rows and not empty_visible):
+            raise DeliveryStopped("申请历史结构未识别")
+        applied_jobs = set()
+        for row in rows:
+            links = row.locator(job_links).evaluate_all("(links) => links.map(link => link.href)")
             numbers = {job_id(link) for link in links}
             if len(numbers) != 1 or None in numbers:
                 raise DeliveryStopped("申请历史条目无法定位到单一岗位")
-            if number in numbers:
-                return dict(applied=True, url=page.url)
-        if not account.count() or (not markers.count() and not empty.count()):
-            raise DeliveryStopped("申请历史结构未识别")
+            applied_jobs.update(numbers)
+        if number in applied_jobs:
+            return dict(applied=True, url=page.url)
         more = re.compile(r"next|load more|show more", re.I)
         following = page.locator('a[rel="next"]:visible').or_(page.get_by_role("link", name=more))
         if following.count():
@@ -404,8 +453,7 @@ def read_platform_records(page, number, filename, platform_ref):
 
     check = navigate(RESUME_URL)
     page.locator('[data-automation="resume-item-list"]').wait_for(state="attached")
-    check()
-    documents = parse_documents(page.content())
+    documents = parse_documents(check())
     if not (platform_ref or filename):
         raise DeliveryStopped("没有可用于匹配简历库的文档编号或文件名")
     found = any(d["id"] == platform_ref or d["name"] == filename for d in documents)
