@@ -95,6 +95,27 @@ def test_review_scores_duties_without_escalating_when_jd_has_no_requirements():
     assert result.score >= 70
 
 
+def test_review_keeps_behavioral_requirements_in_gaps_and_advice():
+    jd = "Automate reports. Must communicate clearly, show initiative, work independently and manage time."
+    gap = "资料未举例说明沟通、主动性、独立工作和时间管理"
+    advice = "补充主动协调同事并按时交付的实例"
+    provider = PromptSensitiveAI(
+        "行为与软素质缺口仅写入 gaps 和 advice",
+        "即使 JD 使用强制措辞，也不得列入 constraints 或触发 escalation",
+        "escalation 仅用于证据不足、无法判断的资格性硬约束",
+        "不要编造事实或把资料未提及视为未满足",
+        legacy=dict(score=86, escalation=gap),
+        corrected=dict(score=86, gaps=[gap], advice=[advice]),
+    )
+
+    result = review({"title": "Reporting Analyst"}, jd, [],
+                    resume_text="曾自动化每周报表。", provider=provider)
+
+    assert result.score == 86
+    assert result.constraints == [] and result.escalation is None
+    assert result.gaps == [gap] and result.advice == [advice]
+
+
 def test_review_uses_arbitrary_fact_labels_and_returns_structured_assessment():
     facts = [{"key": "skills", "title": "技能与经历",
               "rows": [{"label": "随手记", "value": "持有岗位要求的叉车执照"}]}]

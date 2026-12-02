@@ -202,7 +202,8 @@ def test_interrupted_attempt_recovers_gate_summary(tmp_path, db, monkeypatch, st
 
     source = Source(tmp_path)
     delivery_stop = stop_before_apply_claim() if state == "failed" else nullcontext()
-    provider = FakeAI(score=91, gaps=["缺口"], evidence=["完整证据"], advice=["保留建议"])
+    note = "无法核实工作权利"
+    provider = FakeAI(score=91, gaps=["缺口"], evidence=["完整证据"], advice=["保留建议"], escalation=note)
     with run_lock(tmp_path), monkeypatch.context() as patch, delivery_stop:
         patch.setattr(ledger, "finish_attempt", interrupt)
         with pytest.raises(SystemExit, match="83"):
@@ -216,6 +217,7 @@ def test_interrupted_attempt_recovers_gate_summary(tmp_path, db, monkeypatch, st
     gate = json.loads(gate_path.read_text())
     expected_summary = {key: gate[key] for key in ("threshold", "score", "constraints", "advice",
                                                    "escalation", "jd_truncated", "resume_truncated")}
+    expected_summary["escalation_note"] = note
     if not with_gate:
         gate_path.unlink()
 
@@ -421,11 +423,15 @@ def test_gate_uses_70_when_threshold_is_omitted(tmp_path, db, monkeypatch, injec
         assert result["claims"] == [] and source.reconciles == 0 and source.actions() == []
 
 
-@pytest.mark.parametrize("case,score,constraints", [
-    ("hard-constraint", 99, [dict(name="叉车执照", status="unsatisfied", evidence="尚未取得")]),
-    ("below-threshold", 89, []),
+@pytest.mark.parametrize("note", [None, "无法核实工作权利"], ids=["without-note", "with-note"])
+@pytest.mark.parametrize("case,score,constraints,reason", [
+    ("hard-constraint", 99, [dict(name="叉车执照", status="unsatisfied", evidence="尚未取得")],
+     "门控未通过：未满足 叉车执照"),
+    ("below-threshold", 89, [], "门控未通过：89 分，低于阈值 90"),
 ], ids=["hard-constraint", "below-threshold"])
-def test_gate_rejection_finishes_without_claim_charge_or_reconcile(tmp_path, db, case, score, constraints):
+def test_gate_rejection_finishes_without_claim_charge_or_reconcile(
+    tmp_path, db, case, score, constraints, reason, note,
+):
     class ReconciliationWouldChangeOutcome(Source):
         def reconcile(self, filename, platform_ref):
             self.action("reconcile")
@@ -436,7 +442,8 @@ def test_gate_rejection_finishes_without_claim_charge_or_reconcile(tmp_path, db,
     source = ReconciliationWouldChangeOutcome(tmp_path)
     write_ai_config(tmp_path, threshold=90)
     save_gate_job(db)
-    provider = FakeAI(score=score, constraints=constraints, gaps=["欠缺岗位所需经历"], advice=["补上经验证明"])
+    provider = FakeAI(score=score, constraints=constraints, gaps=["欠缺岗位所需经历"], advice=["补上经验证明"],
+                      escalation=note)
 
     result = deliver(db, source, ai_provider=provider)
 
@@ -446,13 +453,13 @@ def test_gate_rejection_finishes_without_claim_charge_or_reconcile(tmp_path, db,
     assert claims == 0 and result["claims"] == [] and result["evidence"] == {}
     assert used == {"upload": 0, "apply": 0}
     assert (result["status"], stored["state"], stored["stage"]) == ("STOPPED", "failed", "materials")
-    assert stored["reason"].startswith("门控未通过：") and result["reason"] == stored["reason"]
+    assert stored["reason"] == result["reason"] == reason
     assert result["attempt"]["reason"] == stored["reason"] and result["attempt"]["id"] == stored["id"]
     assert source.job_reads == source.reads == source.reconciles == 0 and source.actions() == []
     gate = stored["detail"]["gate"]
     assert gate == json.loads((tmp_path / "evidence" / str(stored["id"]) / "gate.json").read_text())
     assert gate["constraints"] == constraints and gate["advice"] == ["补上经验证明"]
-    assert gate["gaps"] == ["欠缺岗位所需经历"] and gate["score"] == score
+    assert gate["gaps"] == ["欠缺岗位所需经历"] and gate["score"] == score and gate.get("escalation_note") == note
     print(f"{case}: claim_count={claims}, used_outbound={used}, "
           f"status={result['status']}, state={stored['state']}, stage={stored['stage']}, "
           f"reason={stored['reason']}, source_reads={source.reads}, source_actions={source.actions()}")
@@ -484,16 +491,31 @@ def test_gate_stops_at_25_without_explicit_qualification_requirements(tmp_path, 
     assert gate["constraints"] == [] and gate["escalation"] is None
 
 
-def test_gate_explicit_uncertainty_escalates(tmp_path, db):
-    source = Source(tmp_path)
-    save_gate_job(db)
-    provider = FakeAI(score=95, escalation="现有资料无法判断到岗日期", advice=["补上可到岗日期"])
+@pytest.mark.parametrize("score", [65, 86], ids=["at-threshold", "above-threshold"])
+def test_gate_submits_qualified_score_with_escalation_note(tmp_path, db, score):
+    jd = "Bachelor's degree and right to work in Hong Kong required."
+
+    class ReviewedJob(Source):
+        def observe(self):
+            return replace(super().observe(), jd=jd)
+
+    source = ReviewedJob(tmp_path)
+    write_ai_config(tmp_path, threshold=65)
+    save_gate_job(db, jd=jd)
+    note = "无法核实 JD 要求的香港工作权利"
+    constraints = [dict(name="学位", status="satisfied", evidence="持有 JD 要求的 Bachelor's degree")]
+    provider = FakeAI(score=score, constraints=constraints, escalation=note, advice=["补充工作权利资料"])
 
     result = deliver(db, source, ai_provider=provider)
 
-    gate = assert_gate_stopped(tmp_path, db, source, result, "AI 升级：")
-    assert gate["escalation"] == "现有资料无法判断到岗日期"
-    assert gate["advice"] == ["补上可到岗日期"]
+    assert result["status"] == "SUBMITTED", result["reason"]
+    assert source.actions() == ["upload", "apply"]
+    assert set(result["evidence"]) == {"upload", "apply"}
+    stored = ledger.status(db, **KEY)["latest_attempt"]
+    gate = stored["detail"]["gate"]
+    assert gate["constraints"] == constraints and gate["escalation_note"] == note
+    review = json.loads((tmp_path / "evidence" / str(stored["id"]) / "gate.json").read_text())
+    assert review["escalation"] == note
 
 
 def test_gate_extracts_docx_body_from_document_xml(tmp_path, db):
@@ -550,7 +572,7 @@ def test_gate_extracts_utf8_plain_text_resume(tmp_path, db, suffix):
     ("broken.docx", b"not a ZIP archive", "DOCX 简历正文无法抽取"),
     ("broken.txt", b"\xff", "TXT/MD 简历正文无法抽取"),
 ], ids=["pdf", "corrupt-docx", "invalid-utf8"])
-def test_gate_escalates_when_resume_body_is_unreadable(tmp_path, db, filename, content, diagnostic):
+def test_gate_is_unavailable_when_resume_body_is_unreadable(tmp_path, db, filename, content, diagnostic):
     source = Source(tmp_path)
     provider = FakeAI(score=20, constraints=[dict(name="经验", status="unsatisfied", evidence="事实未记录")])
 
@@ -558,8 +580,8 @@ def test_gate_escalates_when_resume_body_is_unreadable(tmp_path, db, filename, c
                           source=source, answers={}, ai_provider=provider)
 
     prefix = "简历正文无法读取，无法核验经历类硬约束"
-    gate = assert_gate_stopped(tmp_path, db, source, result, "AI 升级：" + prefix)
-    assert gate["escalation"].startswith(prefix) and diagnostic in gate["escalation"]
+    gate = assert_gate_stopped(tmp_path, db, source, result, "门控不可用：" + prefix)
+    assert diagnostic in gate["reason"] and "escalation" not in gate and "escalation_note" not in gate
     assert provider.messages == [] and "score" not in gate and "constraints" not in gate
 
 
@@ -568,7 +590,7 @@ def test_gate_escalates_when_resume_body_is_unreadable(tmp_path, db, filename, c
     (json.dumps(dict(score=100, constraints=[dict(name="经验", status="unknown", evidence="未知")],
                      gaps=[], evidence=[], advice=[], escalation=None)), "硬约束缺少有效名称、状态或证据"),
 ], ids=["invalid-json", "invalid-constraint"])
-def test_gate_retries_invalid_model_output_once_then_escalates(tmp_path, db, response, diagnostic):
+def test_gate_is_unavailable_after_one_retry_of_invalid_model_output(tmp_path, db, response, diagnostic):
     source = Source(tmp_path)
     save_gate_job(db)
     provider = FakeAI()
@@ -576,9 +598,10 @@ def test_gate_retries_invalid_model_output_once_then_escalates(tmp_path, db, res
 
     result = deliver(db, source, ai_provider=provider)
 
-    gate = assert_gate_stopped(tmp_path, db, source, result, "AI 升级：")
+    gate = assert_gate_stopped(tmp_path, db, source, result, "门控不可用：")
     assert len(provider.messages) == 2
-    assert "重试一次" in gate["escalation"] and diagnostic in gate["escalation"]
+    assert "重试一次" in gate["reason"] and diagnostic in gate["reason"]
+    assert "escalation" not in gate and "escalation_note" not in gate
     assert "score" not in gate and provider.response not in json.dumps(gate)
 
 

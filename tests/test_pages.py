@@ -1531,7 +1531,7 @@ def test_pool_rescores_with_csrf_and_same_origin_and_updates_order(client, sampl
     save_gate_job(sample_data, number="20")
     other = ledger.open_attempt(sample_data, **{**KEY, "platform_job_id": "20"}, material_sha256="a" * 64)
     ledger.finish_attempt(sample_data, other, state="failed", stage="materials", reason="旧评分",
-                          detail={"gate": {"score": 70}})
+                          detail={"gate": {"score": 70, "escalation": "旧评审无法核实语言等级"}})
     (materials.directory / "delivery.json").write_text(json.dumps({"resume": str(materials.directory / FILE)}))
     before = snapshot(sample_data)
     source_factory = Mock(return_value=materials)
@@ -1553,8 +1553,13 @@ def test_pool_rescores_with_csrf_and_same_origin_and_updates_order(client, sampl
 
     target = (VACANCY, "85.5")
     competitor = ("/vacancies/jobsdb-20", "70")
-    for score, order in [(85.5, [target, competitor]), (62, [competitor, (VACANCY, "62")])]:
-        provider = FakeAI(score=score)
+    note = "无法核实香港工作权利"
+    unmet = dict(name="叉车执照", status="unsatisfied", evidence="尚未取得 JD 要求的执照")
+    for score, constraints, order, reason in [
+        (85.5, [], [target, competitor], "仅评分：通过，85.5 分"),
+        (62, [unmet], [competitor, (VACANCY, "62")], "仅评分：未满足 叉车执照"),
+    ]:
+        provider = FakeAI(score=score, constraints=constraints, escalation=note)
         fake_codex(monkeypatch, provider=provider)
         response = client.post(score_path, data=payload, headers={
             "Origin": "http://localhost", "Referer": "http://localhost/pool",
@@ -1563,8 +1568,13 @@ def test_pool_rescores_with_csrf_and_same_origin_and_updates_order(client, sampl
         rows = page(client, response.location).findall(".//tbody/tr")
         assert [(row.find("th/a").get("href"), row.find("td").text) for row in rows[:2]] == order
         assert all(row.find("td").text == "未评分" for row in rows[2:])
+        target_row = next(row for row in rows if row.find("th/a").get("href") == VACANCY)
+        competitor_row = next(row for row in rows if row.find("th/a").get("href") == competitor[0])
+        assert f"AI 备注 · {note}" in visible_text(target_row)
+        assert "AI 备注 · 旧评审无法核实语言等级" in visible_text(competitor_row)
+        assert ("叉车执照 · unsatisfied" in visible_text(target_row)) == bool(constraints)
         attempt = ledger.attempt_history(sample_data, **KEY)[0]
-        assert attempt["detail"]["gate"]["score"] == score and attempt["reason"].startswith("仅评分：")
+        assert attempt["detail"]["gate"]["score"] == score and attempt["reason"] == reason
         assert len(provider.messages) == 1
     assert snapshot(sample_data) == before and materials.actions() == []
     assert materials.job_reads == materials.reads == materials.reconciles == 0

@@ -16,14 +16,15 @@
               <td>{{ job.company }}</td>
               <td><a href="{{ job.platform_url }}">JobsDB</a></td>
               <td>
+                {% set escalation_note = job.gate.escalation_note or job.gate.escalation %}
                 {% if job.gate.constraints %}
                   <ul>
                     {% for item in job.gate.constraints %}<li>{{ item.name }} · {{ item.status }} · {{ item.evidence }}</li>{% endfor %}
                   </ul>
-                {% elif not job.gate.escalation %}
+                {% elif not escalation_note %}
                   —
                 {% endif %}
-                {% if job.gate.escalation %}<p>{{ job.gate.escalation }}</p>{% endif %}
+                {% if escalation_note %}<p>AI 备注 · {{ escalation_note }}</p>{% endif %}
               </td>
               <td>
                 {% if job.gate.gaps %}<ul>{% for gap in job.gate.gaps %}<li>{{ gap }}</li>{% endfor %}</ul>{% else %}—{% endif %}

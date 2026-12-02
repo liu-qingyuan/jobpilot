@@ -679,7 +679,7 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
                     raise input_error
                 resume_text, resume_error = extract_resume_text(filename, original)
                 if resume_error is not None:
-                    raise job_gate.GateEscalation(f"简历正文无法读取，无法核验经历类硬约束（{resume_error}）")
+                    raise ValueError(f"简历正文无法读取，无法核验经历类硬约束（{resume_error}）")
                 if ai_provider is None:
                     ai_provider = CodexProvider(db_path.parent, default_threshold=_DEFAULT_GATE_THRESHOLD)
                     config = ai_provider.config
@@ -690,18 +690,15 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
                 public_facts = grouped_facts(conn)
                 assessment = job_gate.review(job, jd, public_facts, resume_text=resume_text, provider=ai_provider)
                 gate.update(asdict(assessment), jd_sha256=hashlib.sha256(jd.strip().encode()).hexdigest())
+                if assessment.escalation is not None:
+                    gate["escalation_note"] = assessment.escalation
                 unmet = [item.name for item in assessment.constraints if item.status == "unsatisfied"]
                 if unmet:
                     gate["reason"] = "门控未通过：未满足 " + "、".join(unmet)
-                elif assessment.escalation is not None:
-                    gate["reason"] = "AI 升级：" + assessment.escalation
                 elif assessment.score < config.threshold:
                     gate["reason"] = f"门控未通过：{assessment.score} 分，低于阈值 {config.threshold}"
                 else:
                     gate_summary = _gate_summary(gate)
-            except job_gate.GateEscalation as exc:
-                gate["escalation"] = str(exc)
-                gate["reason"] = "AI 升级：" + gate["escalation"]
             except Exception as exc:
                 gate["reason"] = f"门控不可用：{str(exc) or type(exc).__name__}"
             try:
