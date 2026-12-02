@@ -354,6 +354,43 @@ def read_page_content(page):
             sleep(0.1 * (attempt + 1))
 
 
+def wait_for_job_details(page):
+    """Allow a slow detail page two visibility waits, then report what loaded."""
+    details = page.locator('[data-automation="jobAdDetails"]')
+    try:
+        details.wait_for(state="visible", timeout=10000)
+        return
+    except (PatchrightTimeout, BrowserTimeout):
+        pass
+    try:
+        details.wait_for(state="visible", timeout=15000)
+    except (PatchrightTimeout, BrowserTimeout) as exc:
+        url = page.url
+        try:
+            title, text = page.locator('html').evaluate("""() => {
+                const nodes = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+                const range = document.createRange();
+                const visible = [];
+                for (let node = nodes.nextNode(); node; node = nodes.nextNode()) {
+                    const text = node.textContent.trim();
+                    if (!text || !node.parentElement.checkVisibility({
+                        opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true
+                    })) continue;
+                    range.selectNodeContents(node);
+                    if (Array.from(range.getClientRects()).some(rect => rect.bottom > 0 &&
+                        rect.top < innerHeight && rect.right > 0 && rect.left < innerWidth)) {
+                        visible.push(text);
+                    }
+                }
+                return [document.title, visible.join(' ')];
+            }""", timeout=1000)
+            title, text = title or '（空）', ' '.join(text.split())[:200] or '（空）'
+        except (PatchrightError, BrowserError):
+            title = text = '（无法读取）'
+        raise DeliveryStopped(f'岗位详情选择器等待超时：URL={url}，页面标题={title}，'
+                              f'首屏文本前 200 字={text}\n{exc}') from exc
+
+
 def read_platform_records(page, number, filename, platform_ref):
     """Use only detail, account history and library GET navigations on the existing session."""
     def navigate(url):
@@ -372,7 +409,7 @@ def read_platform_records(page, number, filename, platform_ref):
 
     detail_url = f"https://hk.jobsdb.com/job/{number}"
     check = navigate(detail_url)
-    page.locator('[data-automation="jobAdDetails"]').wait_for(state="visible")
+    wait_for_job_details(page)
     account = page.locator('[data-automation="account name"]:visible')
     applied = page.get_by_text(re.compile(r"^You applied on \d+ \w+ \d{4}[.]?$", re.I)).filter(visible=True)
     applied.or_(account).first.wait_for(state="visible")

@@ -147,10 +147,13 @@ class Form:
                     assert name.fullmatch('Continue') and not name.search('Submit application')
                     self.actions.append('Continue')
                     target = self.steps[self.steps.index(self.step) + 1]
-                if self.step != 'Employer questions' or self.answer:
+                if self.step != 'Employer questions' or self.questionnaire_answered():
                     self.move(target)
             loc.click.side_effect = click
         return loc
+
+    def questionnaire_answered(self):
+        return bool(self.answer)
 
     def expect_file_chooser(self):
         element = Mock()
@@ -440,6 +443,9 @@ class QuestionnaireForm(Form):
     def __init__(self, dom):
         super().__init__(question=True)
         self.dom = dom
+
+    def questionnaire_answered(self):
+        return self.dom.locator('input:checked, select option:checked:not([value=""])').count() > 0
 
     def locator(self, selector):
         if self.step == 'Employer questions' and (
@@ -924,12 +930,42 @@ def test_question_title_fallback_order(tmp_path, offline_dom, legend, aria, labe
     assert source.observe().question_schema == {Q: dict(label=expected, type='select-one', options=['Yes', 'No'])}
 
 
+def test_titleless_visa_question_uses_options_and_public_facts(tmp_path, offline_dom):
+    name = 'questionnaire.HK_Q_3217_V_4'
+    options = [
+        'I am a Hong Kong SAR citizen',
+        'I am a Hong Kong SAR permanent resident',
+        'I have a temporary visa (eg. QMAS, TTPS, IANG)',
+        'I have a temporary visa with restrictions on industry (eg. TechTAS)',
+        'I require sponsorship to work for a new employer (e.g. GEP ...)',
+    ]
+    offline_dom.set_content('<main>' + ''.join(
+        f'<label><input type="radio" name="{name}" value="{i}">{option}</label>'
+        for i, option in enumerate(options)
+    ) + '</main>')
+    with closing(ledger.connect_writer(storage.initialize(tmp_path))) as db:
+        save_fact(db, group='residency', original_label=None, label='签证', value='持有效 IANG 签证')
+    provider = questionnaire_provider({'answers': {'1': options[2]}})
+
+    result = deliver(tmp_path, QuestionnaireForm(offline_dom), provider=provider)
+
+    assert result['reason'] == APPLY_CLAIM_STOP
+    assert result['claims'] == ['upload']
+    assert offline_dom.locator('input:checked').input_value() == '2'
+    system, user = provider.complete.call_args.args[0]
+    assert '题面缺失，请仅依据选项语义与候选人事实作答；无法依据事实判断时返回该项升级' in system['content']
+    payload = loads(user['content'])
+    assert payload['items'] == [dict(id='1', label='', control_name=name, type='radio', options=options)]
+    assert {'key': 'residency', 'title': '居留与到岗',
+            'rows': [{'label': '签证', 'value': '持有效 IANG 签证'}]} in payload['facts']
+
+
 @pytest.mark.parametrize('described, preceding, expected', [
     ('Are you available immediately?', 'Intro. Can you start next week?', 'Are you available immediately?'),
     ('', 'Intro. Is this the right role? Can you start next week? Please choose.', 'Can you start next week?'),
-    ('', '', None),
+    ('', '', f'未识别题面：questionnaire.HK_Q_3131_V_1'),
 ], ids=['aria-describedby', 'preceding-text', 'unparsed'])
-def test_question_title_falls_back_or_stops_before_ai(tmp_path, offline_dom, described, preceding, expected):
+def test_question_title_fallback_preserves_ai_option_validation(tmp_path, offline_dom, described, preceding, expected):
     name = 'questionnaire.HK_Q_3131_V_1'
     offline_dom.set_content(f'''<main><div>
         <p id="description" hidden>{described}</p>
@@ -943,16 +979,34 @@ def test_question_title_falls_back_or_stops_before_ai(tmp_path, offline_dom, des
 
     result = deliver(tmp_path, form, provider=provider, reconcile=reconcile)
 
-    reason = (f'AI 作答无效：「{expected}」选值不在允许集合' if expected else
-              f'问卷题面未解析：控件名={name}，控件类型=select-one，选项=["Yes", "No"]')
-    assert result['reason'] == reason
+    assert result['reason'] == f'AI 作答无效：「{expected}」选值不在允许集合'
     stored = assert_questionnaire_stopped(tmp_path, form, result, reconcile, trace='题面回退')
-    if expected:
-        items = loads(provider.complete.call_args.args[0][1]['content'])['items']
-        assert [item['label'] for item in items] == [expected]
+    item, = loads(provider.complete.call_args.args[0][1]['content'])['items']
+    if expected.startswith('未识别题面：'):
+        assert item == dict(id='1', label='', control_name=name, type='select-one', options=['Yes', 'No'])
     else:
-        assert provider.complete.call_count == 1  # Only the gate provider call.
-        assert stored['detail']['questions'][name]['label'] == f'未识别题面：{name}'
+        assert item == dict(id='1', label=expected, type='select-one', options=['Yes', 'No'])
+    assert stored['detail']['questions'][name]['label'] == expected
+
+
+@pytest.mark.parametrize('has_options', [True, False], ids=['escalation', 'unreadable-options'])
+def test_titleless_question_stops_on_escalation_or_no_readable_options(tmp_path, offline_dom, has_options):
+    options = '<option value="visa">Temporary visa</option><option value="none">None</option>' if has_options else ''
+    offline_dom.set_content(f'<main><select name="{Q}"><option value=""> </option>{options}</select></main>')
+    form = QuestionnaireForm(offline_dom)
+    form.goto = Mock(wraps=form.goto)
+    provider = questionnaire_provider({'escalation': {'id': '1', 'reason': '缺少签证事实'}})
+    reconcile = Mock()
+
+    result = deliver(tmp_path, form, provider=provider, reconcile=reconcile)
+
+    if has_options:
+        assert result['reason'] == (f'AI 升级：题面缺失且事实不足，控件名={Q}，控件类型=select-one，'
+                                    '选项=["Temporary visa", "None"]。缺少签证事实')
+    else:
+        assert result['reason'] == f'问卷题面未解析：控件名={Q}，控件类型=select-one，选项=[]'
+    assert provider.complete.call_count == (2 if has_options else 1)
+    assert_questionnaire_stopped(tmp_path, form, result, reconcile, trace='未识别题面停手')
 
 
 def test_titleless_unnamed_question_stops_with_control_diagnostics(tmp_path, offline_dom):
@@ -1396,6 +1450,59 @@ def test_detail_access_stops_before_claim(tmp_path, reason, html):
     form.content = lambda: html
     result = deliver(tmp_path, form)
     assert result['status'] == 'STOPPED' and reason in result['reason'] and not result['claims']
+
+
+@pytest.mark.parametrize('recovers', [True, False], ids=['retry-recovers', 'retry-times-out'])
+def test_job_detail_selector_retries_once_and_diagnoses_timeout(tmp_path, offline_dom, recovers):
+    form = Form()
+    form.goto = Mock(wraps=form.goto)
+    title = 'SmarTone | JobsDB'
+    visible = '正在加载职位。' * 35
+    offline_dom.set_content(f'''<title>{title}</title><p hidden>Hidden text</p>
+        <p style="position:absolute;top:200vh">Below the first screen</p><p>{visible}</p>''')
+    raw_error = ('Locator.wait_for: Timeout 15000ms exceeded.\nCall log:\n'
+                 '  - waiting for locator("[data-automation=\\"jobAdDetails\\"]") to be visible')
+    last_url = URL + '?layout=compact'
+
+    detail = Mock()
+    locator = form.locator
+
+    def wait_for(**kwargs):
+        if detail.wait_for.call_count == 1:
+            raise PatchrightTimeout('Locator.wait_for: Timeout 10000ms exceeded.')
+        if not recovers:
+            form.url = last_url
+            raise BrowserTimeout(raw_error)
+
+    def locate(selector):
+        if selector == '[data-automation="jobAdDetails"]':
+            return detail
+        if selector == 'html':
+            return offline_dom.locator(selector)
+        return locator(selector)
+
+    detail.wait_for.side_effect = wait_for
+    form.locator = locate
+
+    if recovers:
+        with live.JobsDBSource(JOB, tmp_path) as source:
+            source.page = form
+            try:
+                job = source.read_job()
+            except (PatchrightTimeout, BrowserTimeout) as exc:
+                pytest.fail(f'详情应在第二次等待后返回，实际错误：{exc}', pytrace=False)
+        assert job.jd == JD
+    else:
+        provider, reconcile = Mock(), Mock()
+        result = deliver(tmp_path, form, provider=provider, reconcile=reconcile)
+        assert result['reason'] == (f'门控不可用：岗位详情选择器等待超时：URL={last_url}，页面标题={title}，'
+                                    f'首屏文本前 200 字={visible[:200]}\n{raw_error}')
+        assert result['status'] == 'STOPPED' and result['claims'] == [] and result['evidence'] == {}
+        provider.complete.assert_not_called()
+        reconcile.assert_not_called()
+    assert detail.wait_for.call_args_list == [call(state='visible', timeout=10000),
+                                             call(state='visible', timeout=15000)]
+    form.goto.assert_called_once_with(URL, wait_until='domcontentloaded')
 
 
 @pytest.mark.parametrize('review_id', ['old', 'new', ''])

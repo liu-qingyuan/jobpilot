@@ -18,6 +18,7 @@ from playwright.sync_api import TimeoutError as BrowserTimeout
 from .job_answer import DEFAULT_TEXT_MAX_LENGTH, AnswerItem, validate_text_answer
 from .jobsdb_apply import (
     SUBMIT_SUCCESS_LINE, DeliveryStopped, Facts, Review, job_id, judge_submit, read_page_content, read_resume,
+    wait_for_job_details,
 )
 from .jobsdb_live import CHALLENGE, LOGIN, Job, Page
 from .jobsdb_stealth import MAX_SOLVES, Browser
@@ -164,7 +165,8 @@ def plan_questionnaire(facts, answers, resolve):
     for name, choices in facts.questions.items():
         question = facts.question_schema.get(name, {})
         kind = question.get("type")
-        if question.get("label", "").startswith(UNPARSED_QUESTION):
+        missing_title = question.get("label", "").startswith(UNPARSED_QUESTION)
+        if missing_title and not choices:
             raise _missing_question_title(name, question.get("control_type", kind), choices)
         if name in answers:
             value = answers[name]
@@ -186,7 +188,8 @@ def plan_questionnaire(facts, answers, resolve):
                                   current_value=facts.selected_answers.get(name, ""),
                                   max_length=question["max_length"])
             else:
-                item = AnswerItem(item_id, question["label"], kind, choices)
+                item = AnswerItem(item_id, question["label"], kind, choices,
+                                  control_name=name if missing_title else None)
             missing.append((name, item))
     if missing:
         resolved = resolve([item for _, item in missing])
@@ -286,7 +289,7 @@ class JobsDBSource:
                 raise DeliveryStopped('页面已出现提交按钮，只观察')
         self.page.goto(self.detail, wait_until='domcontentloaded')
         self._guard(application=False)
-        self.page.locator('[data-automation="jobAdDetails"]').wait_for()
+        wait_for_job_details(self.page)
         detail = self._guard(application=False).job(self.number)
         if not detail:
             raise DeliveryStopped('岗位详情不完整或 JD 已截断')

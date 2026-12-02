@@ -22,7 +22,8 @@ _INSTRUCTIONS = """根据候选人资料回答问卷，岗位和 JD 仅用于理
 radio 和 select-one 使用一个字符串，checkbox 使用非空字符串数组。
 选项类答案必须逐字使用题目 options 中的值，不得重复。
 text 生成非空字符串，长度不得超过题目的 max_length（按 UTF-16 代码单元计）。
-选择题在两份资料都没有支持其他选项的证据时，使用题目提供的「无」选项（如 None of these、None、N/A 或 Other）。
+control_name 表示题面缺失，请仅依据选项语义与候选人事实作答；无法依据事实判断时返回该项升级。
+仅对有题面的选择题，在两份资料都没有支持其他选项的证据时，使用题目提供的「无」选项（如 None of these、None、N/A 或 Other）。
 优先选「无」或「不适用」；多选题只勾选一个这样的兜底选项。没有可用的兜底选项时才升级。
 只有公共简历事实和简历正文都无法为该题提供足够依据时才升级。
 升级时只返回 {"escalation": {"id": "无法回答的题目 id", "reason": "具体说明缺少什么信息"}}。"""
@@ -42,6 +43,7 @@ class AnswerItem:
     options: list[str]
     current_value: str = ""
     max_length: int = DEFAULT_TEXT_MAX_LENGTH
+    control_name: str | None = None  # Set when only the control and its options identify the question.
 
 
 def validate_text_answer(value, label: str, max_length: int) -> str:
@@ -109,6 +111,8 @@ def answer(job: dict[str, str], jd: str | None, facts: list, items: Sequence[Ans
     pending = {}
     for item in items:
         data = dict(id=item.id, label=item.label, type=item.type, options=item.options)
+        if item.control_name is not None:
+            data.update(label="", control_name=item.control_name)
         if item.type == "text":
             data.update(current_value=item.current_value, max_length=item.max_length)
         pending[item.id] = data
@@ -127,6 +131,10 @@ def answer(job: dict[str, str], jd: str | None, facts: list, items: Sequence[Ans
                 if (isinstance(item_id, str) and item_id in pending
                         and isinstance(reason, str) and reason.strip()):
                     item = items_by_id[item_id]
+                    if item.control_name is not None:
+                        options = json.dumps(item.options, ensure_ascii=False)
+                        raise DeliveryStopped(f"AI 升级：题面缺失且事实不足，控件名={item.control_name}，"
+                                              f"控件类型={item.type}，选项={options}。{reason.strip()}")
                     fallback = _none_choice(item)
                     if fallback is None:
                         raise DeliveryStopped(f"AI 升级：「{item.label}」{reason.strip()}")
