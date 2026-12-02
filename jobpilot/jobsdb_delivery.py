@@ -3,11 +3,13 @@
 import hashlib
 import json
 import logging
+import math
 import mimetypes
 import re
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import monotonic
+from unicodedata import category
 from urllib.parse import urljoin, urlsplit
 
 from patchright.sync_api import TimeoutError as PatchrightTimeout
@@ -20,7 +22,7 @@ from .jobsdb_stealth import MAX_SOLVES, Browser
 
 logger = logging.getLogger(__name__)
 
-WAIT_FORM_SECONDS = 30
+WAIT_FORM_SECONDS = 60
 DOC = 'input[type="radio"]:is([name="document-select"],[name^="document-select-"])'
 FILE = 'input[type="file"]#resume-fileFile'
 QUESTIONS = '[name^="questionnaire."]'
@@ -43,7 +45,11 @@ def _label(control):
     return control.evaluate("(e) => e.labels?.[0]?.innerText.trim() || ''")
 
 
-def _schema(page):
+def _select_labels(control):
+    return control.locator('option').evaluate_all('(os) => os.map(o => o.value ? o.label.trim() : "")')
+
+
+def _schema(page, warnings):
     """Return questionnaire structure and current control values."""
     schema, selections = {}, {}
     controls = page.locator(QUESTIONS)
@@ -67,9 +73,9 @@ def _schema(page):
             label?.querySelectorAll('select').forEach(s => s.remove());
             return e.tagName === 'SELECT' ? label?.textContent.trim() : '';
         }""", is_text)
+        if not title:
+            raise DeliveryStopped('问卷问题标题为空：' + name)
         if is_text and group.count() == 1:
-            if not title:
-                raise DeliveryStopped('问卷问题名不完整：' + name)
             limit = first.evaluate("e => e.maxLength")
             schema[name] = dict(label=title, type='text', options=[], control_type=kind,
                                 max_length=limit if limit >= 0 else DEFAULT_TEXT_MAX_LENGTH)
@@ -77,21 +83,35 @@ def _schema(page):
                 selections[name] = value
             continue
         if kind == 'select-one' and group.count() == 1:
-            options = first.locator('option').evaluate_all(
-                '(os) => os.filter(o => o.value).map(o => o.label.trim())')
-            selected = first.evaluate("e => e.value ? e.selectedOptions[0].label.trim() : ''")
+            labels = _select_labels(first)
+            index = first.evaluate('e => e.selectedIndex')
+            checked = [index] if index >= 0 else []
         elif kind in ('checkbox', 'radio'):
             choices = group.all()
             if any(c.get_attribute('type') != kind for c in choices):
                 raise DeliveryStopped('问卷控件类型不一致')
-            options = [_label(c) for c in choices]
-            checked = [label for c, label in zip(choices, options) if c.is_checked()]
-            selected = checked if kind == 'checkbox' else next(iter(checked), '')
+            labels = [_label(c) for c in choices]
+            checked = [index for index, control in enumerate(choices) if control.is_checked()]
         else:
             raise DeliveryStopped('问卷含未支持的控件：' + name)
-        if not title or not options or not all(options) or len(set(options)) != len(options):
-            raise DeliveryStopped('问卷问题名或选项不完整：' + name)
-        schema[name] = dict(label=title, type=kind, options=options)
+        first_indices = {}
+        for index, label in enumerate(labels):
+            if not label:
+                continue
+            if label in first_indices:
+                warning = f'问卷控件 {name} 含重复选项 {label!r}，保留首项'
+                if warning not in warnings:
+                    warnings.append(warning)
+                    logger.warning('%s', warning)
+            else:
+                first_indices[label] = index
+        if not first_indices:
+            raise DeliveryStopped('问卷筛选后没有可用选项：' + name)
+        schema[name] = dict(label=title, type=kind, options=list(first_indices))
+        # Mark checked but ignored choices so they cannot satisfy answer readback.
+        canonical = {index: label for label, index in first_indices.items()}
+        checked_labels = [canonical.get(index, '') for index in checked]
+        selected = checked_labels if kind == 'checkbox' else next(iter(checked_labels), '')
         if selected:
             selections[name] = selected
     return schema, selections
@@ -132,16 +152,20 @@ def plan_questionnaire(facts, answers, resolve):
 
 
 class JobsDBSource:
-    def __init__(self, platform_job_id, data_dir, *, browser=None):
+    def __init__(self, platform_job_id, data_dir, *, browser=None, wait_form_seconds=None):
+        if wait_form_seconds is not None and (not math.isfinite(wait_form_seconds) or wait_form_seconds <= 0):
+            raise ValueError('申请步骤等待秒数必须是有限正数')
         self.number = platform_job_id
         self.detail = f'https://hk.jobsdb.com/job/{platform_job_id}'
         self.data_dir = Path(data_dir)
         self._browser = browser
+        self._wait_form_seconds = wait_form_seconds
         self.page = None
         self._clicked = False
         self._response = None
         self._schema = {}
         self._answers = {}
+        self.questionnaire_warnings = []
         self._inline = False
         self._separate_questions_observed = False
         self._observed_documents = []
@@ -231,10 +255,14 @@ class JobsDBSource:
             raise DeliveryStopped('未识别唯一申请入口')
         href = link.get_attribute('href')
         target = urljoin(self.detail, href or '')
-        if urlsplit(target).hostname != 'hk.jobsdb.com':
-            raise DeliveryStopped('外部 ATS：' + str(urlsplit(target).hostname))
-        if (link.inner_text().strip().lower() != 'quick apply' or job_id(target) != self.number
-                or not re.fullmatch(r'/job/' + self.number + r'/apply/?', urlsplit(target).path)):
+        parts = urlsplit(target)
+        if parts.hostname != 'hk.jobsdb.com':
+            raise DeliveryStopped('外部 ATS：' + str(parts.hostname))
+        label = ''.join(char for char in link.inner_text() if category(char) != 'Cf')
+        label = ' '.join(label.casefold().split())
+        if (label not in {'apply', 'apply now', 'quick apply', 'easy apply'}
+                or job_id(target) != self.number
+                or not re.fullmatch(r'/job/' + self.number + r'/apply/?', parts.path)):
             raise DeliveryStopped('未识别同岗 Quick apply 链接')
         self.page.goto(target, wait_until='domcontentloaded')
         # 即使先回到 /apply，SPA 也可能随即转至登录。等到表单或人工断点。
@@ -255,19 +283,26 @@ class JobsDBSource:
         self._jd = job.jd
 
     def _wait_form(self, previous=None):
-        deadline = monotonic() + WAIT_FORM_SECONDS
+        timeout = WAIT_FORM_SECONDS if self._wait_form_seconds is None else self._wait_form_seconds
+        started = monotonic()
+        final_read = False
         while True:
             self._guard()
-            step = self._step()
+            url = self.page.url
+            step = self._step(url)
             if step and step != previous:
                 return
-            if monotonic() >= deadline:
-                raise DeliveryStopped('申请步骤未加载')
-            self.page.wait_for_timeout(200)
+            elapsed = monotonic() - started
+            if final_read:
+                raise DeliveryStopped(f'申请步骤未加载，已等待 {elapsed:.1f} 秒，'
+                                      f'最后 URL 为 {url}，步骤为 {step or "未识别"}')
+            final_read = elapsed >= timeout
+            if not final_read:
+                self.page.wait_for_timeout(min(200, (timeout - elapsed) * 1000))
 
-    def _step(self):
+    def _step(self, url=None):
         # 更新个人资料步骤的导航仍标着上一步，地址是唯一可靠的步骤标识。
-        path = urlsplit(self.page.url).path.rstrip('/')
+        path = urlsplit(self.page.url if url is None else url).path.rstrip('/')
         for suffix, name in (('/profile', PROFILE), ('/review', REVIEW),
                              ('/role-requirements', 'Role requirements')):
             if path == f'/job/{self.number}/apply{suffix}':
@@ -300,7 +335,7 @@ class JobsDBSource:
             'main :is(input:not([type=hidden]),select,textarea):visible:not([name^="questionnaire."])')
         if step != DOCUMENTS and unknown.count():
             raise DeliveryStopped('问卷含无法识别的控件')
-        return _schema(self.page)
+        return _schema(self.page, self.questionnaire_warnings)
 
     def _documents(self):
         return self.page.locator(DOC).evaluate_all("""es => es.map(e => ({
@@ -486,11 +521,14 @@ class JobsDBSource:
             if kind == 'text':
                 group.fill(value)
             elif kind == 'select-one':
-                group.select_option(label=value)
+                group.select_option(index=_select_labels(group.first).index(value))
             else:
+                remaining = set(labels)
                 for control in group.all():
-                    wanted = _label(control) in labels
-                    if multi or wanted:
+                    label = _label(control)
+                    wanted = label in remaining
+                    remaining.discard(label)
+                    if wanted or (multi and control.is_checked()):
                         self._editable()
                         control.set_checked(wanted)
             schema, selected = self._question_facts()

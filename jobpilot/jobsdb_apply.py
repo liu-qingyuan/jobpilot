@@ -641,6 +641,10 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
         _check_page(facts, platform_job_id)
         return facts
 
+    def questionnaire_diagnostics():
+        warnings = getattr(source, 'questionnaire_warnings', None)
+        return {'questionnaire_warnings': list(warnings)} if isinstance(warnings, list) and warnings else {}
+
     def check_reviewed_jd(current, reviewed):
         if current.jd.strip() != reviewed.strip():
             raise _PreClaimStopped("门控不可用：受评 JD 与当前 JD 不一致，请更新岗位资料后重试")
@@ -854,6 +858,7 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
         else:
             details["questions"] = exc.questions
             detail = dict(source="job_answer", gate=gate_summary, url=last_url, **details)
+        detail.update(questionnaire_diagnostics())
         detail.update(override_detail)
         if manual_override:
             detail["evidence_path"] = str(db_path)
@@ -883,6 +888,7 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
                                       reconcile_attempt_evidence_path=(previous["detail"] or {}).get("evidence_path"))
         if gate_summary is not None:
             detail["gate"] = gate_summary
+        detail.update(questionnaire_diagnostics())
         detail.update(override_detail)
         _save_diagnostics(db_path, attempt_id, detail)
         ledger.finish_attempt(conn, attempt_id, state=outcome, stage=stage, reason=reason, detail=detail, now=now)
@@ -896,6 +902,7 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
                 trigger = reason
     else:
         detail = dict(source="judge_submit", filename=filename, gate=gate_summary, **details)
+        detail.update(questionnaire_diagnostics())
         detail.update(override_detail)
         _save_diagnostics(db_path, attempt_id, detail)
         ledger.finish_attempt(conn, attempt_id, state="delivered", detail=detail, now=now)

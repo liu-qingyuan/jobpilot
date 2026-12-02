@@ -1,12 +1,13 @@
 import json
 import os
-from contextlib import closing
-from unittest.mock import Mock
+import signal
+from contextlib import closing, nullcontext
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
 from apply_worker import JOB, KEY, URL, FakeAI, Source, authorize_delivery, deliver, fake_codex, save_gate_job, write_ai_config
-from jobpilot import ledger, storage
+from jobpilot import jobsdb_delivery, jobsdb_stealth, ledger, storage
 from jobpilot import jobsdb_apply_cli as cli
 from test_jobsdb_delivery import CV, JOB as FORM_JOB, URL as FORM_URL, submitting_browser
 
@@ -123,6 +124,82 @@ def test_unavailable_browser(args, tmp_path, capsys, monkeypatch):
     assert result["status"] == "STOPPED" and result["reason"] == "门控不可用：浏览器连接失败"
     assert result["attempt"]["state"] == "failed" and result["attempt"]["stage"] == "materials"
     assert result["claims"] == [] and result["evidence"] == {}
+
+
+@pytest.mark.parametrize('occupant', ['stale', 'other-profile', 'locked'])
+def test_cli_closes_stale_dedicated_chrome_before_launch(args, tmp_path, monkeypatch, capsys, occupant):
+    profile = tmp_path.resolve() / "profile" / "chrome"
+    profile.mkdir(parents=True)
+    lock = profile / "SingletonLock"
+    pid = 3141
+    lock.symlink_to(f"localhost-{pid}")
+    sent = []
+
+    def kill(actual_pid, sig):
+        assert actual_pid == pid
+        if sig == signal.SIGTERM:
+            with pytest.raises(cli.RunLocked), cli.run_lock(tmp_path):
+                pytest.fail('清理必须持有投递锁')
+            sent.append(sig)
+            lock.unlink()
+        else:
+            assert sig == 0
+
+    directory = tmp_path / 'User Chrome' if occupant == 'other-profile' else profile
+    process_args = [str(jobsdb_stealth.jobsdb_chrome.CHROME), f"--user-data-dir={directory}",
+                    "--remote-debugging-pipe"]
+    inspect = Mock(return_value=process_args)
+    monkeypatch.setattr(jobsdb_stealth, "_process_arguments", inspect)
+    monkeypatch.setattr(jobsdb_stealth.os, "kill", kill)
+    monkeypatch.setattr(jobsdb_stealth.jobsdb_chrome, "proxy", lambda: None)
+    launch = Mock(return_value=MagicMock())
+    monkeypatch.setattr(jobsdb_stealth, "_session", launch)
+
+    def run(conn, source, **kwargs):
+        source._open()
+        return {"status": "SCORED"}
+
+    monkeypatch.setattr(cli, "run_delivery", run)
+
+    with cli.run_lock(tmp_path) if occupant == 'locked' else nullcontext():
+        code = cli.main(args)
+
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)
+    if occupant == 'stale':
+        assert (code, result["status"]) == (0, "SCORED"), result
+        assert "关闭残留的 JobsDB 专用 Chrome" in captured.err
+        launch.assert_called_once()
+        assert sent == [signal.SIGTERM] and not lock.is_symlink()
+    else:
+        expected = (2, '已有进程在投递') if occupant == 'locked' else (1, '无法确认进程属于 JobsDB 专用 Chrome')
+        assert code == expected[0] and expected[1] in result['reason']
+        launch.assert_not_called()
+        assert not sent and lock.is_symlink()
+        if occupant == 'locked':
+            inspect.assert_not_called()
+
+
+def test_cli_wait_form_flag_sets_step_deadline(tmp_path, monkeypatch, capsys, submitting_browser):
+    _, form = submitting_browser
+    form.step = ''
+    now = 0
+
+    def wait(milliseconds):
+        nonlocal now
+        now = round(now + milliseconds / 1000, 3)
+
+    form.wait_for_timeout = wait
+    monkeypatch.setattr(jobsdb_delivery, 'monotonic', lambda: now)
+    monkeypatch.setattr(cli, 'run_delivery', lambda conn, source, **kwargs: source.observe())
+    resume, answers = tmp_path / CV, tmp_path / 'answers.json'
+    resume.write_bytes(b'sample')
+    answers.write_text('{}')
+
+    assert cli.main(['--data-dir', str(tmp_path), '--job', FORM_JOB, '--resume', str(resume),
+                     '--answers', str(answers), '--wait-form', '1.5']) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result['reason'] == f'申请步骤未加载，已等待 1.5 秒，最后 URL 为 {FORM_URL}/apply，步骤为 未识别'
 
 
 @pytest.mark.parametrize("last", [[], ["wrong"], ["https://example.org/job/123"]])

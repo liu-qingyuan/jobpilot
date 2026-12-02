@@ -121,6 +121,8 @@ def test_reconcile_pending_claim_has_no_action_rights(db, tmp_path, monkeypatch,
     assert projection["needs_verification"] and not projection["evidence"]
     detail = attempt["detail"]
     assert detail["source"] == "reconcile" and detail["platform_job_id"] == JOB
+    assert detail["reconcile_claims"] == ["upload"]
+    assert detail["observed"]["trigger"] == "已有未取证占位"
     assert {"judge", "url", "evidence_path", "expected", "observed", "stage"} <= detail.keys()
     assert json.loads((Path(detail["evidence_path"]) / "result.json").read_text()) == detail
     if case == "document":

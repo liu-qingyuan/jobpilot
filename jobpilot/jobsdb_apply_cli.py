@@ -9,7 +9,8 @@ from functools import partial
 from pathlib import Path
 
 from . import ledger, storage
-from .jobsdb_delivery import JobsDBSource
+from .jobsdb_delivery import WAIT_FORM_SECONDS, JobsDBSource
+from .jobsdb_stealth import close_stale_profile
 from .jobsdb_apply import (RunLocked, configured_document, delivery_state, job_id, read_json, read_resume,
                            run_delivery, run_lock, skipped_delivery, validate_answers)
 
@@ -25,6 +26,8 @@ def main(argv=None):
     parser.add_argument("--job", required=True)
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--answers", type=Path)
+    parser.add_argument("--wait-form", type=float, metavar="SECONDS",
+                        help=f"申请步骤等待秒数，默认 {WAIT_FORM_SECONDS}")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--reconcile-only", type=int, metavar="ATTEMPT_ID", help="只读复核指定投递记录")
     mode.add_argument("--submit", action="store_true", help="兼容参数；投递默认提交一次申请")
@@ -71,7 +74,10 @@ def main(argv=None):
                             answers = validate_answers(read_json(args.answers))
                         except (OSError, ValueError, RecursionError) as exc:
                             input_error = exc
-                with redirect_stdout(sys.stderr), JobsDBSource(target, db.parent) as source:
+                source_options = {} if args.wait_form is None else {"wait_form_seconds": args.wait_form}
+                with redirect_stdout(sys.stderr), JobsDBSource(target, db.parent, **source_options) as source:
+                    if not args.score_only and input_error is None:
+                        close_stale_profile(db.parent)
                     result = run_delivery(conn, platform="jobsdb", platform_job_id=target, filename=filename,
                                           resume_bytes=resume, answers=answers, source=source,
                                           existing_document=document, reconcile_attempt=previous,

@@ -43,6 +43,7 @@ class Form:
         self.timeout = timeout
         self.inline = False
         self.answer = ''
+        self.select_labels = ['Yes', 'No']
         self.answer_writes = []
         self.actions = []
         self.payload = None
@@ -98,9 +99,10 @@ class Form:
             loc.count.return_value = int(self.inline or self.step == 'Employer questions')
             loc.evaluate_all.return_value = [Q] if loc.count.return_value else []
         elif selector == f'[name="{Q}"]':
-            loc.first.evaluate.side_effect = ['select-one', 'Work eligibility?', self.answer]
-            loc.first.locator.return_value.evaluate_all.return_value = ['Yes', 'No']
-            loc.select_option.side_effect = self.select_answer
+            loc.first.evaluate.side_effect = ['select-one', 'Work eligibility?',
+                                              self.select_labels.index(self.answer) if self.answer else -1]
+            loc.first.locator.return_value.evaluate_all.return_value = self.select_labels
+            loc.select_option.side_effect = lambda *, index: self.select_answer(label=self.select_labels[index])
         else:
             assert selector == '[data-automation="jobAdDetails"]', selector
         return loc
@@ -232,11 +234,40 @@ def test_observe_stops_when_dom_click_does_not_switch_steps(employer_step, monke
     source, form, button = employer_step
     button.click.side_effect = PatchrightTimeout('<li> intercepts pointer events')
     monkeypatch.setattr(live, 'WAIT_FORM_SECONDS', 0)
-    with pytest.raises(live.DeliveryStopped, match='申请步骤未加载'):
+    with pytest.raises(live.DeliveryStopped, match='申请步骤未加载') as error:
         source.observe()
+    assert str(error.value) == f'申请步骤未加载，已等待 0.0 秒，最后 URL 为 {URL}/apply，步骤为 {live.DOCUMENTS}'
     assert form.step == live.DOCUMENTS
     button.click.assert_called_once_with(timeout=3000, no_wait_after=True)
     button.evaluate.assert_called_once_with('el => el.click()')
+
+
+def test_observe_rechecks_url_and_step_at_form_deadline(employer_step, monkeypatch):
+    source, form, button = employer_step
+    monkeypatch.setattr(live, 'WAIT_FORM_SECONDS', 1)
+    now = 0
+    reads_after_click = 0
+    clicked = False
+    content = form.content
+
+    def click(**_):
+        nonlocal clicked
+        clicked = True
+
+    def read():
+        nonlocal now, reads_after_click
+        if clicked:
+            reads_after_click += 1
+            now = 1
+            if reads_after_click == 2:
+                form.move('Employer questions')
+        return content()
+
+    button.click.side_effect = click
+    monkeypatch.setattr(form, 'content', read)
+    monkeypatch.setattr(live, 'monotonic', lambda: now)
+
+    assert source.observe().url == URL + '/apply/role-requirements'
 
 
 def test_observe_skips_dom_click_if_step_changed_before_click_timeout(employer_step, caplog):
@@ -374,6 +405,56 @@ def questionnaire_provider(response):
     reply = response if isinstance(response, Exception) else dumps(response, ensure_ascii=False)
     provider.complete.side_effect = [FakeAI().response, reply]
     return provider
+
+
+def test_questionnaire_keeps_first_duplicate_and_ignores_empty_labels(tmp_path, caplog):
+    form = OptionsForm()
+    name = 'questionnaire.q3'
+    controls = form.groups[name].all.return_value
+    for label in ('', 'Cantonese'):
+        control = Mock()
+        control.evaluate.return_value = label
+        control.get_attribute.return_value = 'checkbox'
+        control.is_checked.return_value = False
+        controls.append(control)
+    source = live.JobsDBSource(JOB, tmp_path)
+    source.page = form
+
+    assert source.observe().questions[name] == ['Cantonese', 'English', 'Mandarin']
+    assert name in caplog.text and '重复选项' in caplog.text
+    answers = {Q: 'Yes', 'questionnaire.q2': 'Hong Kong', name: ['Cantonese']}
+    with pytest.raises(live.DeliveryStopped, match='问卷选项不匹配'):
+        source.answer({name: [''], Q: 'Yes', 'questionnaire.q2': 'Hong Kong'})
+    assert source.answer(answers) == answers
+    assert controls[0].is_checked()
+    for ignored in controls[-2:]:
+        ignored.set_checked.assert_not_called()
+
+
+def test_questionnaire_select_picks_first_usable_option_index(tmp_path, monkeypatch):
+    form = Form(question=True)
+    form.select_labels = ['', '', 'Yes', 'Yes', 'No']
+    locate = form.locator
+    selected = []
+
+    def controls(selector):
+        loc = locate(selector)
+        if selector == f'[name="{Q}"]':
+            choose = loc.select_option.side_effect
+
+            def record(*, index):
+                selected.append(index)
+                choose(index=index)
+
+            loc.select_option.side_effect = record
+        return loc
+
+    monkeypatch.setattr(form, 'locator', controls)
+    source = live.JobsDBSource(JOB, tmp_path)
+    source.page = form
+    assert source.observe().questions == {Q: ['Yes', 'No']}
+    assert source.answer({Q: 'Yes'}) == {Q: 'Yes'}
+    assert selected == [2]
 
 
 def test_ai_answers_select_radio_and_checkbox_in_one_page_batch(tmp_path):
@@ -617,6 +698,7 @@ def test_text_control_type_change_stops_before_writing(tmp_path):
 
 def test_ai_out_of_range_stops_without_writing_any_control(tmp_path):
     form = OptionsForm()
+    form.select_labels = ['', 'Yes', 'No', 'Yes']
     form.goto = Mock(wraps=form.goto)
     reconcile = Mock(return_value=dict(applied=True, url=URL))
     provider = questionnaire_provider({'answers': {'1': 'Yes', '2': 'Hong Kong', '3': ['Korean']}})
@@ -624,7 +706,10 @@ def test_ai_out_of_range_stops_without_writing_any_control(tmp_path):
     result = deliver(tmp_path, form, provider=provider, reconcile=reconcile)
 
     assert result['reason'] == 'AI 作答无效：「Spoken languages?」选值不在允许集合'
-    assert_questionnaire_stopped(tmp_path, form, result, reconcile, trace='值不在允许集合')
+    stored = assert_questionnaire_stopped(tmp_path, form, result, reconcile, trace='值不在允许集合')
+    assert stored['detail']['questionnaire_warnings'] == [f"问卷控件 {Q} 含重复选项 'Yes'，保留首项"]
+    payload = loads(provider.complete.call_args.args[0][1]['content'])
+    assert payload['items'][0]['options'] == ['Yes', 'No']
 
 
 def test_ai_escalation_leaves_questionnaire_for_inbox(tmp_path):
@@ -672,6 +757,37 @@ def test_reconcile_only_preserves_questionnaire_stop(tmp_path, monkeypatch, caps
     source.assert_not_called()
     inbox = create_app(tmp_path).test_client().get('/inbox').get_data(as_text=True)
     assert result['reason'] in inbox and '<li>Yes</li>' in inbox
+
+
+@pytest.mark.parametrize('label,href,count,stop', [
+    ('Ap\u2060ply', f'/job/{JOB}/apply', 1, None),
+    (' APPLY NOW ', URL + '/apply?from=detail', 1, None),
+    ('Quick Apply', URL + '/apply/', 1, None),
+    ('Easy\u200b apply', URL + '/apply', 1, None),
+    ('Apply', URL + '/apply', 2, '未识别唯一申请入口'),
+    ('Apply', f'https://example.org/job/{JOB}/apply', 1, '外部 ATS'),
+    ('Apply', '/job/999999/apply', 1, '未识别同岗 Quick apply 链接'),
+    ('Apply', URL + '/apply/review', 1, '未识别同岗 Quick apply 链接'),
+    ('Continue', URL + '/apply', 1, '未识别同岗 Quick apply 链接'),
+])
+def test_observe_accepts_same_job_apply_link(tmp_path, monkeypatch, label, href, count, stop):
+    form = Form()
+    link = form.locator('a[data-automation="job-detail-apply"]:visible')
+    link.inner_text.return_value = label
+    link.get_attribute.return_value = href
+    link.count.return_value = count
+    locate = form.locator
+    monkeypatch.setattr(form, 'locator', lambda selector: (
+        link if selector == 'a[data-automation="job-detail-apply"]:visible' else locate(selector)))
+    source = live.JobsDBSource(JOB, tmp_path)
+    source.page = form
+
+    if stop:
+        with pytest.raises(live.DeliveryStopped, match=stop):
+            source.observe()
+        assert form.url == URL
+    else:
+        assert source.observe().url == live.urljoin(URL, href)
 
 
 def test_observe_reads_documents_and_questions_and_stays_on_questionnaire(tmp_path):
@@ -1106,7 +1222,7 @@ def test_changed_question_before_answer_leaves_controls_untouched(tmp_path):
         def changed(selector):
             loc = locator(selector)
             if selector == f'[name="{Q}"]':
-                loc.first.evaluate.side_effect = ['select-one', 'Sponsorship required?', form.answer]
+                loc.first.evaluate.side_effect = ['select-one', 'Sponsorship required?', -1]
             return loc
         form.locator = changed
         with pytest.raises(live.DeliveryStopped, match='答题前问卷或选值已变化'):
