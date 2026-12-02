@@ -201,6 +201,109 @@ def offline_dom():
         yield page
 
 
+class InlinePage:
+    def __init__(self, dom, html):
+        self.dom = dom
+        self.html = html
+        self.visited = []
+
+    def goto(self, url, **_):
+        self.url = url
+        self.visited.append(url)
+        self.dom.set_content(self.html[url])
+        return SimpleNamespace(status=200, headers={})
+
+    def __getattr__(self, name):
+        return getattr(self.dom, name)
+
+
+def test_reconcile_detail_marker_confirms_delivery_without_jd_or_history(db, tmp_path, offline_dom):
+    from jobpilot.jobsdb_delivery import JobsDBSource
+
+    db.execute("INSERT INTO attempt VALUES ('jobsdb', ?, ?, 1)", (JOB, SHA))
+    db.execute("INSERT INTO claim VALUES ('jobsdb', ?, 'upload', NULL, 2)", (JOB,))
+    before = snapshot(db, ("claim", "authorization", "attempt"))
+
+    class NoDescription(InlinePage):
+        def locator(self, selector):
+            control = self.dom.locator(selector)
+            if selector == '[data-automation="jobAdDetails"]':
+                return Mock(wraps=control, wait_for=Mock(side_effect=PatchrightTimeout("JD is absent")))
+            return control
+
+    page = NoDescription(offline_dom, {URL: "<p>You applied on 3 Dec 2026</p>"})
+    source = JobsDBSource(JOB, tmp_path)
+    source.page = page
+
+    result = deliver(db, source)
+
+    assert result["status"] == "SUBMITTED"
+    assert result["attempt"]["state"] == "delivered"
+    assert result["attempt"]["detail"]["observed"]["platform"] == {"applied": True, "url": URL}
+    assert page.visited == [URL]
+    assert snapshot(db, before) == before
+
+
+@pytest.mark.parametrize("case,failure", [
+    pytest.param("unrecognized", "未发现可识别的申请日期、空列表或带日期的岗位条目", id="unrecognized"),
+    pytest.param("ambiguous", "申请历史条目无法定位到单一岗位", id="ambiguous"),
+])
+def test_unrecognized_history_records_retry_and_page_diagnostics(
+        db, tmp_path, offline_dom, monkeypatch, capsys, case, failure):
+    from jobpilot.jobsdb_delivery import JobsDBSource
+
+    db.execute("INSERT INTO attempt VALUES ('jobsdb', ?, ?, 1)", (JOB, SHA))
+    db.execute("INSERT INTO claim VALUES ('jobsdb', ?, 'upload', NULL, 2)", (JOB,))
+    before = snapshot(db, ("claim", "authorization", "attempt"))
+    history = "https://hk.jobsdb.com/my-activity/applied-jobs"
+    account = '<span data-automation="account name">Account</span>'
+    title = "Jobsdb - Applied jobs"
+    intro = "Applied jobs " + "记录" * 270
+    row = (f'<article><a href="{URL}">Position</a><a href="/job/666">Another position</a>'
+           '<p>Applied on Jobsdb 3 Dec 2026</p></article>' if case == "ambiguous" else "")
+    page = InlinePage(offline_dom, {
+        URL: account + '<p data-automation="jobAdDetails">Description</p>',
+        history: (f'<title>{title}</title>{account}<main><p hidden>Hidden diagnostic</p><p>{intro}</p>'
+                  f'{row}</main>'),
+    })
+    locator_type = type(offline_dom.locator("body"))
+    wait_for = locator_type.wait_for
+    monkeypatch.setattr(locator_type, "wait_for",
+                        lambda locator, *, state, timeout=None: wait_for(locator, state=state, timeout=100))
+    source = JobsDBSource(JOB, tmp_path)
+    source.page = page
+
+    result = deliver(db, source)
+
+    assert result["status"] == "STOPPED"
+    attempt = result["attempt"]
+    assert (attempt["state"], attempt["stage"]) == ("failed", "reconcile")
+    assert attempt["reason"] == result["reason"]
+    detail = attempt["detail"]
+    assert detail["observed"]["application_history"] == {
+        "url": history, "title": title, "visible_text": ("Account " + intro)[:500], "reason": failure,
+    }
+    command = shlex.split(detail["retry_reconcile"])
+    assert command[1:] == [
+        "-m", "jobpilot.jobsdb_apply_cli", "--data-dir", str(tmp_path.resolve()),
+        "--job", JOB, "--reconcile-only", str(attempt["id"]),
+    ]
+    assert json.loads((Path(detail["evidence_path"]) / "result.json").read_text()) == detail
+    assert page.visited == [URL, history] + ([history] if case == "unrecognized" else [])
+    assert snapshot(db, before) == before
+    original = ledger.attempt_history(db, **KEY)[0]
+
+    recovered = InlinePage(offline_dom, {URL: "<p>You applied on 3 Dec 2026</p>"})
+    source.page = recovered
+    monkeypatch.setattr(cli, "JobsDBSource", lambda *_: source)
+    monkeypatch.setattr(cli, "close_stale_profile", lambda _: None)
+    assert cli.main(command[3:]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "SUBMITTED"
+    latest, failed = ledger.attempt_history(db, **KEY)
+    assert latest["state"] == "delivered" and failed == original
+    assert recovered.visited == [URL] and snapshot(db, before) == before
+
+
 @pytest.mark.parametrize("case,applied,material", [
     ("detail", True, None), ("history", True, None), ("page2", True, None), ("filename", False, True),
     ("ref", False, True), ("absent", False, False), ("empty", False, False),
@@ -254,17 +357,7 @@ def test_read_platform_records_uses_only_expected_pages(offline_dom, case, appli
         html[history] = (account + '<title>Jobsdb - Applied jobs</title><main>' + records
                          + f'<aside>{recommended}</aside></main>')
 
-    visited = []
-    class InlinePage:
-        def goto(self, url, **_):
-            self.url = url
-            visited.append(url)
-            offline_dom.set_content(html[url])
-            return SimpleNamespace(status=200, headers={})
-        def __getattr__(self, name):
-            return getattr(offline_dom, name)
-
-    page = InlinePage()
+    page = InlinePage(offline_dom, html)
     if case in {"history-date-ambiguous", "history-date-invalid"}:
         with pytest.raises(DeliveryStopped, match="^申请历史条目无法定位到单一岗位$"):
             read_platform_records(page, JOB, FILE, None)
@@ -278,6 +371,7 @@ def test_read_platform_records_uses_only_expected_pages(offline_dom, case, appli
         except DeliveryStopped as exc:
             pytest.fail(f"应能从申请历史确定状态，实际停因：{exc}", pytrace=False)
         assert result["applied"] is applied and result.get("material") is material
+    visited = page.visited
     assert visited[0] == URL and (RESUME_URL in visited) == (applied is False)
     if case == "page2":
         assert visited == [URL, history, history + "?page=2"]
@@ -303,6 +397,8 @@ def test_read_platform_records_waits_for_history_hydration(history_rounds, appli
     markers_visible = False
     page = Mock()
     page.content.return_value = "<main></main>"
+    html = Mock()
+    html.evaluate.return_value = ["Jobsdb - Applied jobs", "Applied jobs"]
     detail, account, detail_applied, markers, empty, dates, list_items, links = (Mock() for _ in range(8))
     dated_rows = list_items.filter.return_value.filter.return_value
     dated_rows.all.return_value = []
@@ -311,7 +407,7 @@ def test_read_platform_records_waits_for_history_hydration(history_rounds, appli
         if selector.startswith(':is(main,'):
             return list_items
         return {account_selector: account, '[data-automation="jobAdDetails"]': detail,
-                'a[href*="/job/"]:visible': links}[selector]
+                'a[href*="/job/"]:visible': links, 'html': html}[selector]
 
     page.locator.side_effect = css_locator
 

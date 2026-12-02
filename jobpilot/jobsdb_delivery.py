@@ -15,9 +15,10 @@ from urllib.parse import urljoin, urlsplit
 from patchright.sync_api import TimeoutError as PatchrightTimeout
 from playwright.sync_api import TimeoutError as BrowserTimeout
 
+from .delivery_errors import FileChooserTimedOut, ResumeLibraryFull
 from .job_answer import DEFAULT_TEXT_MAX_LENGTH, AnswerItem, validate_text_answer
 from .jobsdb_apply import (
-    SUBMIT_SUCCESS_LINE, DeliveryStopped, Facts, Review, job_id, judge_submit, read_page_content, read_resume,
+    SUBMIT_SUCCESS_LINE, DeliveryStopped, Facts, Review, first_screen, job_id, judge_submit, read_page_content, read_resume,
     wait_for_job_details,
 )
 from .jobsdb_live import CHALLENGE, LOGIN, Job, Page
@@ -28,6 +29,13 @@ logger = logging.getLogger(__name__)
 WAIT_FORM_SECONDS = 60
 DOC = 'input[type="radio"]:is([name="document-select"],[name^="document-select-"])'
 FILE = 'input[type="file"]#resume-fileFile'
+RESUME_LIMIT = re.compile(
+    r'\b(?:maximum (?:number of )?(?:\d+ )?(?:resumes?|documents?)|'
+    r'(?:resume|document)(?: upload| storage)? limit (?:has been )?reached|'
+    r'(?:you can (?:only )?(?:have|upload|store)|up to)\s+(?:up to\s+)?(?:a maximum of\s+)?\d+\s+(?:resumes?|documents?))\b'
+    r'|(?:简历|簡歷|履歷|履历|文檔|文档|文件)(?:庫|库)?(?:數量|数量)?.{0,20}(?:上限|已滿|已满)'
+    r'|(?:最多|上限為|上限为).{0,15}(?:简历|簡歷|履歷|履历|文檔|文档|文件)', re.I,
+)
 QUESTIONS = '[name^="questionnaire."]'
 TEXT_CONTROLS = ('text', 'search', 'tel', 'url', 'email', 'textarea')
 STEPS = 'nav[aria-label="Progress bar"]'
@@ -339,6 +347,8 @@ class JobsDBSource:
             step = self._step(url)
             if step and step != previous:
                 return
+            if not step and 'document-limit' in url.casefold():
+                raise ResumeLibraryFull()
             elapsed = monotonic() - started
             if final_read:
                 raise DeliveryStopped(f'申请步骤未加载，已等待 {elapsed:.1f} 秒，'
@@ -438,7 +448,7 @@ class JobsDBSource:
             self._observed_documents = self._documents()
         else:
             if step == DOCUMENTS:
-                self.page.locator(FILE).wait_for(state='attached')
+                self._wait_for_resume_input()
                 self._observed_documents = self._documents()
                 self._inline = bool(self.page.locator(QUESTIONS).count())
                 if any(EMPLOYER.fullmatch(s) for s in steps):
@@ -481,8 +491,14 @@ class JobsDBSource:
     def _require_documents(self):
         if self._step() != DOCUMENTS:
             raise DeliveryStopped('未进入选文档步骤')
-        self.page.locator(FILE).wait_for(state='attached')
+        self._wait_for_resume_input()
         self._editable()
+
+    def _wait_for_resume_input(self):
+        resume = self.page.locator(FILE)
+        if not resume.count():
+            self._check_resume_limit()
+        resume.wait_for(state='attached')
 
     def _to_documents(self):
         self._editable()
@@ -501,6 +517,24 @@ class JobsDBSource:
                 self._switch(self.page.get_by_role('button', name=CONTINUE))
                 self._check_answers()
 
+    def _upload_button(self):
+        return self.page.locator(FILE).locator('..').get_by_role('button', name='Upload', exact=True)
+
+    def check_upload_available(self):
+        """Read the upload controls on the current document step before claiming."""
+        self._editable()
+        self._check_resume_limit()
+
+    def _check_resume_limit(self):
+        if ('document-limit' in self.page.url.casefold()
+                or self.page.get_by_text(RESUME_LIMIT).filter(visible=True).count()):
+            raise ResumeLibraryFull()
+        upload = self._upload_button()
+        if not upload.count():
+            upload = self.page.get_by_role('button', name='Upload', exact=True)
+        if upload.count() == 1 and upload.is_disabled(timeout=1000):
+            raise ResumeLibraryFull()
+
     def upload(self, filename, content):
         self._to_documents()
         if not filename or Path(filename).name != filename or filename in ('.', '..'):
@@ -517,10 +551,15 @@ class JobsDBSource:
             raise DeliveryStopped('上传副本 SHA-256 不符')
         self._editable()
         # FilePayload 取自已复读的落盘文件，浏览器展示原名，不泄露哈希前缀。
-        upload = self.page.locator(FILE).locator('..').get_by_role('button', name='Upload', exact=True)
-        with self.page.expect_file_chooser() as chooser:
-            upload.click()
-        element = chooser.value.element
+        upload = self._upload_button()
+        try:
+            with self.page.expect_file_chooser() as chooser:
+                upload.click()
+            element = chooser.value.element
+        except (PatchrightTimeout, BrowserTimeout) as exc:
+            url = self.page.url
+            _, text = first_screen(self.page, 200)
+            raise FileChooserTimedOut(f'简历文件选择器等待超时：URL={url}，可见文本前 200 字={text}\n{exc}') from exc
         if not element.evaluate('(e, selector) => e.matches(selector)', FILE):
             raise DeliveryStopped('文件选择器不属于简历上传控件')
         self._editable()

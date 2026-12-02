@@ -25,7 +25,7 @@ from uuid import UUID
 
 from . import job_answer, job_gate, ledger
 from .ai_provider import AIConfig, CodexProvider, CompletionProvider
-from .delivery_errors import DeliveryStopped
+from .delivery_errors import DeliveryStopped, FileChooserTimedOut, ResumeLibraryFull
 from .facts import grouped_facts
 from .jobsdb_url import platform_job_id as parse_job_id
 from .resume_text import extract_resume_text
@@ -354,9 +354,35 @@ def read_page_content(page):
             sleep(0.1 * (attempt + 1))
 
 
-def wait_for_job_details(page):
+def first_screen(page, limit):
+    try:
+        title, text = page.locator('html').evaluate("""() => {
+            const nodes = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            const range = document.createRange();
+            const visible = [];
+            for (let node = nodes.nextNode(); node; node = nodes.nextNode()) {
+                const text = node.textContent.trim();
+                if (!text || !node.parentElement.checkVisibility({
+                    opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true
+                })) continue;
+                range.selectNodeContents(node);
+                if (Array.from(range.getClientRects()).some(rect => rect.bottom > 0 &&
+                    rect.top < innerHeight && rect.right > 0 && rect.left < innerWidth)) {
+                    visible.push(text);
+                }
+            }
+            return [document.title, visible.join(' ')];
+        }""", timeout=1000)
+        return title or '（空）', ' '.join(text.split())[:limit] or '（空）'
+    except (PatchrightError, BrowserError):
+        return '（无法读取）', '（无法读取）'
+
+
+def wait_for_job_details(page, *, applied=None):
     """Allow a slow detail page two visibility waits, then report what loaded."""
     details = page.locator('[data-automation="jobAdDetails"]')
+    if applied is not None:
+        details = applied.or_(details.filter(visible=True)).first
     try:
         details.wait_for(state="visible", timeout=10000)
         return
@@ -366,29 +392,15 @@ def wait_for_job_details(page):
         details.wait_for(state="visible", timeout=15000)
     except (PatchrightTimeout, BrowserTimeout) as exc:
         url = page.url
-        try:
-            title, text = page.locator('html').evaluate("""() => {
-                const nodes = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-                const range = document.createRange();
-                const visible = [];
-                for (let node = nodes.nextNode(); node; node = nodes.nextNode()) {
-                    const text = node.textContent.trim();
-                    if (!text || !node.parentElement.checkVisibility({
-                        opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true
-                    })) continue;
-                    range.selectNodeContents(node);
-                    if (Array.from(range.getClientRects()).some(rect => rect.bottom > 0 &&
-                        rect.top < innerHeight && rect.right > 0 && rect.left < innerWidth)) {
-                        visible.push(text);
-                    }
-                }
-                return [document.title, visible.join(' ')];
-            }""", timeout=1000)
-            title, text = title or '（空）', ' '.join(text.split())[:200] or '（空）'
-        except (PatchrightError, BrowserError):
-            title = text = '（无法读取）'
+        title, text = first_screen(page, 200)
         raise DeliveryStopped(f'岗位详情选择器等待超时：URL={url}，页面标题={title}，'
                               f'首屏文本前 200 字={text}\n{exc}') from exc
+
+
+class _ApplicationHistoryUnreadable(DeliveryStopped):
+    def __init__(self, message, diagnostics):
+        super().__init__(message)
+        self.diagnostics = diagnostics
 
 
 def read_platform_records(page, number, filename, platform_ref):
@@ -407,11 +419,18 @@ def read_platform_records(page, number, filename, platform_ref):
         check()
         return check
 
+    def history_error(message, reason=None):
+        url = page.url
+        title, text = first_screen(page, 500)
+        return _ApplicationHistoryUnreadable(message, dict(
+            url=url, title=title, visible_text=text, reason=reason or message,
+        ))
+
     detail_url = f"https://hk.jobsdb.com/job/{number}"
     check = navigate(detail_url)
-    wait_for_job_details(page)
     account = page.locator('[data-automation="account name"]:visible')
     applied = page.get_by_text(re.compile(r"^You applied on \d+ \w+ \d{4}[.]?$", re.I)).filter(visible=True)
+    wait_for_job_details(page, applied=applied)
     applied.or_(account).first.wait_for(state="visible")
     check()
     if applied.count():
@@ -435,6 +454,8 @@ def read_platform_records(page, number, filename, platform_ref):
     dated_rows = list_items.filter(has=page.locator(job_links)).filter(
         has=page.get_by_text(_HISTORY_DATE).filter(visible=True))
     history_ready = markers.or_(empty).or_(dated_rows)
+    structure_error = "申请历史结构未识别"
+    missing_records = "未发现可识别的申请日期、空列表或带日期的岗位条目"
     url = history
     visited = set()
     while url not in visited and len(visited) < 20:
@@ -449,13 +470,14 @@ def read_platform_records(page, number, filename, platform_ref):
             except (PatchrightTimeout, BrowserTimeout) as exc:
                 check()
                 if retry:
-                    raise DeliveryStopped("申请历史结构未识别") from exc
+                    reason = missing_records if account.count() else "申请历史账户入口未显示"
+                    raise history_error(structure_error, reason) from exc
                 continue
             check()
             if account.count() and history_ready.count():
                 break
         else:
-            raise DeliveryStopped("申请历史结构未识别")
+            raise history_error(structure_error, "账户入口或申请记录在回读时消失")
         rows = [marker.locator("xpath=ancestor::*[self::article or self::li or @role='listitem' "
                                "or contains(@data-automation,'applied-job')][.//a[contains(@href,'/job/')]][1]")
                 for marker in markers.all()]
@@ -463,13 +485,13 @@ def read_platform_records(page, number, filename, platform_ref):
         if not empty_visible:
             rows.extend(dated_rows.all())
         if not account.count() or (not rows and not empty_visible):
-            raise DeliveryStopped("申请历史结构未识别")
+            raise history_error(structure_error, "回读时找不到账户入口、申请条目或空列表")
         applied_jobs = set()
         for row in rows:
             links = row.locator(job_links).evaluate_all("(links) => links.map(link => link.href)")
             numbers = {job_id(link) for link in links}
             if len(numbers) != 1 or None in numbers:
-                raise DeliveryStopped("申请历史条目无法定位到单一岗位")
+                raise history_error("申请历史条目无法定位到单一岗位")
             applied_jobs.update(numbers)
         if number in applied_jobs:
             return dict(applied=True, url=page.url)
@@ -477,16 +499,16 @@ def read_platform_records(page, number, filename, platform_ref):
         following = page.locator('a[rel="next"]:visible').or_(page.get_by_role("link", name=more))
         if following.count():
             if following.count() != 1:
-                raise DeliveryStopped("申请历史下一页不唯一")
+                raise history_error("申请历史下一页不唯一")
             url = following.evaluate("a => a.href")
             if not url.startswith(history + "?"):
-                raise DeliveryStopped("无法确认申请历史下一页地址")
+                raise history_error("无法确认申请历史下一页地址")
         elif page.get_by_role("button", name=more).filter(visible=True).count():
-            raise DeliveryStopped("申请历史还有未读取的条目")
+            raise history_error("申请历史还有未读取的条目")
         else:
             break
     else:
-        raise DeliveryStopped("申请历史分页未读完")
+        raise history_error("申请历史分页未读完")
 
     check = navigate(RESUME_URL)
     page.locator('[data-automation="resume-item-list"]').wait_for(state="attached")
@@ -640,6 +662,8 @@ def _reconcile(source, platform_job_id, filename, existing_document, evidence, j
         outcome, stage, reason = "failed", "reconcile", f"对账未完成：{str(read_error) or type(read_error).__name__}"
         detail["observed"]["reconcile_error"] = str(read_error)
         detail["observed"]["reconcile_url"] = getattr(getattr(source, "page", None), "url", None)
+        if isinstance(read_error, _ApplicationHistoryUnreadable):
+            detail["observed"]["application_history"] = read_error.diagnostics
         detail["retry_reconcile"] = _retry_command(db_path, platform_job_id, attempt_id)
     detail["stage"] = stage
     return outcome, stage, reason, detail
@@ -830,6 +854,8 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
                 first = observe(refresh_questionnaire)
                 if first.selected_answers != planned or not same_questions(first):
                     raise DeliveryStopped("问卷或选值已变化")
+        except ResumeLibraryFull:
+            raise
         except QuestionnaireChanged as exc:
             raise _PreClaimStopped("问卷或选值已变化", questions=original_schema or original_questions) from exc
         except (DeliveryStopped, _Stopped, BrowserError, PatchrightError) as exc:
@@ -872,6 +898,10 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
                 raise _Stopped(reason)
         if upload is None:
             ledger.require_authorization(conn, platform=platform, action="apply", now=now)
+            if existing_document is None:
+                check_upload_available = getattr(source, "check_upload_available", None)
+                if check_upload_available is not None:
+                    check_upload_available()
             current, data = claim_and_verify("upload")
             before = [dict(option) for option in current.options]
             if existing_document is None:
@@ -966,6 +996,12 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
             source, platform_job_id, filename, existing_document, current["evidence"],
             judge, last_url, trigger, details, db_path, attempt_id, claims,
         )
+        if isinstance(exc, ResumeLibraryFull) and not claims:
+            reason = trigger
+            detail["source"] = "upload"
+            detail["url"] = getattr(getattr(source, "page", None), "url", None) or last_url
+        if isinstance(exc, FileChooserTimedOut) and outcome == "failed":
+            reason = f"{trigger}\n{reason}"
         if isinstance(exc, ledger.AuthorizationUnavailable) and outcome == "failed":
             if claims:
                 reason = f"{reason}。{trigger}"
@@ -983,7 +1019,8 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
         if outcome == "delivered":
             status, trigger = "SUBMITTED", ""
         elif stage == "reconcile":
-            status, trigger = "UNKNOWN", reason
+            status = "STOPPED" if "application_history" in detail["observed"] else "UNKNOWN"
+            trigger = reason
         else:
             status = "STOPPED"
             if reconcile_attempt is not None and not claims:

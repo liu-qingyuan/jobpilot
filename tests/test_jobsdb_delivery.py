@@ -1,6 +1,6 @@
 """合成控件与真实 SQLite。任何未约定的点击都使测试失败。"""
 
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from hashlib import sha256
 from json import dumps, loads
 from types import SimpleNamespace
@@ -1524,6 +1524,78 @@ def test_verified_bytes_new_document_and_review(tmp_path, review_id):
     assert form.actions == QUESTIONNAIRE_PREFLIGHT + ['open chooser', 'upload', 'select new',
                                                     'Continue', 'Continue', 'Continue']
     assert form.url == URL + '/apply/review'
+
+
+@pytest.mark.parametrize('signal', ['url', 'notice', 'disabled', 'url-without-input'])
+def test_resume_limit_stops_before_upload_claim(tmp_path, signal):
+    class FullLibrary(Form):
+        def locator(self, selector):
+            loc = super().locator(selector)
+            if selector == live.FILE and signal == 'url-without-input':
+                loc.count.return_value = 0
+                loc.wait_for.side_effect = PatchrightTimeout('resume input is absent')
+            return loc
+
+        def get_by_text(self, text, **kwargs):
+            loc = super().get_by_text(text, **kwargs)
+            notice = 'You have reached the maximum number of resumes.'
+            if signal == 'notice' and hasattr(text, 'search') and text.search(notice):
+                loc.filter.return_value.count.return_value = 1
+            return loc
+
+        def get_by_role(self, role, *, name, **kwargs):
+            loc = super().get_by_role(role, name=name, **kwargs)
+            if name == 'Upload':
+                loc.count.return_value = 1
+                loc.is_disabled.return_value = signal == 'disabled'
+            return loc
+
+    landing = URL + '/apply' + ('#document-limit-resume' if signal.startswith('url') else '')
+    form = FullLibrary(landing=landing)
+    reconcile = Mock(return_value=dict(applied=False, material=False, url=URL))
+
+    result = deliver(tmp_path, form, reconcile=reconcile)
+
+    with closing(ledger.connect_writer(storage.initialize(tmp_path))) as db:
+        used = dict(db.execute('SELECT action, used_outbound FROM authorization'))
+    assert (result['claims'], used) == ([], {'upload': 0, 'apply': 0})
+    assert result['status'] == 'STOPPED'
+    assert result['reason'] == result['attempt']['reason'] == 'JobsDB 简历库已达上限，需先删除或替换平台简历'
+    assert (result['attempt']['state'], result['attempt']['stage']) == ('failed', 'materials')
+    assert form.actions == []
+    reconcile.assert_not_called()
+
+
+def test_filechooser_timeout_reports_current_url_and_visible_text(tmp_path, offline_dom):
+    text = 'The upload service is temporarily unavailable. ' + '请稍候' * 70
+    current_url = URL + '/apply#upload-error'
+    raw_error = 'Timeout 10000ms exceeded while waiting for event "filechooser"'
+    offline_dom.set_content(f'<p hidden>Hidden diagnostic</p><p>{text}</p>')
+
+    class MissingChooser(Form):
+        def locator(self, selector):
+            if selector == 'html':
+                return offline_dom.locator(selector)
+            return super().locator(selector)
+
+        @contextmanager
+        def expect_file_chooser(self):
+            yield
+            self.url = current_url
+            raise PatchrightTimeout(raw_error)
+
+    form = MissingChooser()
+    reconcile = Mock(side_effect=RuntimeError('网络断开'))
+    result = deliver(tmp_path, form, reconcile=reconcile)
+
+    expected = f'简历文件选择器等待超时：URL={current_url}，可见文本前 200 字={text[:200]}\n{raw_error}'
+    assert result['attempt']['detail']['observed']['trigger'] == expected
+    assert expected in result['reason'] and expected in result['attempt']['reason']
+    assert result['attempt']['stage'] == 'reconcile' and result['claims'] == ['upload']
+    with closing(ledger.connect_writer(storage.initialize(tmp_path))) as db:
+        assert dict(db.execute('SELECT action, used_outbound FROM authorization')) == {'upload': 1, 'apply': 0}
+    assert form.actions == ['open chooser']
+    reconcile.assert_called_once()
 
 
 @pytest.mark.parametrize('files,verified', [
