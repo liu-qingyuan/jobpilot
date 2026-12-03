@@ -12,7 +12,7 @@ from patchright.sync_api import TimeoutError as PatchrightTimeout
 from playwright.sync_api import Error as BrowserError
 from playwright.sync_api import TimeoutError as BrowserTimeout
 
-from apply_worker import APPLY_CLAIM_STOP, FakeAI, authorize_delivery, stop_before_apply_claim, write_ai_config
+from apply_worker import APPLY_CLAIM_STOP, FakeAI, authorize_delivery, fake_codex, stop_before_apply_claim, write_ai_config
 from test_delivery_attempt import offline_dom
 from jobpilot import create_app, delivery_materials, jobsdb_apply, jobsdb_apply_cli as cli, ledger, storage
 from jobpilot import jobsdb_delivery as live
@@ -624,6 +624,141 @@ def test_submit_rechecks_delayed_receipt_and_records_final_page(tmp_path, monkey
     else:
         reconcile.assert_called_once_with(CV, 'new')
         assert result['attempt']['detail']['observed']['submit'] == result['submit']
+
+
+@pytest.fixture
+def repair_upload(tmp_path, monkeypatch, capsys):
+    resume, answers = tmp_path / CV, tmp_path / 'answers.json'
+    resume.write_bytes(b'checked bytes')
+    answers.write_text('{}')
+    (tmp_path / 'delivery.json').write_text(dumps(dict(document=LIBRARY_ID)))
+    write_ai_config(tmp_path)
+    fake_codex(monkeypatch)
+    argv = ['--data-dir', str(tmp_path), '--job', JOB]
+
+    def run(form, *, reconcile_attempt=None, reconcile_error=None, mode='--repair-uploads'):
+        source = live.JobsDBSource(JOB, tmp_path)
+        source.page = form
+        source.reconcile = Mock(return_value=dict(applied=False, material=True, url=URL), side_effect=reconcile_error)
+        monkeypatch.setattr(cli, 'JobsDBSource', lambda *_: source)
+        args = (['--reconcile-only', str(reconcile_attempt)] if reconcile_attempt is not None
+                else ['--resume', str(resume), '--answers', str(answers), mode])
+        code = cli.main(argv + args)
+        return code, loads(capsys.readouterr().out), source
+
+    def pending(*, configured=True):
+        failed_form = ProfileForm('Continue', 'Next')
+        if configured:
+            failed_form.docs = [dict(name=CV, value=LIBRARY_ID)]
+        else:
+            (tmp_path / 'delivery.json').unlink()
+        failed = deliver(tmp_path, failed_form, existing_document=LIBRARY_ID if configured else None, stop_at=None)
+        assert failed['claims'] == ['upload'] and failed['evidence'] == {}
+        original_id = failed['attempt']['id']
+        code, result, source = run(Form(), reconcile_attempt=original_id)
+        assert code == 1 and result['attempt']['detail']['observed']['platform']['applied'] is False
+        assert source.page.actions == [] and result['evidence'] == {}
+        return original_id, result['attempt']['id']
+
+    with closing(ledger.connect_writer(storage.initialize(tmp_path))) as db:
+        yield db, run, pending
+
+
+def test_repair_upload_confirms_original_claim_then_submits(repair_upload, monkeypatch):
+    db, run, pending = repair_upload
+    original_id, reconcile_id = pending()
+    # The pending claim and read-only reconciliation can predate acquisition diagnostics.
+    db.execute("UPDATE delivery_attempt SET detail_json=json_remove(detail_json, '$.acquired_claims')")
+    key = dict(platform='jobsdb', platform_job_id=JOB)
+    original_claim = db.execute('SELECT claimed_at FROM claim WHERE step="upload"').fetchone()[0]
+    claim_step = ledger.claim_step
+
+    def claim_after_evidence(conn, **kwargs):
+        assert kwargs['step'] == 'apply'
+        assert ledger.status(conn, **key)['evidence']['upload']['platform_ref'] == LIBRARY_ID
+        return claim_step(conn, **kwargs)
+
+    monkeypatch.setattr(ledger, 'claim_step', claim_after_evidence)
+    form = SubmittableForm(review_id=LIBRARY_ID)
+    form.docs = [dict(name=CV, value=LIBRARY_ID)]
+    code, result, source = run(form)
+
+    assert (code, result['status']) == (0, 'SUBMITTED'), result['reason']
+    assert form.actions == ['select ' + LIBRARY_ID, 'Continue', 'Continue', 'submit']
+    assert result['evidence']['apply']['platform_ref'] == URL + '/apply/success'
+    assert dict(db.execute('SELECT action, used_outbound FROM authorization')) == {'upload': 1, 'apply': 1}
+    assert db.execute('SELECT claimed_at FROM claim WHERE step="upload"').fetchone()[0] == original_claim
+    assert result['attempt']['detail']['upload_repair'] == dict(
+        message='补证路径', claim_attempt_id=original_id, reconcile_attempt_id=reconcile_id,
+        platform_ref=LIBRARY_ID,
+    )
+    source.reconcile.assert_not_called()
+
+
+def test_repair_upload_stops_on_review_filename_mismatch(repair_upload, monkeypatch):
+    db, run, pending = repair_upload
+    original_id, _ = pending()
+    claim_step = Mock(wraps=ledger.claim_step)
+    record_evidence = Mock(wraps=ledger.record_evidence)
+    monkeypatch.setattr(ledger, 'claim_step', claim_step)
+    monkeypatch.setattr(ledger, 'record_evidence', record_evidence)
+    form = SubmittableForm(review_id=LIBRARY_ID, review_files=('wrong.txt',))
+    form.docs = [dict(name=CV, value=LIBRARY_ID)]
+    code, result, _ = run(form)
+
+    assert (code, result['status'], result['reason']) == (1, 'STOPPED', '复核页文件不匹配')
+    assert form.actions == ['select ' + LIBRARY_ID, 'Continue', 'Continue']
+    assert result['review']['filename_count'] == 0 and result['review']['other_filenames'] == ['wrong.txt']
+    assert result['attempt']['detail']['upload_repair']['claim_attempt_id'] == original_id
+    assert result['claims'] == ['upload'] and result['evidence'] == {}
+    assert dict(db.execute('SELECT action, used_outbound FROM authorization')) == {'upload': 1, 'apply': 0}
+    claim_step.assert_not_called()
+    record_evidence.assert_not_called()
+
+
+def test_repair_upload_mode_does_nothing_without_pending_claim(repair_upload):
+    db, run, _ = repair_upload
+    authorize_delivery(db)
+    form = SubmittableForm(review_id=LIBRARY_ID)
+    form.docs = [dict(name=CV, value=LIBRARY_ID)]
+    code, result, source = run(form)
+
+    assert (code, result['status'], result['claims'], result['evidence']) == (1, 'STOPPED', [], {})
+    assert result['reason'] == '没有可补证的未取证 upload 占位'
+    assert result['attempt'] is None and not ledger.attempt_history(db, platform='jobsdb', platform_job_id=JOB)
+    assert form.url == 'about:blank' and form.actions == []
+    assert dict(db.execute('SELECT action, used_outbound FROM authorization')) == {'upload': 0, 'apply': 0}
+    source.reconcile.assert_not_called()
+
+
+def test_repair_upload_reuses_recorded_document_without_config(repair_upload):
+    db, run, pending = repair_upload
+    original_id, _ = pending(configured=False)
+    form = SubmittableForm(review_id='new')
+    form.docs = [dict(name=CV, value='new')]
+    code, result, _ = run(form)
+
+    assert (code, result['status']) == (0, 'SUBMITTED'), result['reason']
+    assert form.actions == ['select new', 'Continue', 'Continue', 'submit']
+    assert result['evidence']['upload']['platform_ref'] == 'new'
+    assert result['attempt']['detail']['upload_repair']['claim_attempt_id'] == original_id
+    assert dict(db.execute('SELECT action, used_outbound FROM authorization')) == {'upload': 1, 'apply': 1}
+
+
+def test_repair_upload_does_not_use_confirmation_before_failed_reconciliation(repair_upload):
+    db, run, pending = repair_upload
+    original_id, _ = pending()
+    code, result, _ = run(Form(), reconcile_attempt=original_id, reconcile_error=RuntimeError('登录不可用'))
+    assert (code, result['status']) == (1, 'UNKNOWN')
+    form = SubmittableForm(review_id=LIBRARY_ID)
+    form.docs = [dict(name=CV, value=LIBRARY_ID)]
+    code, result, source = run(form)
+
+    assert (code, result['status'], result['reason']) == (1, 'STOPPED', '已有未取证占位')
+    assert form.url == 'about:blank' and form.actions == []
+    assert result['claims'] == ['upload'] and result['evidence'] == {}
+    assert dict(db.execute('SELECT action, used_outbound FROM authorization')) == {'upload': 1, 'apply': 0}
+    source.reconcile.assert_called_once()
 
 
 class QuestionnaireForm(Form):

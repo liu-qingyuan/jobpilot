@@ -174,8 +174,11 @@ def _new_document(before, after, filename):
     return value, ""
 
 
-def _library_document(options, filename, value):
-    if not _valid_document_id(value) or value == filename:
+def _library_document(options, filename, value, *, recorded_document=False):
+    if recorded_document:
+        if not isinstance(value, str) or not value.strip() or value.strip() == filename:
+            return None, "缺少平台文档编号"
+    elif not _valid_document_id(value) or value == filename:
         return None, "文档编号需要独立的平台 UUID"
     matches = [opt["name"] for opt in options if opt["value"] == value]
     if matches != [filename]:
@@ -188,11 +191,13 @@ def _review_matches(count, confirmed, expected, other_filenames):
 
 
 def judge_upload(before_options, after_options, expected_filename, selected_value,
-                 review_filename_occurrences, review_selected_value, other_filenames=(), *, existing_document=None):
+                 review_filename_occurrences, review_selected_value, other_filenames=(), *, existing_document=None,
+                 recorded_document=False):
     if existing_document is None:
         value, reason = _new_document(before_options, after_options, expected_filename)
     else:
-        value, reason = _library_document(before_options, expected_filename, existing_document)
+        value, reason = _library_document(before_options, expected_filename, existing_document,
+                                          recorded_document=recorded_document)
     if reason:
         return None, reason
     if value != selected_value:
@@ -283,6 +288,62 @@ def _attempt_claims(conn, state, attempt):
     return claimed_steps
 
 
+def has_pending_upload(state):
+    return "upload" in state["claims"] and "upload" not in state["evidence"]
+
+
+def _upload_repair(conn, key, state, filename, configured_ref):
+    if state["claims"] != ["upload"]:
+        return None
+    reconciled = next((attempt for attempt in state["attempts"]
+                       if (attempt["detail"] or {}).get("source") == "reconcile"
+                       and "upload" in attempt["detail"].get("reconcile_claims", ())), None)
+    if reconciled is None or reconciled["state"] != "failed" or reconciled["stage"] not in ("materials", "submit"):
+        return None
+    reconciliation = reconciled["detail"]
+    records = (reconciliation.get("observed") or {}).get("platform") or {}
+    if records.get("applied") is not False:
+        return None
+
+    claimed_at = conn.execute("""
+        SELECT claimed_at FROM claim WHERE platform = :platform AND platform_job_id = :platform_job_id
+        AND step = 'upload' AND evidence_json IS NULL
+    """, key).fetchone()["claimed_at"]
+    owners = []
+    for attempt in state["attempts"]:
+        if (attempt["id"] > reconciled["id"] or attempt["finished_at"] is None
+                or attempt["material_sha256"] != state["material_sha256"]
+                or not attempt["started_at"] <= claimed_at <= attempt["finished_at"]):
+            continue
+        detail = attempt["detail"] or {}
+        observed = detail.get("observed")
+        if "acquired_claims" in detail:
+            owns_upload = "upload" in detail["acquired_claims"]
+        elif detail.get("source") == "migration_v9":
+            owns_upload = True
+        elif detail.get("judge") == "run_lock":
+            owns_upload = "upload" in detail.get("reconcile_claims", ())
+        else:
+            # Older terminal details include both acquired claims and claims used only for reconciliation.
+            owns_upload = (detail.get("source") == "reconcile" and "upload" in detail.get("reconcile_claims", ())
+                           and isinstance(observed, dict) and "reconcile_attempt_id" not in observed
+                           and observed.get("trigger") != "已有未取证占位")
+        if owns_upload:
+            owners.append(attempt)
+    if len(owners) != 1:
+        return None
+
+    original = owners[0]["detail"]
+    document = configured_ref
+    if document is None and original.get("filename") == filename:
+        review = original.get("observed", {}).get("review", {})
+        document = review.get("new_document") or review.get("existing_document") or original.get("platform_ref")
+    if document is None and reconciliation.get("filename") == filename:
+        document = reconciliation.get("platform_ref")
+    return dict(message="补证路径", claim_attempt_id=owners[0]["id"],
+                reconcile_attempt_id=reconciled["id"], platform_ref=document)
+
+
 def delivery_state(conn, *, platform, platform_job_id, now=None):
     """The caller holds run.lock, so a running row from a prior invocation is interrupted."""
     key = dict(platform=platform, platform_job_id=platform_job_id)
@@ -302,6 +363,10 @@ def delivery_state(conn, *, platform, platform_job_id, now=None):
         else:
             gate = _load_gate_summary(path.parent, row["id"])
             detail = {"gate": gate} if gate is not None else {}
+        if "claims_at_start" in running_detail:
+            detail["acquired_claims"] = sorted(claims.difference(running_detail["claims_at_start"]))
+        if "upload_repair" in running_detail:
+            detail["upload_repair"] = running_detail["upload_repair"]
         detail["reconcile_claims"] = sorted(claims)
         if confirmed and "apply" in claims:
             detail["source"] = "apply_evidence"
@@ -628,10 +693,13 @@ def _job_for_gate(conn, platform_job_id, source):
 
 def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, source: DeliverySource,
                  filename, now=None, existing_document=None, reconcile_attempt=None, input_error=None,
-                 ai_provider: CompletionProvider | None = None, manual_override=False, score_only=False):
+                 ai_provider: CompletionProvider | None = None, manual_override=False, score_only=False,
+                 repair_uploads=False):
     """Run a delivery, or record a gate review without entering the application flow."""
     if score_only and (manual_override or reconcile_attempt is not None):
         raise ValueError("仅评分不能用于人工放行或对账")
+    if repair_uploads and (score_only or reconcile_attempt is not None):
+        raise ValueError("补证路径需要投递模式")
     key = dict(platform=platform, platform_job_id=platform_job_id)
 
     def snapshot():
@@ -642,6 +710,9 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
     state = delivery_state(conn, **key, now=now)
     if skipped := skipped_delivery(state):
         return skipped
+    if repair_uploads and not has_pending_upload(state):
+        return dict(status="STOPPED", reason="没有可补证的未取证 upload 占位", attempt=None,
+                    claims=state["claims"], evidence=state["evidence"])
     db_path = Path(conn.execute("PRAGMA database_list").fetchone()["file"])
     override_at = int(time()) if manual_override and now is None else now
     override_detail = _override_detail(db_path.parent, state["attempts"], override_at) if manual_override else {}
@@ -656,15 +727,16 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
     except (Exception, KeyboardInterrupt) as exc:
         input_error = exc
         fingerprint = hashlib.sha256(filename.encode()).hexdigest()
+    repair = _upload_repair(conn, key, state, filename, existing_document) if repair_uploads else None
+    recorded_document = repair is not None and existing_document is None
     if reconcile_attempt is not None:
         fingerprint = reconcile_attempt["material_sha256"]
         previous = next((a for a in state["attempts"] if a["id"] == reconcile_attempt["id"]), None)
         reconcile_claims = _attempt_claims(conn, state, previous) if previous is not None else set()
     else:
         previous = None
-        reconcile_claims = (
-            set(state["claims"]) if not score_only and input_error is None and state["needs_verification"] else set()
-        )
+        reconcile_claims = (set(state["claims"]) if not score_only and input_error is None
+                            and state["needs_verification"] and repair is None else set())
     # Under run.lock, new claim rows since this snapshot belong to the running attempt.
     initial_detail = {
         "claims_at_start": state["claims"], "reconcile_claims": sorted(reconcile_claims),
@@ -672,6 +744,8 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
     }
     if score_only:
         initial_detail.update(source="job_gate", score_only=True)
+    if repair is not None:
+        initial_detail["upload_repair"] = repair
     attempt_id = ledger._open_attempt(conn, **key, material_sha256=fingerprint, now=override_at, detail=initial_detail)
     if attempt_id is None:
         return skipped_delivery(snapshot())
@@ -715,11 +789,15 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
         if not score_only:
             if input_error is not None:
                 raise input_error
-            if reconcile_attempt is not None or state["needs_verification"]:
+            if reconcile_attempt is not None or (state["needs_verification"] and repair is None):
                 raise _Stopped("仅对账" if reconcile_attempt is not None else "已有未取证占位")
+            if repair is not None:
+                existing_document = repair["platform_ref"]
+                if existing_document is None:
+                    raise _Stopped("补证缺少平台文档编号")
 
             upload = state["evidence"].get("upload")
-            if upload is None:
+            if upload is None and repair is None:
                 ledger.require_authorization(conn, platform=platform, action="upload", now=now)
             ledger.require_authorization(conn, platform=platform, action="apply", now=now)
 
@@ -809,8 +887,7 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
         conn.execute("UPDATE delivery_attempt SET material_sha256=? WHERE id=? AND state='running'",
                      (fingerprint, attempt_id))
 
-        def claim_and_verify(step):
-            ledger.claim_step(conn, **key, step=step, material_sha256=fingerprint, now=now)
+        def verify_material():
             current = observe()
             data = content()
             if _material(data, current.jd, current.selected_answers) != snapshot()["material_sha256"]:
@@ -826,6 +903,10 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
                 raise _Stopped("问卷选值已变化")
             return current, data
 
+        def claim_and_verify(step):
+            ledger.claim_step(conn, **key, step=step, material_sha256=fingerprint, now=now)
+            return verify_material()
+
         def verify_existing_review(upload):
             review = source.review(upload.get("filename", filename))
             if not _review_matches(review.filename_count, review.selected, upload["platform_ref"],
@@ -833,7 +914,8 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
                 raise _Stopped("复核页文件不匹配")
 
         if existing_document is not None:
-            _, reason = _library_document(first.options, filename, existing_document)
+            _, reason = _library_document(first.options, filename, existing_document,
+                                          recorded_document=recorded_document)
             if reason:
                 raise _Stopped(reason)
         if upload is None:
@@ -842,7 +924,12 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
                 check_upload_available = getattr(source, "check_upload_available", None)
                 if check_upload_available is not None:
                     check_upload_available()
-            current, data = claim_and_verify("upload")
+            if repair is not None:
+                if fingerprint != state["material_sha256"]:
+                    raise _Stopped("材料与原尝试指纹不符")
+                current, data = verify_material()
+            else:
+                current, data = claim_and_verify("upload")
             before = [dict(option) for option in current.options]
             if existing_document is None:
                 source.upload(filename, data)
@@ -854,21 +941,24 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
                 value, _ = _new_document(before, after, filename)
             else:
                 after = before
-                value, _ = _library_document(before, filename, existing_document)
+                value, _ = _library_document(before, filename, existing_document,
+                                             recorded_document=recorded_document)
+            document_key = "new_document" if existing_document is None else "existing_document"
+            details["review"] = {document_key: value if existing_document is None else existing_document}
             selected = source.select_document(value) if value else None
             review = source.review(filename) if value and selected == value else None
             count = review.filename_count if review else None
             confirmed = review.selected if review else None
             other_filenames = review.other_filenames if review else ()
             upload, reason = judge_upload(before, after, filename, selected, count, confirmed, other_filenames,
-                                          existing_document=existing_document)
-            details["review"] = dict(selected=selected, filename_count=count,
-                                     review_selected=confirmed, review_source=review.source if review else None,
+                                          existing_document=existing_document, recorded_document=recorded_document)
+            details["review"].update(selected=selected, filename_count=count, review_selected=confirmed,
+                                     review_source=review.source if review else None,
                                      other_filenames=other_filenames, judge_upload=upload, reason=reason)
-            document_key = "new_document" if existing_document is None else "existing_document"
-            details["review"][document_key] = value if existing_document is None else existing_document
             if reason:
                 raise _Stopped(reason)
+            if repair is not None:
+                verify_material()
             ledger.record_evidence(conn, **key, step="upload", evidence=upload, now=now)
         else:
             if existing_document is not None and (existing_document != upload["platform_ref"]
@@ -918,6 +1008,8 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
             detail = dict(source="job_answer", gate=gate_summary, url=last_url, **details)
         detail.update(questionnaire_diagnostics())
         detail.update(override_detail)
+        if repair is not None:
+            detail["upload_repair"] = repair
         if manual_override:
             detail["evidence_path"] = str(db_path)
         elif exc.log_error is None:
@@ -936,6 +1028,9 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
             source, platform_job_id, filename, existing_document, current["evidence"],
             judge, last_url, trigger, details, db_path, attempt_id, claims,
         )
+        detail["acquired_claims"] = sorted(set(current["claims"]).difference(initial_detail["claims_at_start"]))
+        if repair is not None:
+            detail["upload_repair"] = repair
         if isinstance(exc, ResumeLibraryFull) and not claims:
             reason = trigger
             detail["source"] = "upload"
@@ -967,6 +1062,8 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
                 trigger = reason
     else:
         detail = dict(source="judge_submit", filename=filename, gate=gate_summary, **details)
+        if repair is not None:
+            detail["upload_repair"] = repair
         detail.update(questionnaire_diagnostics())
         detail.update(override_detail)
         _save_diagnostics(db_path, attempt_id, detail)

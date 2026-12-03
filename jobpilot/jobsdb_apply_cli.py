@@ -11,8 +11,8 @@ from pathlib import Path
 from . import ledger, storage
 from .jobsdb_delivery import WAIT_FORM_SECONDS, JobsDBSource
 from .jobsdb_stealth import close_stale_profile
-from .jobsdb_apply import (RunLocked, configured_document, delivery_state, job_id, read_json, read_resume,
-                           run_delivery, run_lock, skipped_delivery, validate_answers)
+from .jobsdb_apply import (RunLocked, configured_document, delivery_state, has_pending_upload, job_id, read_json,
+                           read_resume, run_delivery, run_lock, skipped_delivery, validate_answers)
 
 
 class _Parser(argparse.ArgumentParser):
@@ -30,6 +30,7 @@ def main(argv=None):
                         help=f"申请步骤等待秒数，默认 {WAIT_FORM_SECONDS}")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--reconcile-only", type=int, metavar="ATTEMPT_ID", help="只读复核指定投递记录")
+    mode.add_argument("--repair-uploads", action="store_true", help="为已有未取证的材料占位补证后继续投递")
     mode.add_argument("--submit", action="store_true", help="兼容参数；投递默认提交一次申请")
     mode.add_argument("--score-only", action="store_true", help="仅执行并保存门控评审，不上传简历或提交申请")
     try:
@@ -76,12 +77,14 @@ def main(argv=None):
                             input_error = exc
                 source_options = {} if args.wait_form is None else {"wait_form_seconds": args.wait_form}
                 with redirect_stdout(sys.stderr), JobsDBSource(target, db.parent, **source_options) as source:
-                    if not args.score_only and input_error is None:
+                    if (not args.score_only and input_error is None
+                            and (not args.repair_uploads or has_pending_upload(state))):
                         close_stale_profile(db.parent)
                     result = run_delivery(conn, platform="jobsdb", platform_job_id=target, filename=filename,
                                           resume_bytes=resume, answers=answers, source=source,
                                           existing_document=document, reconcile_attempt=previous,
-                                          input_error=input_error, score_only=args.score_only)
+                                          input_error=input_error, score_only=args.score_only,
+                                          repair_uploads=args.repair_uploads)
         code = 0 if result["status"] in ("SUBMITTED", "SKIPPED", "SCORED") else 1
     except Exception as exc:
         code = 2 if isinstance(exc, RunLocked) else 1
