@@ -199,7 +199,8 @@ def test_cli_wait_form_flag_sets_step_deadline(tmp_path, monkeypatch, capsys, su
     assert cli.main(['--data-dir', str(tmp_path), '--job', FORM_JOB, '--resume', str(resume),
                      '--answers', str(answers), '--wait-form', '1.5']) == 1
     result = json.loads(capsys.readouterr().out)
-    assert result['reason'] == f'申请步骤未加载，已等待 1.5 秒，最后 URL 为 {FORM_URL}/apply，步骤为 未识别'
+    assert result['reason'] == (f'申请步骤未加载，已等待 1.5 秒，最后 URL 为 {FORM_URL}/apply，步骤为 未识别，'
+                                '页面标题=JobsDB，可见按钮=["Continue"]，首屏可见文本前 300 字=Choose documents')
 
 
 @pytest.mark.parametrize("last", [[], ["wrong"], ["https://example.org/job/123"]])

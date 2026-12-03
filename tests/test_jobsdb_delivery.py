@@ -74,9 +74,14 @@ class Form:
     def locator(self, selector):
         loc = Mock()
         loc.count.return_value = 1
-        if selector == 'a[data-automation="job-detail-apply"]:visible':
+        if selector == 'html':
+            loc.evaluate.return_value = ('JobsDB', 'Choose documents')
+        elif selector == 'a[data-automation="job-detail-apply"]:visible':
             loc.inner_text.return_value = 'Quick apply'
             loc.get_attribute.return_value = URL + '/apply'
+        elif selector in (live.BLOCKING_PROMPT, live.VALIDATION_HINT):
+            loc.count.return_value = 0
+            loc.all_inner_texts.return_value = []
         elif 'applied-badge' in selector or selector.startswith('main :is'):
             loc.count.return_value = 0
         elif selector == live.STEPS + ' [aria-current="step"]':
@@ -126,10 +131,17 @@ class Form:
         loc.filter.return_value.count.return_value = self.review_files.count(text) if self.step == live.REVIEW else 0
         return loc
 
-    def get_by_role(self, role, *, name, **kwargs):
+    def get_by_role(self, role, *, name=None, **kwargs):
         loc = Mock()
-        if name == live.FINAL:
-            loc.count.return_value = int(self.step == live.REVIEW)
+        loc.filter.return_value = loc
+        loc.count.return_value = 1
+        loc.is_disabled.return_value = False
+        loc.is_enabled.return_value = True
+        if name is None:
+            assert role == 'button'
+            loc.evaluate_all.return_value = ['Continue']
+        elif name == live.FINAL:
+            loc.count.side_effect = lambda: int(self.step == live.REVIEW)
             loc.click.side_effect = AssertionError('禁止提交')
         elif role == 'radio':
             loc.count.return_value = 0
@@ -173,7 +185,7 @@ class Form:
 
 
 class SubmittableForm(Form):
-    def get_by_role(self, role, *, name, **kwargs):
+    def get_by_role(self, role, *, name=None, **kwargs):
         if role == 'button' and name != live.FINAL and hasattr(name, 'fullmatch') and name.fullmatch('Submit application'):
             return Mock(click=self.click_submit)
         return super().get_by_role(role, name=name, **kwargs)
@@ -209,7 +221,7 @@ def employer_step(tmp_path, monkeypatch):
     get_by_role = form.get_by_role
     button = form.get_by_role('button', name=live.CONTINUE)
 
-    def with_employer_button(role, *, name, **kwargs):
+    def with_employer_button(role, *, name=None, **kwargs):
         if name == live.CONTINUE:
             return button
         return get_by_role(role, name=name, **kwargs)
@@ -222,7 +234,9 @@ def test_observe_clicks_continue_once(employer_step, caplog):
     source, form, button = employer_step
     assert Q in source.observe().question_schema
     assert form.step == 'Employer questions'
-    assert button.mock_calls == [call.scroll_into_view_if_needed(), call.click(timeout=3000, no_wait_after=True)]
+    button.scroll_into_view_if_needed.assert_called_once_with(timeout=15000)
+    button.is_enabled.assert_called_once()
+    button.click.assert_called_once_with(timeout=3000, no_wait_after=True)
     button.evaluate.assert_not_called()
     assert 'DOM 级兜底点击' not in caplog.text
 
@@ -271,7 +285,9 @@ def test_observe_stops_when_dom_click_does_not_switch_steps(employer_step, monke
     monkeypatch.setattr(live, 'WAIT_FORM_SECONDS', 0)
     with pytest.raises(live.DeliveryStopped, match='申请步骤未加载') as error:
         source.observe()
-    assert str(error.value) == f'申请步骤未加载，已等待 0.0 秒，最后 URL 为 {URL}/apply，步骤为 {live.DOCUMENTS}'
+    assert str(error.value) == (f'申请步骤未加载，已等待 0.0 秒，最后 URL 为 {URL}/apply，步骤为 {live.DOCUMENTS}，'
+                                '页面标题=JobsDB，可见按钮=["Continue"]，首屏可见文本前 300 字=Choose documents\n'
+                                '<li> intercepts pointer events')
     assert form.step == live.DOCUMENTS
     button.click.assert_called_once_with(timeout=3000, no_wait_after=True)
     button.evaluate.assert_called_once_with('el => el.click()')
@@ -358,6 +374,177 @@ def deliver(tmp_path, form, answers=None, browser=None, *, existing_document=Non
                                 filename=CV, resume_bytes=resume_bytes, answers=answers or {},
                                 existing_document=existing_document, ai_provider=provider or FakeAI(),
                                 manual_override=manual_override)
+
+
+class ProfileForm(Form):
+    def __init__(self, *labels):
+        super().__init__(review_id=None)
+        self.labels = labels
+        self.now = 0.0
+        self.screen_title = 'Update Jobsdb Profile'
+        self.screen_text = 'Complete your profile'
+        self.profile_enabled = lambda **_: True
+        self.profile_scroll = Mock()
+        self.profile_click = Mock(side_effect=lambda **_: self.move(live.REVIEW))
+
+    def wait_for_timeout(self, milliseconds):
+        self.now = round(self.now + milliseconds / 1000, 3)
+
+    def locator(self, selector):
+        if selector == 'html':
+            return Mock(evaluate=Mock(return_value=(self.screen_title, self.screen_text)))
+        return super().locator(selector)
+
+    def get_by_role(self, role, *, name=None, **kwargs):
+        if role == 'button' and self.step == live.PROFILE and name != live.FINAL:
+            labels = [label for label in self.labels if name is None or name.fullmatch(label)]
+            button = Mock()
+            button.filter.return_value = button
+            button.count.return_value = len(labels)
+            button.evaluate_all.return_value = labels
+            button.is_enabled.side_effect = self.profile_enabled
+            button.scroll_into_view_if_needed.side_effect = self.profile_scroll
+            button.click.side_effect = self.profile_click if len(labels) == 1 else PatchrightTimeout(
+                'Profile continue button has no unique match')
+            return button
+        return super().get_by_role(role, name=name, **kwargs)
+
+
+@pytest.mark.parametrize('labels', [
+    ('CoN\u200btinue',), ('Next',), ('SAVE\ufeff and con\u2060tinue',), ('下\u200d一步',), ('繼續',),
+    ('Continue', 'Next'),
+])
+def test_profile_continue_accepts_label_variants_and_requires_unique_match(tmp_path, labels):
+    form = ProfileForm(*labels)
+    result = deliver(tmp_path, form)
+
+    if len(labels) == 1:
+        assert result['reason'] == APPLY_CLAIM_STOP
+        assert result['evidence']['upload']['platform_ref'] == 'new'
+        form.profile_click.assert_called_once()
+    else:
+        assert result['reason'] == '继续按钮不唯一，候选文案=["Continue", "Next"]'
+        assert result['claims'] == ['upload'] and result['evidence'] == {}
+        form.profile_click.assert_not_called()
+
+
+@pytest.mark.parametrize('enabled_after_scroll', [False, True], ids=['stays-disabled', 'becomes-enabled'])
+def test_profile_continue_scrolls_and_waits_at_most_15_seconds_for_enabled(tmp_path, monkeypatch, enabled_after_scroll):
+    form = ProfileForm('Continue')
+    form.screen_text = 'Please enter your phone number. ' + '必填' * 100
+    form.profile_enabled = lambda **_: enabled_after_scroll and form.profile_scroll.called and form.now >= 0.4
+    advance = form.profile_click.side_effect
+
+    def click(**kwargs):
+        if not form.profile_enabled():
+            raise PatchrightTimeout('button is not enabled')
+        advance(**kwargs)
+
+    form.profile_click.side_effect = click
+    monkeypatch.setattr(live, 'monotonic', lambda: form.now)
+    result = deliver(tmp_path, form)
+
+    if enabled_after_scroll:
+        assert result['reason'] == APPLY_CLAIM_STOP
+        assert result['evidence']['upload']['platform_ref'] == 'new'
+        assert form.now == 0.4
+        form.profile_click.assert_called_once()
+    else:
+        reason = f'继续按钮保持禁用，已等待 15.0 秒，按钮文案=["Continue"]，可见提示前 200 字={form.screen_text[:200]}'
+        assert result['reason'] == result['attempt']['detail']['observed']['trigger'] == reason
+        assert form.now == 15 and result['claims'] == ['upload'] and result['evidence'] == {}
+        form.profile_click.assert_not_called()
+    form.profile_scroll.assert_called_once()
+
+
+@pytest.mark.parametrize('transition', ['review-before-url', 'delayed-review-url', 'url-with-stale-nav',
+                                         'unknown-route', 'no-transition'])
+def test_profile_transition_can_use_review_controls_before_url_updates(tmp_path, monkeypatch, transition):
+    class SubmittableProfile(ProfileForm, SubmittableForm):
+        def locator(self, selector):
+            if (transition == 'url-with-stale-nav' and self.url == URL + '/apply/review'
+                    and selector == live.STEPS + ' [aria-current="step"]'):
+                return Mock(count=Mock(return_value=1), inner_text=Mock(return_value=live.PROFILE))
+            return super().locator(selector)
+
+        def wait_for_timeout(self, milliseconds):
+            super().wait_for_timeout(milliseconds)
+            if transition == 'delayed-review-url' and self.now >= 0.4:
+                self.move(live.REVIEW)
+
+    form = SubmittableProfile('Continue', 'Complete profile')
+    form.screen_text = 'Profile page. ' + '资料' * 160
+    monkeypatch.setattr(live, 'WAIT_FORM_SECONDS', 1)
+    monkeypatch.setattr(live, 'monotonic', lambda: form.now)
+
+    def advance(**_):
+        if transition in ('review-before-url', 'delayed-review-url'):
+            form.step = live.REVIEW  # The review controls load while the address still shows /profile.
+        elif transition == 'url-with-stale-nav':
+            form.move(live.REVIEW)
+        elif transition == 'unknown-route':
+            form.step = live.REVIEW
+            form.url = URL + '/apply/unrecognised'
+
+    form.profile_click.side_effect = advance
+    result = deliver(tmp_path, form, stop_at=None if transition == 'delayed-review-url' else 'apply_claim')
+
+    if transition in ('no-transition', 'unknown-route'):
+        step = live.PROFILE if transition == 'no-transition' else '未识别'
+        buttons = '["Continue", "Complete profile"]' if transition == 'no-transition' else '["Continue"]'
+        reason = (f'申请步骤未加载，已等待 1.0 秒，最后 URL 为 {form.url}，步骤为 {step}，'
+                  f'页面标题={form.screen_title}，可见按钮={buttons}，'
+                  f'首屏可见文本前 300 字={form.screen_text[:300]}')
+        assert result['reason'] == result['attempt']['detail']['observed']['trigger'] == reason
+        assert result['attempt']['stage'] == 'submit' and result['evidence'] == {}
+        with closing(ledger.connect_writer(storage.initialize(tmp_path))) as db:
+            assert dict(db.execute('SELECT action, used_outbound FROM authorization')) == {'upload': 1, 'apply': 0}
+    elif transition == 'delayed-review-url':
+        assert result['status'] == 'SUBMITTED'
+        assert result['evidence']['apply']['platform_ref'] == URL + '/apply/success'
+        assert result['evidence']['upload']['platform_ref'] == 'new'
+        assert form.now == 0.4 and form.actions.count('submit') == 1
+    else:
+        assert result['reason'] == APPLY_CLAIM_STOP
+        assert result['evidence']['upload']['platform_ref'] == 'new'
+        assert form.now == 0
+    assert result['claims'] == (['apply', 'upload'] if transition == 'delayed-review-url' else ['upload'])
+    form.profile_click.assert_called_once()
+
+
+@pytest.mark.parametrize('obstruction', ['already-open', 'appears-after-click', 'unmarked-overlay'])
+def test_profile_stops_on_blocking_prompt_without_dismissing_it(tmp_path, monkeypatch, offline_dom, obstruction):
+    class BlockedProfile(ProfileForm):
+        def locator(self, selector):
+            if selector == live.BLOCKING_PROMPT and self.step == live.PROFILE:
+                return offline_dom.locator(selector)
+            return super().locator(selector)
+
+    prompt = 'Complete your profile before continuing.'
+    form = BlockedProfile('Continue', 'Complete your profile', 'Cancel')
+    form.screen_text = prompt
+    dialog = f'<section role="alertdialog" aria-modal="true">{prompt}<button>Cancel</button></section>'
+    offline_dom.set_content(dialog if obstruction == 'already-open' else '')
+    raw_error = 'dialog intercepts pointer events'
+    form.profile_click.side_effect = PatchrightTimeout(raw_error)
+    if obstruction == 'appears-after-click':
+        form.profile_click.side_effect = lambda **_: offline_dom.set_content(dialog)
+    monkeypatch.setattr(live, 'WAIT_FORM_SECONDS', 1)
+    monkeypatch.setattr(live, 'monotonic', lambda: form.now)
+
+    result = deliver(tmp_path, form)
+
+    if obstruction == 'unmarked-overlay':
+        reason = (f'继续按钮点击超时，已等待 0.0 秒，最后 URL 为 {URL}/apply/profile，步骤为 {live.PROFILE}，'
+                  f'页面标题={form.screen_title}，可见按钮=["Continue", "Complete your profile", "Cancel"]，'
+                  f'首屏可见文本前 300 字={prompt}\n{raw_error}')
+    else:
+        reason = f'申请页面出现遮挡提示，URL={URL}/apply/profile，可见提示前 200 字={prompt}Cancel'
+    assert result['reason'] == result['attempt']['detail']['observed']['trigger'] == reason
+    assert result['claims'] == ['upload'] and result['evidence'] == {} and form.now == 0
+    assert form.profile_click.call_count == (0 if obstruction == 'already-open' else 1)
+    assert form.step == live.PROFILE
+    assert offline_dom.locator('button').count() == int(obstruction != 'unmarked-overlay')
 
 
 def test_unstable_page_content_stops_after_three_reads_with_original_error(tmp_path, monkeypatch):

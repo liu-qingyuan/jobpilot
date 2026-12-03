@@ -12,8 +12,8 @@ from time import monotonic
 from unicodedata import category
 from urllib.parse import urljoin, urlsplit
 
-from patchright.sync_api import TimeoutError as PatchrightTimeout
-from playwright.sync_api import TimeoutError as BrowserTimeout
+from patchright.sync_api import Error as PatchrightError, TimeoutError as PatchrightTimeout
+from playwright.sync_api import Error as BrowserError, TimeoutError as BrowserTimeout
 
 from .delivery_errors import FileChooserTimedOut, ResumeLibraryFull
 from .job_answer import DEFAULT_TEXT_MAX_LENGTH, AnswerItem, validate_text_answer
@@ -27,6 +27,7 @@ from .jobsdb_stealth import MAX_SOLVES, Browser
 logger = logging.getLogger(__name__)
 
 WAIT_FORM_SECONDS = 60
+WAIT_CONTINUE_SECONDS = 15
 DOC = 'input[type="radio"]:is([name="document-select"],[name^="document-select-"])'
 FILE = 'input[type="file"]#resume-fileFile'
 RESUME_LIMIT = re.compile(
@@ -37,15 +38,24 @@ RESUME_LIMIT = re.compile(
     r'|(?:最多|上限為|上限为).{0,15}(?:简历|簡歷|履歷|履历|文檔|文档|文件)', re.I,
 )
 QUESTIONS = '[name^="questionnaire."]'
+BLOCKING_PROMPT = ':is(dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]):visible'
+VALIDATION_HINT = ':is([role="alert"], [role="status"], [aria-live="assertive"], [aria-live="polite"]):visible'
 TEXT_CONTROLS = ('text', 'search', 'tel', 'url', 'email', 'textarea')
 STEPS = 'nav[aria-label="Progress bar"]'
 FINAL = re.compile(r'^(?:submit(?: application)?|apply(?: now)?|提交(?:申请|申請)?|确认申请|確認申請)[\s\u2060]*$', re.I)
-CONTINUE = re.compile(r'^(?:Continue|Next)[\s\u2060]*$', re.I)
+_ZERO_WIDTH = '\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff'
+_CONTINUE_LABELS = ('Continue', 'Next', 'Save and continue', '下一步', '繼續')
+CONTINUE = re.compile(
+    rf'^[\s{_ZERO_WIDTH}]*(?:'
+    + '|'.join(rf'[{_ZERO_WIDTH}]*'.join(r'\s+' if c == ' ' else c for c in label) for label in _CONTINUE_LABELS)
+    + rf')[\s{_ZERO_WIDTH}]*$', re.I,
+)
 BACK = re.compile(r'^Back[\s\u2060]*$', re.I)
 DOCUMENTS = 'Choose documents'
 PROFILE = 'Update Jobsdb Profile'
 REVIEW = 'Review and submit'
 EMPLOYER = re.compile(r'^(?:Employer questions|Answer employer questions|Role requirements)$', re.I)
+FORM_STEPS = {'': DOCUMENTS, '/profile': PROFILE, '/role-requirements': 'Role requirements', '/review': REVIEW}
 UNPARSED_QUESTION = '未识别题面：'
 
 
@@ -55,6 +65,15 @@ class QuestionnaireChanged(DeliveryStopped):
 
 def _label(control):
     return control.evaluate("(e) => e.labels?.[0]?.innerText.trim() || ''")
+
+
+def _button_labels(buttons):
+    return buttons.evaluate_all("""buttons => buttons.map(e => {
+        const ids = (e.getAttribute('aria-labelledby') || '').trim().split(/\\s+/);
+        const labelled = ids.map(id => document.getElementById(id)?.textContent?.trim()).filter(Boolean).join(' ');
+        return labelled || e.getAttribute('aria-label')?.trim() || e.innerText?.trim() ||
+            e.value || e.title || '（无文案）';
+    })""")
 
 
 def _select_labels(control):
@@ -226,6 +245,7 @@ class JobsDBSource:
         self._document_selection = ''
         self._jd = ''
         self._solves = 0
+        self._profile_transition = None
 
     def __enter__(self):
         return self
@@ -341,51 +361,174 @@ class JobsDBSource:
             raise DeliveryStopped(reason or '无法复读同岗完整 JD')
         self._jd = job.jd
 
-    def _wait_form(self, previous=None):
+    def _form_step_from_url(self, url):
+        parts = urlsplit(url)
+        path = parts.path.rstrip('/')
+        prefix = f'/job/{self.number}/apply'
+        if parts.hostname != 'hk.jobsdb.com' or not path.startswith(prefix):
+            return ''
+        return FORM_STEPS.get(path[len(prefix):], '')
+
+    def _form_diagnostics(self):
+        title, text = first_screen(self.page, 300)
+        try:
+            buttons = _button_labels(self.page.get_by_role('button').filter(visible=True))
+        except (PatchrightError, BrowserError):
+            buttons = '（无法读取）'
+        return (f'页面标题={title}，可见按钮={json.dumps(buttons, ensure_ascii=False)}，'
+                f'首屏可见文本前 300 字={text}')
+
+    def _visible_hint(self, locator):
+        text = ' '.join(' '.join(locator.all_inner_texts()).split())
+        return text[:200] or first_screen(self.page, 200)[1]
+
+    def _check_blocking_prompt(self):
+        prompt = self.page.locator(BLOCKING_PROMPT)
+        if prompt.count():
+            raise DeliveryStopped(f'申请页面出现遮挡提示，URL={self.page.url}，可见提示前 200 字={self._visible_hint(prompt)}')
+
+    def _form_timeout(self, reason, started, step):
+        elapsed = monotonic() - started
+        return (f'{reason}，已等待 {elapsed:.1f} 秒，最后 URL 为 {self.page.url}，'
+                f'步骤为 {step or "未识别"}，{self._form_diagnostics()}')
+
+    def _wait_form(self, previous=None, *, profile_marker=None, confirmed_review=False, click_error=None):
         timeout = WAIT_FORM_SECONDS if self._wait_form_seconds is None else self._wait_form_seconds
         started = monotonic()
         final_read = False
+        previous_url, previous_step = previous or (None, None)
+        previous_route = self._form_step_from_url(previous_url) if previous_url else ''
         while True:
             self._guard()
             url = self.page.url
             step = self._step(url)
-            if step and step != previous:
-                return
+            route = self._form_step_from_url(url)
+            if previous or confirmed_review:
+                self._check_blocking_prompt()
+            if confirmed_review:
+                if route == REVIEW:
+                    return REVIEW
+            else:
+                if step and step != previous_step:
+                    return step
+                if previous_url and url != previous_url and route and route != previous_route:
+                    return route
+                if profile_marker and route == PROFILE and profile_marker[1].count() == 1:
+                    self._profile_transition = profile_marker
+                    return profile_marker[0]
             if not step and 'document-limit' in url.casefold():
                 raise ResumeLibraryFull()
             elapsed = monotonic() - started
             if final_read:
-                raise DeliveryStopped(f'申请步骤未加载，已等待 {elapsed:.1f} 秒，'
-                                      f'最后 URL 为 {url}，步骤为 {step or "未识别"}')
+                reason = self._form_timeout('申请步骤未加载', started, step)
+                if click_error is not None:
+                    raise DeliveryStopped(f'{reason}\n{click_error}') from click_error
+                raise DeliveryStopped(reason)
             final_read = elapsed >= timeout
             if not final_read:
                 self.page.wait_for_timeout(min(200, (timeout - elapsed) * 1000))
 
     def _step(self, url=None):
-        # 更新个人资料步骤的导航仍标着上一步，地址是唯一可靠的步骤标识。
-        path = urlsplit(self.page.url if url is None else url).path.rstrip('/')
-        for suffix, name in (('/profile', PROFILE), ('/review', REVIEW),
-                             ('/role-requirements', 'Role requirements')):
-            if path == f'/job/{self.number}/apply{suffix}':
-                return name
-        step = self.page.locator(STEPS + ' [aria-current="step"]')
-        return step.inner_text().strip() if step.count() == 1 else ''
+        url = self.page.url if url is None else url
+        route = self._form_step_from_url(url)
+        if self._profile_transition:
+            target, marker = self._profile_transition
+            if route == PROFILE and marker.count() == 1:
+                return target
+            self._profile_transition = None
+        # 更新个人资料步骤的导航仍标着上一步，优先使用已知地址。
+        if route != DOCUMENTS:
+            return route
+        current = self.page.locator(STEPS + ' [aria-current="step"]')
+        step = current.inner_text().strip() if current.count() == 1 else ''
+        return step if step in FORM_STEPS.values() or EMPLOYER.fullmatch(step) else ''
 
-    def _switch(self, button, *, dom_fallback=True):
+    def _profile_next_marker(self):
+        steps = self.page.locator(STEPS + ' button').all_inner_texts()
+        if steps.count(PROFILE) == 1:
+            following = steps[steps.index(PROFILE) + 1:]
+            if following and following[0] == REVIEW:
+                return REVIEW, self._final().filter(visible=True)
+            if following and EMPLOYER.fullmatch(following[0]):
+                return following[0], self.page.locator(QUESTIONS + ':visible').first
+        return None
+
+    def _require_unique_continue(self, button):
+        count = button.count()
+        if not count:
+            raise DeliveryStopped('未找到继续按钮')
+        if count != 1:
+            labels = json.dumps(_button_labels(button), ensure_ascii=False)
+            raise DeliveryStopped(f'继续按钮不唯一，候选文案={labels}')
+
+    def _continue_button(self, step):
+        started = monotonic()
+        button = self.page.get_by_role('button', name=CONTINUE).filter(visible=True)
+        self._check_blocking_prompt()
+        self._require_unique_continue(button)
+        try:
+            button.scroll_into_view_if_needed(timeout=WAIT_CONTINUE_SECONDS * 1000)
+        except (PatchrightTimeout, BrowserTimeout) as exc:
+            self._check_blocking_prompt()
+            reason = self._form_timeout('继续按钮滚动超时', started, step)
+            raise DeliveryStopped(f'{reason}\n{exc}') from exc
+        while True:
+            self._check_blocking_prompt()
+            self._require_unique_continue(button)
+            elapsed = monotonic() - started
+            remaining = WAIT_CONTINUE_SECONDS - elapsed
+            try:
+                if button.is_enabled(timeout=max(1, remaining * 1000)):
+                    return button
+            except (PatchrightTimeout, BrowserTimeout) as exc:
+                self._check_blocking_prompt()
+                self._require_unique_continue(button)
+                reason = self._form_timeout('继续按钮状态读取超时', started, step)
+                raise DeliveryStopped(f'{reason}\n{exc}') from exc
+            if remaining <= 0:
+                labels = json.dumps(_button_labels(button), ensure_ascii=False)
+                text = self._visible_hint(self.page.locator(VALIDATION_HINT))
+                raise DeliveryStopped(f'继续按钮保持禁用，已等待 {elapsed:.1f} 秒，按钮文案={labels}，'
+                                      f'可见提示前 200 字={text}')
+            self.page.wait_for_timeout(min(200, remaining * 1000))
+
+    def _switch(self, button=None, *, dom_fallback=True):
         self._editable()
+        url = self.page.url
         step = self._step()
-        if dom_fallback:
-            button.scroll_into_view_if_needed()
+        profile_marker = None
+        click_error = None
+        if button is not None:  # Back in the questionnaire.
+            button.click()
+        else:
+            button = self._continue_button(step)
+            self._editable()
+            if self.page.url != url or self._step() != step:
+                raise DeliveryStopped('点击前申请步骤已变化')
+            self._check_blocking_prompt()
+            self._require_unique_continue(button)
+            if step == PROFILE:
+                profile_marker = self._profile_next_marker()
+                if profile_marker and profile_marker[1].count():
+                    profile_marker = None
+            started = monotonic()
             try:
                 button.click(timeout=3000, no_wait_after=True)
-            except (PatchrightTimeout, BrowserTimeout):
-                self._editable()
-                if self._step() == step:
-                    logger.warning('JobsDB 岗位 %s 从 %s 切换步骤时使用 DOM 级兜底点击', self.number, step)
-                    button.evaluate('el => el.click()')
-        else:
-            button.click()
-        self._wait_form(previous=step)
+            except (PatchrightTimeout, BrowserTimeout) as exc:
+                click_error = exc
+                self._guard()
+                self._check_blocking_prompt()
+                if self.page.url == url and self._step() == step and 'intercepts pointer events' in str(exc):
+                    if not dom_fallback or step == PROFILE:
+                        reason = self._form_timeout('继续按钮点击超时', started, step)
+                        raise DeliveryStopped(f'{reason}\n{exc}') from exc
+                    self._editable()
+                    self._check_blocking_prompt()
+                    self._require_unique_continue(button)
+                    if button.is_enabled(timeout=1000):
+                        logger.warning('JobsDB 岗位 %s 从 %s 切换步骤时使用 DOM 级兜底点击', self.number, step)
+                        button.evaluate('el => el.click()')
+        self._wait_form(previous=(url, step), profile_marker=profile_marker, click_error=click_error)
 
     def _question_facts(self):
         step = self._step()
@@ -442,7 +585,7 @@ class JobsDBSource:
             if self._separate_questions_observed:
                 if step == DOCUMENTS:
                     self._check_document_questions()
-                    self._switch(self.page.get_by_role('button', name=CONTINUE))
+                    self._switch()
                     if not EMPLOYER.fullmatch(self._step()):
                         raise DeliveryStopped('未进入同岗问卷步骤')
                 self._to_documents()
@@ -459,7 +602,7 @@ class JobsDBSource:
                     if self._inline:
                         raise DeliveryStopped('雇主问卷分布在多个步骤，无法核对完整问卷')
                     if not self._separate_questions_observed:
-                        self._switch(self.page.get_by_role('button', name=CONTINUE))
+                        self._switch()
                         step = self._step()
                         if not EMPLOYER.fullmatch(step):
                             raise DeliveryStopped('未进入同岗问卷步骤')
@@ -518,7 +661,7 @@ class JobsDBSource:
             self._require_documents()
             self._check_document_questions()
             if reopen:
-                self._switch(self.page.get_by_role('button', name=CONTINUE))
+                self._switch()
                 self._check_answers()
 
     def _upload_button(self):
@@ -652,13 +795,12 @@ class JobsDBSource:
 
     def review(self, filename):
         for _ in range(5):
-            self._wait_form()
-            step = self._step()
+            step = self._wait_form()
             if step == REVIEW:
                 self._final().wait_for(state='visible')
                 self._guard()
             if self._final().count():
-                if step != REVIEW or urlsplit(self.page.url).path.rstrip('/') != f'/job/{self.number}/apply/review':
+                if step != REVIEW or self._step() != REVIEW:
                     raise DeliveryStopped('提交按钮出现在未识别的步骤')
                 return self._review_documents(filename)
             if step == DOCUMENTS:
@@ -672,15 +814,17 @@ class JobsDBSource:
                 self._check_answers()
             elif step != PROFILE:
                 raise DeliveryStopped('未识别可继续的申请步骤')
-            button = self.page.get_by_role('button', name=CONTINUE)
-            self._switch(button, dom_fallback=False)
+            self._switch(dom_fallback=False)
         raise DeliveryStopped('未到达复核页')
 
     def submit(self):
         if self._clicked:
             raise DeliveryStopped('最终提交已执行')
         self._guard()
-        if self._step() != REVIEW or urlsplit(self.page.url).path.rstrip('/') != f'/job/{self.number}/apply/review':
+        if self._profile_transition and self._step() == REVIEW:
+            self._wait_form(confirmed_review=True)
+            self._guard()
+        if self._step() != REVIEW or self._form_step_from_url(self.page.url) != REVIEW:
             raise DeliveryStopped('未到达复核页')
         self._clicked = True
         self.page.get_by_role('button', name=re.compile(r'^Submit application[\s\u2060]*$', re.I)).click()
