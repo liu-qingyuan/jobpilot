@@ -1,8 +1,9 @@
 {% extends "base.html" %}
-{% from "_jobsdb_ledger_detail.html" import ledger_detail %}
+{% from "_jobsdb_ledger_detail.html" import ledger_detail, technical_details %}
 {% set title = job.title %}
 {% block scripts %}
   <script src="{{ url_for('static', filename='vacancy.js') }}" defer></script>
+  <script src="{{ url_for('static', filename='delivery.js') }}" defer></script>
 {% endblock %}
 {% block content %}
   {% set source = url_for('platform', channel=job.channel) %}
@@ -37,7 +38,11 @@
     <div class="detail-side">
       <aside class="panel next-step">
         <h2>下一步</h2>
-        <p>{{ job.next_step }}</p>
+        {% if job.profile_gaps %}
+          <p>到『<a href="{{ url_for('profile') }}">公共简历</a>』补充：{{ job.profile_gaps }}；或换一个更匹配的岗位</p>
+        {% else %}
+          <p>{{ job.next_step }}</p>
+        {% endif %}
         {% if job.evidence_summary %}
           <p class="evidence-summary">{{ job.evidence_summary }}</p>
         {% endif %}
@@ -46,34 +51,46 @@
       {% if job.ledger_status %}
         <section class="panel settings" aria-label="JobsDB 岗位状态">
           {% include "jobsdb_read_status.html" %}
-          <form method="post" action="{{ url_for('deliver', alias_id=job.id) }}">
+          <form method="post" action="{{ url_for('deliver', alias_id=job.id) }}" data-delivery-form>
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <button type="submit">投递</button>
+            <p role="status" data-delivery-progress="正在投递，通常需要 10–60 秒，请不要关闭页面"></p>
           </form>
           {% if result %}
-            <p>本次投递结果：{{ result.status }} {{ public_reason(result.attempt.reason) if result.attempt and result.attempt.state == "failed" else result.reason }}</p>
-            {% if result.attempt and result.attempt.detail and result.attempt.detail.override %}
-              <p>{{ result.attempt.detail.override.message }}</p>
-            {% endif %}
-            {% if result.questions %}
-              <ul aria-label="岗位问卷">
-                {% for name, question in result.questions.items() %}
-                  <li>{{ question.label|default(name) }}（<code>{{ name }}</code>）
-                    {{ (question.options if question is mapping else question)|join(' / ') }}
-                  </li>
-                {% endfor %}
-              </ul>
-            {% endif %}
+            <div class="delivery-result">
+              <p>本次投递结果：{{ delivery_results[result.status] }}</p>
+              {% if result.attempt and result.attempt.state == 'failed' %}
+                {% set stopped_at = failure_step(result.attempt) %}
+                <p>{{ stopped_at }}</p>
+                {% set summary = failure_summary(result.attempt) %}
+                {% if summary != stopped_at %}<p>{{ summary }}</p>{% endif %}
+                {{ technical_details(result.attempt.reason, result.attempt.detail) }}
+              {% elif result.status == 'STOPPED' %}
+                {{ technical_details(result.reason) }}
+              {% endif %}
+              {% if result.attempt and result.attempt.detail and result.attempt.detail.override %}
+                <p>{{ result.attempt.detail.override.message }}</p>
+              {% endif %}
+              {% if result.questions %}
+                <ul aria-label="岗位问卷">
+                  {% for question in result.questions.values() %}
+                    <li>{{ question.label|default('问卷题目') }}
+                      {{ (question.options if question is mapping else question)|join(' / ') }}
+                    </li>
+                  {% endfor %}
+                </ul>
+              {% endif %}
+            </div>
           {% endif %}
         </section>
       {% endif %}
       {% if gate_review %}
-        <section class="panel settings" aria-label="最近一次门控评审">
-          <h2>最近一次门控评审</h2>
+        <section class="panel settings" aria-label="最近一次匹配评审">
+          <h2>最近一次匹配评审</h2>
           <p>匹配分 {{ gate_review.score }} / 100 · 通过阈值 {{ gate_review.threshold }}</p>
           {% if gate_review.jd_truncated %}<p>JD 已截断（仅评审前 12,000 字符）。</p>{% endif %}
           {% if gate_review.resume_truncated %}<p>简历正文已截断。</p>{% endif %}
-          {% if gate_review.escalation %}<p>AI 升级：{{ gate_review.escalation }}</p>{% endif %}
+          {% if gate_review.escalation %}<p>待本人确认：{{ gate_review.escalation }}</p>{% endif %}
           {% set unmet = gate_review.constraints | selectattr('status', 'equalto', 'unsatisfied') | list %}
           {% if unmet %}
             <h3>未满足的硬约束</h3>

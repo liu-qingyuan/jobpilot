@@ -202,15 +202,43 @@ dd:last-child { margin-bottom: 0; }
   margin-top: 1rem;
 }
 .detail-side { display: grid; gap: 1rem; }
-.next-step a { display: inline-block; margin-top: .6rem; }
+.next-step > a { display: inline-block; margin-top: .6rem; }
 .more { padding: 1rem; }
 .more summary { color: var(--forest); font-weight: 650; cursor: pointer; }
-.score-pool { overflow-x: auto; }
-.score-pool table { width: 100%; border-collapse: collapse; }
-.score-pool th, .score-pool td { padding: .65rem; text-align: left; vertical-align: top; }
+.technical-details pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.score-pool { padding: .5rem clamp(.35rem, 1vw, 1rem); }
+.score-pool-table { width: 100%; table-layout: fixed; border-collapse: collapse; }
+.score-pool th, .score-pool td {
+  padding: .5rem;
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
 .score-pool tr + tr, .score-pool tbody { border-top: 1px solid var(--line); }
-.score-pool thead, .score-pool button { white-space: nowrap; }
-.score-pool ul { margin: 0; padding-inline-start: 1.2rem; }
+.pool-score { width: 3.75rem; }
+.pool-title { width: 23%; }
+.pool-company { width: 11%; }
+.pool-platform { width: 4.5rem; }
+.pool-gaps { width: 12%; }
+.pool-advice { width: 14%; }
+.pool-actions { width: 6.25rem; position: sticky; right: 0; background: white; }
+.pool-actions form + form { margin-top: .35rem; }
+.pool-actions button { white-space: nowrap; }
+.pool-actions [data-delivery-progress] { font-size: .85rem; }
+.score-pool ul { margin: 0; padding-inline-start: 1rem; }
+.pool-mobile-label { display: none; }
+
+@media (max-width: 52rem) {
+  .score-pool thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .score-pool tbody { display: block; border-top: 0; }
+  .score-pool tbody tr { display: grid; grid-template-columns: auto minmax(0, 1fr) auto 6.25rem; }
+  .score-pool tbody :is(th, td) { width: auto; }
+  .pool-title, .pool-constraints, .pool-gaps, .pool-advice { grid-column: 1 / 4; }
+  .pool-title { grid-row: 1; }
+  .pool-score, .pool-company, .pool-platform { grid-row: 2; }
+  .pool-actions { position: static; grid-column: 4; grid-row: 1 / span 5; }
+  .pool-mobile-label { display: block; font-weight: 650; }
+}
 #job-facts { scroll-margin-top: 1rem; }
 .timeline ol {
   margin: 1rem 1.25rem;

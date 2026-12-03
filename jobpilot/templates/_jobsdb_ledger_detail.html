@@ -2,6 +2,19 @@
   上限 {{ auth.max_outbound }} 次 · 已用 {{ auth.used_outbound }} 次 · 有效余量 {{ auth.remaining }} 次 · 到期 {{ auth.expires_utc or auth.expires_at }} UTC
 {%- endmacro %}
 
+{% macro technical_details(reason, detail=None) %}
+  {% set detail = detail or {} %}
+  {% set trigger = detail.observed.trigger if detail.observed is mapping else none %}
+  {% if reason or trigger or detail.retry_reconcile %}
+    <details class="technical-details">
+      <summary>技术细节</summary>
+      {% if reason %}<pre>{{ reason }}</pre>{% endif %}
+      {% if trigger and trigger not in (reason or '') %}<pre>{{ trigger }}</pre>{% endif %}
+      {% if detail.retry_reconcile %}<p>只读核对命令</p><pre>{{ detail.retry_reconcile }}</pre>{% endif %}
+    </details>
+  {% endif %}
+{% endmacro %}
+
 {% macro ledger_detail(status) %}
   <table aria-label="投递尝试历史">
     <caption>投递尝试历史</caption>
@@ -9,9 +22,13 @@
     <tbody>
       {% for a in status.attempts %}
         <tr><td>{{ utc_time(a.started_at) }}</td><td>{{ attempt_label(a) }}</td>
-          <td>{{ {'materials':'材料交接', 'submit':'提交', 'reconcile':'只读对账'}.get(a.stage, '—') }}</td>
+          <td>{{ stage_labels.get(a.stage, '—') }}</td>
           {% set override = (a.detail or {}).get('override') %}
-          <td>{% if override %}{{ override.message }}{% if a.reason %} · {% endif %}{% endif %}{{ public_reason(a.reason) or ('' if override else '—') }}</td>
+          <td>
+            {% if override %}{{ override.message }}{% endif %}
+            {{ technical_details(a.reason, a.detail) }}
+            {% if not override and not a.reason %}—{% endif %}
+          </td>
           <td>{{ (a.detail or {}).get('evidence_path', 'jobpilot.sqlite3') }}</td></tr>
       {% else %}
         <tr><td colspan="5">尚无投递记录</td></tr>

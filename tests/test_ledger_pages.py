@@ -66,7 +66,7 @@ def test_pool_renders_latest_scored_review_and_orders_jobs(workbench, tmp_path):
     assert row.find(".//form").get("action") == "/vacancies/jobsdb-20/deliver"
     assert row.find(".//input[@name='manual_override']").get("value") == "1"
     assert row.find(".//input[@name='csrf_token']").get("value")
-    for value in ("示例公司", "粤语 · satisfied · 有粤语项目经验", "叉车执照 · unsatisfied · 简历未列持证",
+    for value in ("示例公司", "粤语 · 已满足 · 有粤语项目经验", "叉车执照 · 未满足 · 简历未列持证",
                   "缺少持证证明", "建议一", "建议二"):
         assert value in visible_text(row)
     assert "第三条不展示" not in visible_text(row)

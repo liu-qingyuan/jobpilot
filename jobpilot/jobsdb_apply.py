@@ -875,7 +875,7 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
         except ResumeLibraryFull:
             raise
         except QuestionnaireChanged as exc:
-            raise _PreClaimStopped("问卷或选值已变化", questions=original_schema or original_questions) from exc
+            raise _PreClaimStopped(str(exc), questions=original_schema or original_questions) from exc
         except (DeliveryStopped, _Stopped, BrowserError, PatchrightError) as exc:
             reason = ("问卷控件写入或回读失败" if isinstance(exc, (BrowserError, PatchrightError))
                       else str(exc) or "问卷停手")
@@ -974,7 +974,7 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
                 try:
                     verify_existing_review(upload)
                 except QuestionnaireChanged as exc:
-                    raise _PreClaimStopped("问卷或选值已变化",
+                    raise _PreClaimStopped(str(exc),
                                            questions=original_schema or original_questions) from exc
 
         judge = "judge_submit"

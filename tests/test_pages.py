@@ -94,6 +94,10 @@ def evidence_only_client(client, sample_data):
 def page(client, path):
     response = client.get(path)
     assert response.status_code == 200, path
+    return parse_page(response)
+
+
+def parse_page(response):
     parser = PageParser()
     parser.feed(response.get_data(as_text=True))
     parser.close()
@@ -492,7 +496,7 @@ def test_home_shows_three_platform_links_and_a_disabled_website_card(client):
     assert "JobsDB 已接入真实岗位与投递；Boss 与 OfferToday 仍为本地样本。" in visible_text(home)
     for card, (channel, name, connection, capability, counts) in zip(platforms, (
         ("boss", "Boss 直聘", "本地样本", "文字首联", "3 个样本岗位 · 2 个待跟进"),
-        ("jobsdb", "JobsDB", "真实数据 · 登录与投递由命令行完成", "单岗申请", "0 个真实岗位 · 3 个样本岗位 · 2 个待跟进"),
+        ("jobsdb", "JobsDB", "真实数据 · 可从岗位页或命令行发起投递", "单岗申请", "0 个真实岗位 · 3 个样本岗位 · 2 个待跟进"),
         ("offertoday", "OfferToday", "本地样本", "读取公开岗位", "1 个样本岗位 · 1 个待跟进"),
     ), strict=True):
         link = card.find("./a")
@@ -1290,7 +1294,7 @@ def test_navigation_assets_and_forms_stay_local(client):
         "/vacancies/boss-tide", "/vacancies/jobsdb-field",
         "/vacancies/boss-kita", "/vacancies/jobsdb-naze", "/vacancies/offertoday-isle",
     }
-    assert assets == {"/static/app.css", "/static/vacancy.js"}
+    assert assets == {"/static/app.css", "/static/vacancy.js", "/static/delivery.js"}
     for path, fragment in fragments:
         assert fragment in page_ids[path]
     for path in assets:
@@ -1407,12 +1411,14 @@ def test_jobsdb_pending_claims_appear_first_in_inbox_and_override_the_upload_bad
     if pending:
         ticket, *sample_tickets = tickets
         assert visible_text(reminder) == "有 4 件事等你处理"
-        assert visible_text(ticket.find(".//span")) == {"upload": "失败 · 停在材料交接", "apply": "失败 · 停在提交"}[pending]
-        assert "缺少确认证据" in visible_text(ticket.find("./p"))
+        stage_label = {"upload": "材料", "apply": "提交"}[pending]
+        assert visible_text(ticket.find(".//span")) == f"失败 · 停在{stage_label}"
+        assert visible_text(ticket.find("./p")) == f"停在{stage_label}步骤。"
+        assert ticket.find("./details/pre").text == "缺少确认证据"
         assert visible_text(ticket.find("./a")) == "查看岗位"
         assert ticket.find("./a").get("href") == live_job
         badge = (visible_text(ticket.find(".//span")), "badge blocked")
-        next_step = "缺少确认证据"
+        next_step = f"停在{stage_label}步骤。"
         timeline = (badge[0], next_step, "current")
     else:
         sample_tickets = tickets
@@ -1427,7 +1433,8 @@ def test_jobsdb_pending_claims_appear_first_in_inbox_and_override_the_upload_bad
     for element in (row.find("./span"), detail.find(".//div[@class='detail-heading']/span")):
         assert (visible_text(element), element.get("class")) == badge
     assert visible_text(row.find("./p")) == next_step
-    assert visible_text(detail.find(".//aside[@class='panel next-step']/p")) == next_step
+    detail_next = "打开岗位细节中的「技术细节」，查看停下的原因。" if pending else next_step
+    assert visible_text(detail.find(".//aside[@class='panel next-step']/p")) == detail_next
     application, receipt = detail.findall(".//section[@class='panel timeline']/ol/li")[3:]
     assert (visible_text(application.find(".//small")), visible_text(application.find("./p")),
             application.get("class")) == timeline
@@ -1525,6 +1532,118 @@ def post_delivery(client):
                        headers={"Origin": "http://localhost"})
 
 
+@pytest.mark.parametrize("status,stage,label,step", [
+    ("SUBMITTED", None, "已投递", None),
+    ("STOPPED", "materials", "未投递", "材料"),
+    ("STOPPED", "submit", "未投递", "提交"),
+    ("SKIPPED", None, "已投递过，已跳过", None),
+    ("UNKNOWN", "reconcile", "无法确认，需要稍后核对", "核对"),
+])
+def test_delivery_result_uses_plain_status_and_folds_raw_reason(
+        client, materials, monkeypatch, status, stage, label, step):
+    raw = "Locator.wait_for: Timeout 10000ms exceeded.\n未取得任何动作权，无法据平台状态对账"
+    attempt = dict(state="failed", stage=stage, reason=raw, detail={}) if stage else None
+    monkeypatch.setattr(jobsdb_apply, "run_delivery",
+                        lambda *args, **kwargs: dict(status=status, attempt=attempt, reason=raw if stage else ""))
+    response = post_delivery(client)
+    assert response.status_code == 200
+    document = parse_page(response)
+    result = document.find(".//div[@class='delivery-result']")
+    assert visible_text(result.find("p")) == f"本次投递结果：{label}"
+    if step:
+        assert f"停在{step}步骤。" in visible_text(result)
+        technical = result.find(".//details")
+        assert "open" not in technical.attrib
+        assert visible_text(technical.find("summary")) == "技术细节"
+        assert technical.find("pre").text == raw
+        result.remove(technical)
+    for internal in ("STOPPED", "SUBMITTED", "SKIPPED", "UNKNOWN", "Locator.wait_for", "动作权", "对账"):
+        assert internal not in visible_text(result)
+
+
+@pytest.mark.parametrize("unmet,missing", [(False, "近两年的采购经历"), (True, "叉车执照")])
+def test_match_failure_next_step_links_to_profile(client, materials, monkeypatch, unmet, missing):
+    constraints = [dict(name=missing, status="unsatisfied", evidence="简历没有持证记录")] if unmet else []
+    provider = FakeAI(score=85 if unmet else 60, constraints=constraints, gaps=[] if unmet else [missing])
+    fake_codex(monkeypatch, provider=provider)
+    monkeypatch.setattr(jobsdb_delivery, "JobsDBSource", lambda *_: materials)
+
+    response = post_delivery(client)
+    assert response.status_code == 200
+    for document in (parse_page(response), page(client, VACANCY)):
+        advice = document.find(".//aside[@class='panel next-step']/p")
+        assert "".join(advice.itertext()) == f"到『公共简历』补充：{missing}；或换一个更匹配的岗位"
+        assert advice.find("a").get("href") == "/profile"
+    assert materials.actions() == []
+
+
+@pytest.mark.parametrize("status,expected", [
+    ("SKIPPED", "该岗位此前已投递，无需重复操作"),
+    ("UNKNOWN", "平台状态待核对，稍后可用只读核对确认"),
+])
+def test_delivery_next_step_explains_duplicate_or_unconfirmed_result(client, materials, monkeypatch, status, expected):
+    attempt = dict(state="failed", stage="reconcile", reason="对账未完成：技术原因", detail={})
+    monkeypatch.setattr(jobsdb_apply, "run_delivery",
+                        lambda *args, **kwargs: dict(status=status, reason=attempt["reason"],
+                                                     attempt=attempt if status == "UNKNOWN" else None))
+    response = post_delivery(client)
+    assert response.status_code == 200
+    assert visible_text(parse_page(response).find(".//aside[@class='panel next-step']/p")) == expected
+
+
+def test_reopened_failed_check_preserves_trigger_and_read_only_command_under_technical_details(client, sample_data):
+    sample_data.row_factory = sqlite3.Row
+    command = "python -m jobpilot.jobsdb_apply_cli --reconcile-only 1"
+    reason = "对账未完成：平台页面不可达"
+    trigger = "Locator.wait_for: Timeout 10000ms exceeded."
+    attempt = ledger.open_attempt(sample_data, platform="jobsdb", platform_job_id="cedar-001",
+                                  material_sha256="ab" * 32)
+    ledger.finish_attempt(sample_data, attempt, state="failed", stage="reconcile", reason=reason,
+                          detail={"observed": {"trigger": trigger}, "retry_reconcile": command})
+
+    document = page(client, VACANCY)
+    timeline = document.find(".//section[@class='panel timeline']")
+    assert "后台核对暂未确认平台状态。" in visible_text(timeline)
+    assert "待核对" == visible_text(timeline.find("./ol/li[last()]//small"))
+    assert "未送达" not in visible_text(timeline)
+    advice = document.find(".//aside[@class='panel next-step']/p")
+    assert visible_text(advice) == "平台状态待核对，稍后可用只读核对确认"
+    for path in (VACANCY, "/inbox"):
+        rendered = page(client, path)
+        technical = rendered.find(".//details[@class='technical-details']")
+        assert "open" not in technical.attrib
+        assert [entry.text for entry in technical.findall("pre")] == [reason, trigger, command]
+
+
+@pytest.mark.parametrize("path", [VACANCY, "/pool"])
+def test_delivery_forms_include_local_script_and_progress_message(client, path):
+    document = page(client, path)
+    script = document.find(".//script[@src='/static/delivery.js']")
+    assert script is not None and "defer" in script.attrib
+    form = document.find(f".//form[@action='{VACANCY}/deliver']")
+    assert "data-delivery-form" in form.attrib
+    progress = form.find("./p[@role='status']")
+    assert progress.get("data-delivery-progress") == "正在投递，通常需要 10–60 秒，请不要关闭页面"
+    assert not visible_text(progress)
+    assert all("data-delivery-form" not in form.attrib for form in document.findall(".//form")
+               if not form.get("action").endswith("/deliver"))
+
+
+def test_score_pool_keeps_the_title_and_rightmost_actions_in_fixed_columns(client):
+    table = page(client, "/pool").find(".//table[@class='score-pool-table']")
+    headings = table.findall("./thead/tr/th")
+    assert [(heading.get("class"), visible_text(heading)) for heading in headings] == [
+        ("pool-score", "分数"), ("pool-title", "岗位"), ("pool-company", "公司"), ("pool-platform", "平台"),
+        ("pool-constraints", "硬约束"), ("pool-gaps", "缺口"), ("pool-advice", "补强建议"), ("pool-actions", "操作"),
+    ]
+    for row in table.findall("./tbody/tr"):
+        assert [cell.get("class") for cell in row] == [heading.get("class") for heading in headings]
+        assert row.find("th[@class='pool-title']/a") is not None
+        assert [visible_text(button) for button in row.findall("td[@class='pool-actions']/form/button")] == [
+            "投递", "重新评分",
+        ]
+
+
 def test_pool_rescores_with_csrf_and_same_origin_and_updates_order(client, sample_data, materials, monkeypatch):
     sample_data.row_factory = sqlite3.Row
     save_gate_job(sample_data)
@@ -1572,7 +1691,7 @@ def test_pool_rescores_with_csrf_and_same_origin_and_updates_order(client, sampl
         competitor_row = next(row for row in rows if row.find("th/a").get("href") == competitor[0])
         assert f"AI 备注 · {note}" in visible_text(target_row)
         assert "AI 备注 · 旧评审无法核实语言等级" in visible_text(competitor_row)
-        assert ("叉车执照 · unsatisfied" in visible_text(target_row)) == bool(constraints)
+        assert ("叉车执照 · 未满足" in visible_text(target_row)) == bool(constraints)
         attempt = ledger.attempt_history(sample_data, **KEY)[0]
         assert attempt["detail"]["gate"]["score"] == score and attempt["reason"] == reason
         assert len(provider.messages) == 1
@@ -1587,7 +1706,7 @@ def test_pool_override_reuses_failed_review_and_submits(client, sample_data, mat
     write_ai_config(materials.directory, threshold=65)
     fake_codex(monkeypatch, provider=provider)
     monkeypatch.setattr(jobsdb_delivery, "JobsDBSource", lambda *_: materials)
-    assert "门控未通过" in post_delivery(client).get_data(as_text=True)
+    assert "本次匹配评审未通过。" in post_delivery(client).get_data(as_text=True)
     assert materials.actions() == [] and len(provider.messages) == 1
     sample_data.row_factory = sqlite3.Row
     previous = ledger.attempt_history(sample_data, platform="jobsdb", platform_job_id=JOB)[0]
@@ -1609,7 +1728,7 @@ def test_pool_override_reuses_failed_review_and_submits(client, sample_data, mat
                             review_attempt_id=previous["id"], message="人工放行（评分 62/阈值 65）")
     assert materials.actions() == ["upload", "apply"] and len(provider.messages) == 1
     print(json.dumps(override, ensure_ascii=False))
-    assert "SKIPPED" in client.post(form.get("action"), data=fields).get_data(as_text=True)
+    assert "已投递过，已跳过" in client.post(form.get("action"), data=fields).get_data(as_text=True)
     assert materials.actions() == ["upload", "apply"] and len(provider.messages) == 1
 
 
@@ -1635,7 +1754,7 @@ def test_pool_override_stops_if_reader_updates_the_reviewed_jd(client, sample_da
     provider = FakeAI(score=62)
     fake_codex(monkeypatch, provider=provider)
     monkeypatch.setattr(jobsdb_delivery, "JobsDBSource", lambda *_: materials)
-    assert "门控未通过" in post_delivery(client).get_data(as_text=True)
+    assert "本次匹配评审未通过。" in post_delivery(client).get_data(as_text=True)
     sample_data.execute("UPDATE jobsdb_description SET jd='新版 JD' WHERE alias_id='jobsdb-cedar'")
     response = client.post(VACANCY + "/deliver", data={"csrf_token": token(client, "/pool"), "manual_override": "1"})
     assert "受评 JD 与当前 JD 不一致" in response.get_data(as_text=True)
@@ -1658,13 +1777,14 @@ def test_delivery_and_reopen(client, sample_data, vacancy_delivery_browser):
     response = post_delivery(client)
     assert response.status_code == 200
     html = response.get_data(as_text=True)
-    for value in ("SUBMITTED", "已上传（平台编号 new）", f"已提交（平台凭据 {FORM_URL}/apply/success）", "已送达"):
+    for value in ("本次投递结果：已投递", "已上传（平台编号 new）",
+                  f"已提交（平台凭据 {FORM_URL}/apply/success）", "已送达"):
         assert value in html
-    assessment = page(client, VACANCY).find(".//section[@aria-label='最近一次门控评审']")
+    assessment = page(client, VACANCY).find(".//section[@aria-label='最近一次匹配评审']")
     assert "85 / 100" in visible_text(assessment)
     before = snapshot(sample_data)
     repeated = post_delivery(client).get_data(as_text=True)
-    assert "SKIPPED" in repeated and "已提交" in repeated
+    assert "已投递过，已跳过" in repeated and "已提交" in repeated
     browser.start.assert_called_once_with()
     assert form.actions.count("upload") == form.actions.count("submit") == 1
     assert snapshot(sample_data) == before
@@ -1675,7 +1795,7 @@ def test_delivered_vacancy_skips_when_delivery_config_is_missing(
         client, data_dir, sample_data, vacancy_delivery_browser, record):
     browser, form = vacancy_delivery_browser
     initial = post_delivery(client)
-    assert initial.status_code == 200 and "SUBMITTED" in initial.get_data(as_text=True)
+    assert initial.status_code == 200 and "本次投递结果：已投递" in initial.get_data(as_text=True)
 
     (data_dir / "delivery.json").unlink()
     if record == "apply-evidence":
@@ -1687,7 +1807,7 @@ def test_delivered_vacancy_skips_when_delivery_config_is_missing(
     repeated = post_delivery(client)
 
     assert repeated.status_code == 200
-    assert "SKIPPED 已提交" in repeated.get_data(as_text=True)
+    assert "本次投递结果：已投递过，已跳过" in repeated.get_data(as_text=True)
     browser.start.assert_called_once_with()
     assert form.actions.count("upload") == form.actions.count("submit") == 1
     assert snapshot(sample_data) == before
@@ -1706,12 +1826,17 @@ def test_vacancy_delivery_shows_unavailable_authorization_in_vacancy_and_inbox(
     assert snapshot(sample_data) == before
     browser.start.assert_not_called()
     assert form.actions == [] and form.payload is None
-    reason = f"{action} 授权不可用（未配置、已用尽或已过期）"
-    assert f"STOPPED {reason}" in response.get_data(as_text=True)
-    assert reason in visible_text(page(client, VACANCY).find(".//aside[@class='panel next-step']/p"))
+    reason = f"{action} 授权不可用（未配置、已用尽或已过期）。未取得任何动作权，无法据平台状态对账"
+    rendered = parse_page(response).find(".//div[@class='delivery-result']")
+    assert visible_text(rendered.find("p")) == "本次投递结果：未投递"
+    assert rendered.find("./details/pre").text == reason
+    next_step = page(client, VACANCY).find(".//aside[@class='panel next-step']/p")
+    assert visible_text(next_step) == "到 JobsDB 平台设置检查本次授权。"
     attempt_id = sample_data.execute("SELECT id FROM delivery_attempt WHERE platform_job_id=?", (FORM_JOB,)).fetchone()[0]
     pending = page(client, "/inbox").find(f".//article[@id='jobsdb-attempt-{attempt_id}']")
-    assert reason in visible_text(pending)
+    action_label = {"upload": "上传简历", "apply": "提交申请"}[action]
+    assert visible_text(pending.find("./p")) == f"本次授权不可用，无法{action_label}。"
+    assert pending.find("./details/pre").text == reason
 
 
 def test_unknown_claim_and_lock(client, data_dir, sample_data, materials, monkeypatch):
@@ -1725,7 +1850,7 @@ def test_unknown_claim_and_lock(client, data_dir, sample_data, materials, monkey
     ledger.claim_step(sample_data, platform="jobsdb", platform_job_id=JOB, step="upload", material_sha256="ab" * 32)
     before = snapshot(sample_data)
     response = post_delivery(client).get_data(as_text=True)
-    assert "STOPPED" in response and "材料未在平台留下记录" in response
+    assert "本次投递结果：未投递" in response and "材料未在平台留下记录" in response
     for document in (response, client.get(PLATFORM).get_data(as_text=True)):
         assert "到 JobsDB 核对" not in document
     assert snapshot(sample_data) == before and materials.actions() == []
@@ -1762,7 +1887,7 @@ def test_cli_and_button_use_same_entry(client, data_dir, tmp_path, materials, mo
     assert jobsdb_apply.run_delivery is jobsdb_apply_cli.run_delivery
     monkeypatch.setattr(jobsdb_apply, "run_delivery", entry)
     monkeypatch.setattr(jobsdb_delivery, "JobsDBSource", lambda *_: materials)
-    assert "SUBMITTED" in post_delivery(client).get_data(as_text=True)
+    assert "本次投递结果：已投递" in post_delivery(client).get_data(as_text=True)
     cli_dir = tmp_path / "cli"
     with closing(ledger.connect_writer(storage.initialize(cli_dir))) as db:
         for action in ("upload", "apply"):
@@ -1786,7 +1911,9 @@ def test_unavailable_delivery_page(client, sample_data, materials, monkeypatch):
     before = snapshot(sample_data)
     response = post_delivery(client)
     assert response.status_code == 200
-    assert "STOPPED 门控不可用：浏览器连接失败" in response.get_data(as_text=True)
+    result = parse_page(response).find(".//div[@class='delivery-result']")
+    assert visible_text(result.find("p")) == "本次投递结果：未投递"
+    assert result.find("./details/pre").text == "门控不可用：浏览器连接失败"
     assert snapshot(sample_data) == before
 
 
@@ -1795,7 +1922,9 @@ def test_sample_delivery_with_materials_stops_cleanly(client, sample_data, mater
     before = snapshot(sample_data)
     response = post_delivery(client)
     assert response.status_code == 200
-    assert "STOPPED 门控不可用：需要 JobsDB 数字岗位编号" in response.get_data(as_text=True)
+    result = parse_page(response).find(".//div[@class='delivery-result']")
+    assert visible_text(result.find("p")) == "本次投递结果：未投递"
+    assert result.find("./details/pre").text == "门控不可用：需要 JobsDB 数字岗位编号"
     assert snapshot(sample_data) == before
 
 
@@ -1809,9 +1938,13 @@ def test_ai_answer_escalation_visible_on_vacancy(client, data_dir, materials, mo
         provider.response, json.dumps({"escalation": {"id": "1", "reason": "缺少事实"}}),
     ])
     fake_codex(monkeypatch, provider=provider)
-    html = post_delivery(client).get_data(as_text=True)
+    response = post_delivery(client)
+    html = response.get_data(as_text=True)
     assert "AI 升级：「测试问题」缺少事实" in html
     assert "测试问题" in html and "甲 / 乙" in html
+    for document in (parse_page(response), page(client, VACANCY)):
+        advice = document.find(".//aside[@class='panel next-step']/p")
+        assert visible_text(advice) == "这些问题需要你本人确认：测试问题"
     assert provider.complete.call_count == 2
     assert materials.reconciles == 0 and not materials.actions()
 
@@ -1900,7 +2033,8 @@ def test_inbox_shows_gate_stop_reason_and_advice(client, sample_data, live_job, 
                           detail=dict(source="job_gate", gate=dict(score=55, advice=["补充最早可到岗日期"])))
 
     ticket = page(client, "/inbox").find(f".//article[@id='jobsdb-attempt-{attempt}']")
-    assert f"{prefix}：需要到岗日期" in visible_text(ticket)
+    assert prefix not in visible_text(ticket.find("./p"))
+    assert ticket.find("./details/pre").text == f"{prefix}：需要到岗日期"
     assert "补充最早可到岗日期" in visible_text(ticket)
     assert ticket.find("a").attrib["href"] == live_job
 
@@ -1922,7 +2056,7 @@ def test_vacancy_shows_latest_completed_gate_assessment(client, sample_data, liv
                           detail=dict(source="job_gate", gate=dict(reason="缺少 ai.json")))
 
     document = page(client, live_job)
-    assessment = document.find(".//section[@aria-label='最近一次门控评审']")
+    assessment = document.find(".//section[@aria-label='最近一次匹配评审']")
     assert assessment is not None
     summary = visible_text(assessment)
     assert "62 / 100" in summary and "JD 已截断" in summary

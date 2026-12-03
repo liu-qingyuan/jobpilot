@@ -3,6 +3,7 @@
 from contextlib import closing, contextmanager, nullcontext
 from hashlib import sha256
 from json import dumps, loads
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -1772,6 +1773,84 @@ def test_detail_access_stops_before_claim(tmp_path, reason, html):
     form.content = lambda: html
     result = deliver(tmp_path, form)
     assert result['status'] == 'STOPPED' and reason in result['reason'] and not result['claims']
+
+
+@pytest.mark.parametrize('step', ['resume', 'inline-question', 'employer-question'])
+@pytest.mark.parametrize('recovers', [True, False], ids=['retry-recovers', 'retry-times-out'])
+def test_materials_selector_retries_once_and_records_page(tmp_path, step, recovers):
+    form = SubmittableForm(question=step == 'employer-question')
+    form.inline = step == 'inline-question'
+    locate = form.locator
+    selector = live.FILE if step == 'resume' else live.QUESTIONS
+    waiting_step = 'Employer questions' if step == 'employer-question' else live.DOCUMENTS
+    reported_step = 'Role requirements' if step == 'employer-question' else waiting_step
+    landing = URL + ('/apply/role-requirements' if step == 'employer-question' else '/apply')
+    raw_error = 'Locator.wait_for: Timeout 10000ms exceeded.\nCall log:\n  - waiting for ' + selector
+    wait = Mock(side_effect=[PatchrightTimeout(raw_error), None if recovers else BrowserTimeout(raw_error)])
+
+    # Later preflight readbacks use the normal fake.
+    def locator(value):
+        control = locate(value)
+        if value == 'html':
+            control.evaluate.return_value = ('Application variant | JobsDB', 'A different application layout')
+        if value == selector and form.step == waiting_step and wait.call_count < 2:
+            if step == 'resume':
+                control.wait_for = wait
+            elif step == 'inline-question':
+                control.first.wait_for = wait
+            else:
+                control.or_.return_value.first.wait_for = wait
+        return control
+
+    form.locator = locator
+    reconcile = Mock()
+    result = deliver(tmp_path, form, {Q: 'No'} if step != 'resume' else {},
+                     reconcile=reconcile, stop_at=None)
+    assert wait.call_args_list == [call(state='attached', timeout=10000)] * 2
+    reconcile.assert_not_called()
+    if recovers:
+        assert result['status'] == 'SUBMITTED'
+        assert form.actions.count('upload') == form.actions.count('submit') == 1
+    else:
+        assert (result['status'], result['attempt']['stage'], result['claims']) == ('STOPPED', 'materials', [])
+        assert form.payload is None and 'submit' not in form.actions
+        detail = result['attempt']['detail']
+        recorded = loads((Path(detail['evidence_path']) / 'result.json').read_text())
+        for message in (result['reason'], recorded['observed']['trigger'], result['attempt']['reason']):
+            for content in (reported_step, f'URL={landing}', selector, 'Application variant | JobsDB',
+                            'A different application layout', raw_error):
+                assert content in message
+
+
+@pytest.mark.parametrize('recovers', [True, False], ids=['retry-recovers', 'retry-times-out'])
+def test_review_button_retries_before_using_submit_authorization(tmp_path, recovers):
+    previous = deliver(tmp_path, Form())
+    assert previous['evidence']['upload']['platform_ref'] == 'new'
+    form = SubmittableForm()
+    form.docs.append(dict(name=CV, value='new'))
+    get_by_role = form.get_by_role
+    raw_error = 'Locator.wait_for: Timeout 10000ms exceeded.'
+    wait = Mock(side_effect=[PatchrightTimeout(raw_error), None if recovers else BrowserTimeout(raw_error)])
+
+    def role(role_name, *, name=None, **kwargs):
+        control = get_by_role(role_name, name=name, **kwargs)
+        if name == live.FINAL and form.step == live.REVIEW and wait.call_count < 2:
+            control.wait_for = wait
+        return control
+
+    form.get_by_role = role
+    result = deliver(tmp_path, form, stop_at=None)
+    assert wait.call_args_list == [call(state='visible', timeout=10000)] * 2
+    assert form.payload is None
+    if recovers:
+        assert result['status'] == 'SUBMITTED'
+        assert form.actions.count('submit') == 1
+    else:
+        assert (result['status'], result['attempt']['stage'], result['claims']) == ('STOPPED', 'materials', ['upload'])
+        assert result['attempt']['detail']['acquired_claims'] == []
+        assert 'submit' not in form.actions
+        for content in (live.REVIEW, f'URL={URL}/apply/review', live.FINAL.pattern, '页面标题=JobsDB', raw_error):
+            assert content in result['reason']
 
 
 @pytest.mark.parametrize('recovers', [True, False], ids=['retry-recovers', 'retry-times-out'])

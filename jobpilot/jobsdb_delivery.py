@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 
 WAIT_FORM_SECONDS = 60
 WAIT_CONTINUE_SECONDS = 15
+CONTROL_WAIT_MS = 10000
 DOC = 'input[type="radio"]:is([name="document-select"],[name^="document-select-"])'
 FILE = 'input[type="file"]#resume-fileFile'
 RESUME_LIMIT = re.compile(
@@ -38,6 +39,7 @@ RESUME_LIMIT = re.compile(
     r'|(?:最多|上限為|上限为).{0,15}(?:简历|簡歷|履歷|履历|文檔|文档|文件)', re.I,
 )
 QUESTIONS = '[name^="questionnaire."]'
+UNKNOWN_QUESTION_CONTROLS = 'main :is(input:not([type=hidden]),select,textarea):visible:not([name^="questionnaire."])'
 BLOCKING_PROMPT = ':is(dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]):visible'
 VALIDATION_HINT = ':is([role="alert"], [role="status"], [aria-live="assertive"], [aria-live="polite"]):visible'
 TEXT_CONTROLS = ('text', 'search', 'tel', 'url', 'email', 'textarea')
@@ -60,6 +62,10 @@ UNPARSED_QUESTION = '未识别题面：'
 
 
 class QuestionnaireChanged(DeliveryStopped):
+    pass
+
+
+class ControlWaitTimedOut(DeliveryStopped):
     pass
 
 
@@ -259,7 +265,7 @@ class JobsDBSource:
             self._browser = Browser(self.data_dir)
         self.page = self._browser.start()
         self.page.on("response", self._navigation_response)
-        self.page.set_default_timeout(10000)
+        self.page.set_default_timeout(CONTROL_WAIT_MS)
         self.page.bring_to_front()
 
     def _navigation_response(self, response):
@@ -530,17 +536,30 @@ class JobsDBSource:
                         button.evaluate('el => el.click()')
         self._wait_form(previous=(url, step), profile_marker=profile_marker, click_error=click_error)
 
+    def _wait_for_control(self, locator, selector, step, *, state='attached'):
+        try:
+            locator.wait_for(state=state, timeout=CONTROL_WAIT_MS)
+            return
+        except (PatchrightTimeout, BrowserTimeout):
+            pass
+        try:
+            locator.wait_for(state=state, timeout=CONTROL_WAIT_MS)
+        except (PatchrightTimeout, BrowserTimeout) as exc:
+            url = self.page.url
+            title, visible = first_screen(self.page, 200)
+            raise ControlWaitTimedOut(f'{step}：控件等待超时（已重试一次），URL={url}，选择器={selector}，'
+                                      f'页面标题={title}，首屏可见文本前 200 字={visible}\n{exc}') from exc
+
     def _question_facts(self):
         step = self._step()
         if step != DOCUMENTS and not EMPLOYER.fullmatch(step):
             raise DeliveryStopped('未进入同岗问卷步骤')
         controls = self.page.locator(QUESTIONS)
         if step == DOCUMENTS:
-            controls.first.wait_for(state='attached')
+            self._wait_for_control(controls.first, QUESTIONS, step)
         else:
-            unknown = self.page.locator(
-                'main :is(input:not([type=hidden]),select,textarea):visible:not([name^="questionnaire."])')
-            controls.or_(unknown).first.wait_for(state='attached')
+            unknown = self.page.locator(UNKNOWN_QUESTION_CONTROLS)
+            self._wait_for_control(controls.or_(unknown).first, f'{QUESTIONS} 或 {UNKNOWN_QUESTION_CONTROLS}', step)
             if unknown.count():
                 first = unknown.first
                 kind = first.evaluate('e => e.type')
@@ -630,6 +649,8 @@ class JobsDBSource:
     def _check_answers(self):
         try:
             observed = self._question_facts()
+        except ControlWaitTimedOut as exc:
+            raise QuestionnaireChanged(str(exc)) from exc
         except (DeliveryStopped, PatchrightTimeout, BrowserTimeout) as exc:
             raise QuestionnaireChanged('问卷或选值已变化') from exc
         if observed != (self._schema, self._answers):
@@ -645,7 +666,7 @@ class JobsDBSource:
         resume = self.page.locator(FILE)
         if not resume.count():
             self._check_resume_limit()
-        resume.wait_for(state='attached')
+        self._wait_for_control(resume, FILE, DOCUMENTS)
 
     def _to_documents(self):
         self._editable()
@@ -797,7 +818,7 @@ class JobsDBSource:
         for _ in range(5):
             step = self._wait_form()
             if step == REVIEW:
-                self._final().wait_for(state='visible')
+                self._wait_for_control(self._final(), f'button[可访问名称匹配 /{FINAL.pattern}/i]', REVIEW, state='visible')
                 self._guard()
             if self._final().count():
                 if step != REVIEW or self._step() != REVIEW:

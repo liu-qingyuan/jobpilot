@@ -1,42 +1,60 @@
 {% extends "base.html" %}
 {% set title = "评分池" %}
+{% block scripts %}
+  <script src="{{ url_for('static', filename='delivery.js') }}" defer></script>
+{% endblock %}
 {% block content %}
   <h1>评分池</h1>
   {% if jobs %}
     <div class="panel more score-pool">
-      <table aria-label="JobsDB 岗位评分">
+      <table class="score-pool-table" aria-label="JobsDB 岗位评分">
         <thead>
-          <tr><th>分数</th><th>岗位</th><th>公司</th><th>平台</th><th>硬约束</th><th>缺口</th><th>补强建议</th><th>操作</th></tr>
+          <tr>
+            <th class="pool-score">分数</th>
+            <th class="pool-title">岗位</th>
+            <th class="pool-company">公司</th>
+            <th class="pool-platform">平台</th>
+            <th class="pool-constraints">硬约束</th>
+            <th class="pool-gaps">缺口</th>
+            <th class="pool-advice">补强建议</th>
+            <th class="pool-actions">操作</th>
+          </tr>
         </thead>
         <tbody>
           {% for job in jobs %}
             <tr>
-              <td>{{ job.gate.get('score', '未评分') }}</td>
-              <th scope="row"><a href="{{ url_for('vacancy', alias_id=job.id) }}">{{ job.title }}</a></th>
-              <td>{{ job.company }}</td>
-              <td><a href="{{ job.platform_url }}">JobsDB</a></td>
-              <td>
+              <td class="pool-score">{{ job.gate.get('score', '未评分') }}</td>
+              <th class="pool-title" scope="row"><a href="{{ url_for('vacancy', alias_id=job.id) }}">{{ job.title }}</a></th>
+              <td class="pool-company">{{ job.company }}</td>
+              <td class="pool-platform"><a href="{{ job.platform_url }}">JobsDB</a></td>
+              <td class="pool-constraints">
+                <span class="pool-mobile-label" aria-hidden="true">硬约束</span>
                 {% set escalation_note = job.gate.escalation_note or job.gate.escalation %}
                 {% if job.gate.constraints %}
                   <ul>
-                    {% for item in job.gate.constraints %}<li>{{ item.name }} · {{ item.status }} · {{ item.evidence }}</li>{% endfor %}
+                    {% for item in job.gate.constraints %}
+                      <li>{{ item.name }} · {{ {'satisfied': '已满足', 'unsatisfied': '未满足'}.get(item.status, '待确认') }} · {{ item.evidence }}</li>
+                    {% endfor %}
                   </ul>
                 {% elif not escalation_note %}
                   —
                 {% endif %}
                 {% if escalation_note %}<p>AI 备注 · {{ escalation_note }}</p>{% endif %}
               </td>
-              <td>
+              <td class="pool-gaps">
+                <span class="pool-mobile-label" aria-hidden="true">缺口</span>
                 {% if job.gate.gaps %}<ul>{% for gap in job.gate.gaps %}<li>{{ gap }}</li>{% endfor %}</ul>{% else %}—{% endif %}
               </td>
-              <td>
+              <td class="pool-advice">
+                <span class="pool-mobile-label" aria-hidden="true">补强建议</span>
                 {% if job.gate.advice %}<ul>{% for item in job.gate.advice[:2] %}<li>{{ item }}</li>{% endfor %}</ul>{% else %}—{% endif %}
               </td>
-              <td>
-                <form method="post" action="{{ url_for('deliver', alias_id=job.id) }}">
+              <td class="pool-actions">
+                <form method="post" action="{{ url_for('deliver', alias_id=job.id) }}" data-delivery-form>
                   <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                   <input type="hidden" name="manual_override" value="1">
                   <button type="submit">投递</button>
+                  <p role="status" data-delivery-progress="正在投递，通常需要 10–60 秒，请不要关闭页面"></p>
                 </form>
                 <form method="post" action="{{ url_for('score_vacancy', alias_id=job.id) }}">
                   <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">

@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_jobsdb_ledger_detail.html" import technical_details %}
 {% set title = "待处理" %}
 {% block content %}
   <h1>待处理</h1>
@@ -37,6 +38,7 @@
             {% for advice in todo.advice %}<li>{{ advice }}</li>{% endfor %}
           </ul>
         {% endif %}
+        {{ technical_details(todo.reason, todo.detail) }}
         {% if todo.alias_id is not none %}
           <a href="{{ url_for('vacancy', alias_id=todo.alias_id) }}">{{ todo.link_text }}</a>
         {% else %}

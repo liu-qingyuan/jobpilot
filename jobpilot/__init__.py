@@ -34,11 +34,19 @@ def is_live_job(row):
     return row["channel"] == "jobsdb" and re.fullmatch("[0-9]+", row["platform_job_id"]) is not None
 
 
-STAGES = {"materials": "材料交接", "submit": "提交", "reconcile": "只读对账"}
+STAGES = {"materials": "材料", "submit": "提交", "reconcile": "核对"}
+DELIVERY_RESULTS = {
+    "SUBMITTED": "已投递",
+    "STOPPED": "未投递",
+    "SKIPPED": "已投递过，已跳过",
+    "UNKNOWN": "无法确认，需要稍后核对",
+}
 
 
 def attempt_label(attempt):
     if attempt["state"] == "failed":
+        if attempt["stage"] == "reconcile":
+            return DELIVERY_RESULTS["UNKNOWN"]
         detail = attempt.get("detail") or {}
         observed = detail.get("observed")
         if attempt["stage"] == "submit" and isinstance(observed, dict) and observed.get("submit_clicked"):
@@ -47,13 +55,54 @@ def attempt_label(attempt):
     return "已送达" if attempt["state"] == "delivered" else "投递中"
 
 
-def public_reason(reason):
-    # Browser exceptions may include the URL, control selectors or account identifiers.
-    if reason and reason.startswith("对账未完成："):
-        line = reason.splitlines()[0]
-        line = re.sub(r"https?://\S+", "平台页面", line)
-        return jobsdb_documents.UUID.sub("平台文档", line)[:160]
-    return reason
+def failure_step(attempt):
+    stage = STAGES.get(attempt["stage"])
+    return f"停在{stage}步骤。" if stage else "投递在开始前停止。"
+
+
+def failure_summary(attempt):
+    reason = attempt["reason"] or ""
+    detail = attempt.get("detail") or {}
+    if attempt["stage"] == "reconcile":
+        return "后台核对暂未确认平台状态。"
+    if reason.startswith("门控未通过"):
+        return "本次匹配评审未通过。"
+    if reason.startswith("门控不可用"):
+        return "暂时无法完成匹配评审。"
+    if reason.startswith("AI 升级"):
+        return "有问题需要你本人确认。"
+    if detail.get("source") == "authorization":
+        actions = {"upload": "上传简历", "apply": "提交申请"}
+        action = actions.get(reason.partition(" ")[0])
+        return f"本次授权不可用，无法{action}。" if action else "本次授权不可用。"
+    return failure_step(attempt)
+
+
+def delivery_advice(attempt, status):
+    if status == "SKIPPED":
+        return dict(next_step="该岗位此前已投递，无需重复操作")
+    if status == "UNKNOWN" or (attempt and attempt["stage"] == "reconcile"):
+        return dict(next_step="平台状态待核对，稍后可用只读核对确认")
+    if not attempt or attempt["state"] != "failed":
+        return {}
+
+    reason = attempt["reason"] or ""
+    detail = attempt.get("detail") or {}
+    if reason.startswith("门控未通过"):
+        gate = detail.get("gate") or {}
+        unmet = [item["name"] for item in gate.get("constraints", ()) if item.get("status") == "unsatisfied"]
+        if not unmet and reason.startswith("门控未通过：未满足 "):
+            unmet = [reason.removeprefix("门控未通过：未满足 ")]
+        missing = unmet + (gate.get("gaps") or [])
+        missing = missing or gate.get("advice") or ["与岗位要求相关的经历和技能"]
+        return dict(profile_gaps="、".join(dict.fromkeys(missing)))
+    if reason.startswith("AI 升级"):
+        title = re.match(r"AI 升级：「(.+?)」", reason, re.DOTALL)
+        question = title[1] if title else "请到 JobsDB 查看问卷题面"
+        return dict(next_step=f"这些问题需要你本人确认：{question}")
+    if detail.get("source") == "authorization":
+        return dict(next_step="到 JobsDB 平台设置检查本次授权。")
+    return dict(next_step="打开岗位细节中的「技术细节」，查看停下的原因。")
 
 
 def job_view(row, state):
@@ -61,10 +110,12 @@ def job_view(row, state):
     latest = state["latest_attempt"] if state else None
     if latest and latest["state"] == "failed":
         label = attempt_label(latest)
-        note = public_reason(latest["reason"])
+        note = failure_summary(latest)
+        unknown = latest["stage"] == "reconcile"
         job.update(status=label, tone="blocked", next_step=note,
                    step_updates={4: dict(progress=label, note=note, tone="current"),
-                                 5: dict(progress="未送达", note="本次投递失败。", tone="future")})
+                                 5: dict(progress="待核对" if unknown else "未送达",
+                                         note="平台状态待核对。" if unknown else "本次投递失败。", tone="future")})
     elif latest and latest["state"] == "running":
         job.update(status="投递中", tone="waiting", next_step="本次投递已开始。")
     elif state and (latest and latest["state"] == "delivered" or "apply" in state["evidence"]):
@@ -101,13 +152,9 @@ def job_view(row, state):
 
 def read_todos(db):
     pending = db.execute("""
-        SELECT d.id, d.stage, d.reason, a.id AS alias_id, d.platform AS platform_id,
+        SELECT d.id, d.state, d.stage, d.reason, d.detail_json, a.id AS alias_id, d.platform AS platform_id,
                CASE WHEN a.id IS NULL THEN '查看平台' ELSE '查看岗位' END AS link_text,
-               v.company, coalesce(v.title, '岗位 ' || d.platform_job_id) AS title, p.name AS platform_name,
-               CASE WHEN json_extract(d.detail_json, '$.source') = 'job_gate'
-                    THEN json_extract(d.detail_json, '$.gate.advice') END AS advice,
-               CASE WHEN json_extract(d.detail_json, '$.source') = 'job_answer'
-                    THEN json_extract(d.detail_json, '$.questions') END AS questions
+               v.company, coalesce(v.title, '岗位 ' || d.platform_job_id) AS title, p.name AS platform_name
         FROM delivery_attempt AS d
         LEFT JOIN vacancy_alias a ON a.channel=d.platform AND a.platform_job_id=d.platform_job_id
         LEFT JOIN vacancy v ON v.id=a.vacancy_id
@@ -129,10 +176,16 @@ def read_todos(db):
         WHERE t.id <> 'jobsdb-login'
         ORDER BY t.priority, t.id
     """).fetchall()
-    return [dict(row, id=f"jobsdb-attempt-{row['id']}", label="失败 · 停在" + STAGES[row["stage"]],
-                 prompt=public_reason(row["reason"]), advice=json.loads(row["advice"] or "[]"),
-                 questions=json.loads(row["questions"] or "{}"))
-            for row in pending] + samples
+    todos = []
+    for row in pending:
+        attempt = dict(row, detail=json.loads(row["detail_json"] or "{}"))
+        detail = attempt["detail"]
+        source = detail.get("source")
+        gate = (detail.get("gate") or {}) if source == "job_gate" else {}
+        todos.append(dict(attempt, id=f"jobsdb-attempt-{row['id']}", label=attempt_label(attempt),
+                          prompt=failure_summary(attempt), advice=gate.get("advice"),
+                          questions=detail.get("questions") if source == "job_answer" else None))
+    return todos + samples
 
 
 def read_documents(db):
@@ -201,7 +254,8 @@ def create_app(data_dir: Path) -> Flask:
     database = storage.initialize(data_dir)
     prepare_delivery_lock(database.parent)
 
-    app.jinja_env.globals.update(attempt_label=attempt_label, public_reason=public_reason,
+    app.jinja_env.globals.update(attempt_label=attempt_label, stage_labels=STAGES, delivery_results=DELIVERY_RESULTS,
+                                 failure_step=failure_step, failure_summary=failure_summary,
                                  utc_time=lambda epoch: datetime.fromtimestamp(epoch, UTC).strftime("%Y-%m-%d %H:%M:%S UTC"))
 
     @app.template_global()
@@ -532,6 +586,8 @@ def create_app(data_dir: Path) -> Flask:
         if row is None:
             abort(404)
         job = job_view(row, job_status(row))
+        latest = (job["ledger_status"] or {}).get("latest_attempt")
+        job.update(**delivery_advice(result["attempt"] if result else latest, result["status"] if result else None))
         steps = db().execute("""
             SELECT position, progress, note, tone
             FROM vacancy_step
