@@ -25,7 +25,7 @@ from uuid import UUID
 
 from . import job_answer, job_gate, ledger
 from .ai_provider import AIConfig, CodexProvider, CompletionProvider
-from .delivery_errors import DeliveryStopped, FileChooserTimedOut, ResumeLibraryFull
+from .delivery_errors import DeliveryStopped, ExternalATS, FileChooserTimedOut, ResumeLibraryFull, external_ats_host
 from .facts import grouped_facts
 from .jobsdb_url import platform_job_id as parse_job_id
 from .resume_text import extract_resume_text
@@ -244,6 +244,18 @@ class _PreClaimStopped(Exception):
         super().__init__(reason)
         self.log_error = log_error
         self.questions = questions
+
+
+def _external_ats_detail(exc):
+    if not isinstance(exc, DeliveryStopped):
+        return {}
+    host = exc.host if isinstance(exc, ExternalATS) else external_ats_host(str(exc))
+    if not host:
+        return {}
+    diagnosis = {"host": host}
+    if isinstance(exc, ExternalATS) and exc.url:
+        diagnosis["url"] = exc.url
+    return {"external_ats": diagnosis}
 
 
 def _check_page(facts, expected):
@@ -1006,6 +1018,7 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
         else:
             details["questions"] = exc.questions
             detail = dict(source="job_answer", gate=gate_summary, url=last_url, **details)
+            detail.update(_external_ats_detail(exc.__cause__))
         detail.update(questionnaire_diagnostics())
         detail.update(override_detail)
         if repair is not None:
@@ -1029,6 +1042,7 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
             judge, last_url, trigger, details, db_path, attempt_id, claims,
         )
         detail["acquired_claims"] = sorted(set(current["claims"]).difference(initial_detail["claims_at_start"]))
+        detail.update(_external_ats_detail(exc))
         if repair is not None:
             detail["upload_repair"] = repair
         if isinstance(exc, ResumeLibraryFull) and not claims:

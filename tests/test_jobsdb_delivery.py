@@ -1762,6 +1762,8 @@ def test_redirect_stops_before_claim(tmp_path, landing, reason):
     result = deliver(tmp_path, form)
     assert result['status'] == 'STOPPED' and reason in result['reason']
     assert result['claims'] == [] and not form.actions
+    if reason == '外部 ATS':
+        assert result['attempt']['detail']['external_ats'] == {'host': 'ats.example', 'url': URL + '/apply'}
 
 
 @pytest.mark.parametrize('reason,html', [

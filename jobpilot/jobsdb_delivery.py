@@ -15,7 +15,7 @@ from urllib.parse import urljoin, urlsplit
 from patchright.sync_api import Error as PatchrightError, TimeoutError as PatchrightTimeout
 from playwright.sync_api import Error as BrowserError, TimeoutError as BrowserTimeout
 
-from .delivery_errors import FileChooserTimedOut, ResumeLibraryFull
+from .delivery_errors import ExternalATS, FileChooserTimedOut, ResumeLibraryFull
 from .job_answer import DEFAULT_TEXT_MAX_LENGTH, AnswerItem, validate_text_answer
 from .jobsdb_apply import (
     SUBMIT_SUCCESS_LINE, DeliveryStopped, Facts, Review, first_screen, job_id, judge_submit, read_page_content, read_resume,
@@ -23,6 +23,7 @@ from .jobsdb_apply import (
 )
 from .jobsdb_live import CHALLENGE, LOGIN, Job, Page
 from .jobsdb_stealth import MAX_SOLVES, Browser
+from .jobsdb_url import application_href
 
 logger = logging.getLogger(__name__)
 
@@ -252,6 +253,7 @@ class JobsDBSource:
         self._jd = ''
         self._solves = 0
         self._profile_transition = None
+        self._apply_href = None
 
     def __enter__(self):
         return self
@@ -290,7 +292,7 @@ class JobsDBSource:
             if parts.hostname in {'login.seek.com', 'auth.seek.com', 'id.seek.com'}:
                 raise DeliveryStopped(LOGIN)
             if parts.hostname != 'hk.jobsdb.com':
-                raise DeliveryStopped('外部 ATS：' + str(parts.hostname))
+                raise ExternalATS(parts.hostname, self._apply_href)
             response = self._response
             page = Page(url, html, response.status if response else 200,
                         challenge=bool(response and response.headers.get("cf-mitigated") == "challenge"))
@@ -341,8 +343,9 @@ class JobsDBSource:
         href = link.get_attribute('href')
         target = urljoin(self.detail, href or '')
         parts = urlsplit(target)
+        self._apply_href = application_href(target)
         if parts.hostname != 'hk.jobsdb.com':
-            raise DeliveryStopped('外部 ATS：' + str(parts.hostname))
+            raise ExternalATS(parts.hostname, self._apply_href)
         label = ''.join(char for char in link.inner_text() if category(char) != 'Cf')
         label = ' '.join(label.casefold().split())
         if (label not in {'apply', 'apply now', 'quick apply', 'easy apply'}

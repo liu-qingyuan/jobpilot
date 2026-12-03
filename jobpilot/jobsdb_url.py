@@ -24,6 +24,17 @@ def _jobsdb_origin(url):
         return False
 
 
+def application_href(url):
+    parts = _parse_url(url)
+    if parts and parts.scheme in ("https", "http") and "\\" not in url:
+        try:
+            if parts.hostname and parts.username is None and parts.port != 0:
+                return url
+        except ValueError:
+            pass
+    return None
+
+
 def valid_list_url(url):
     parts = _parse_url(url)
     if not parts or not _jobsdb_origin(parts) or parts.fragment:

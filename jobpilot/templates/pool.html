@@ -24,7 +24,10 @@
           {% for job in jobs %}
             <tr>
               <td class="pool-score">{{ job.gate.get('score', '未评分') }}</td>
-              <th class="pool-title" scope="row"><a href="{{ url_for('vacancy', alias_id=job.id) }}">{{ job.title }}</a></th>
+              <th class="pool-title" scope="row">
+                <a href="{{ url_for('vacancy', alias_id=job.id) }}">{{ job.title }}</a>
+                {% if job.external_ats %}<span class="badge waiting">外部站点申请</span>{% endif %}
+              </th>
               <td class="pool-company">{{ job.company }}</td>
               <td class="pool-platform"><a href="{{ job.platform_url }}">JobsDB</a></td>
               <td class="pool-constraints">

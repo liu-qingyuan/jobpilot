@@ -40,6 +40,14 @@
         <h2>下一步</h2>
         {% if job.profile_gaps %}
           <p>到『<a href="{{ url_for('profile') }}">公共简历</a>』补充：{{ job.profile_gaps }}；或换一个更匹配的岗位</p>
+        {% elif job.external_ats_host %}
+          {% set link_text = '打开申请入口' if job.external_ats_href else '打开 JobsDB 岗位详情' %}
+          <p>
+            {% if job.external_ats_needs_verification %}平台状态待核对，请先用只读核对确认未投递。{% endif %}
+            该岗位不在 JobsDB 站内申请，申请网站为 {{ job.external_ats_host }}。
+            <a href="{{ job.external_ats_href or platform_url }}">{{ link_text }}</a>{% if not job.external_ats_href %}，再点击岗位页的申请按钮{% endif %}。
+            你需要在对方网站手动完成申请。本工作台不会代为提交。
+          </p>
         {% else %}
           <p>{{ job.next_step }}</p>
         {% endif %}

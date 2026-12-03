@@ -1644,6 +1644,39 @@ def test_score_pool_keeps_the_title_and_rightmost_actions_in_fixed_columns(clien
         ]
 
 
+def test_pool_marks_latest_external_ats_diagnosis_without_changing_order(client, sample_data):
+    sample_data.row_factory = sqlite3.Row
+    save_gate_job(sample_data, number=JOB)
+    save_gate_job(sample_data, number="20")
+    target = f"/vacancies/jobsdb-{JOB}"
+    competitor = "/vacancies/jobsdb-20"
+    reason = "外部 ATS：apply.employer.example。未取得任何动作权，无法据平台状态对账"
+
+    def record(number, reason, detail):
+        key = dict(platform="jobsdb", platform_job_id=number)
+        attempt = ledger.open_attempt(sample_data, **key, material_sha256="a" * 64)
+        ledger.finish_attempt(sample_data, attempt, state="failed", stage="materials", reason=reason, detail=detail)
+
+    def rows_by_display_order():
+        return {row.find("th/a").get("href"): row for row in page(client, "/pool").findall(".//tbody/tr")}
+
+    record("20", reason, {})
+    record("20", "岗位详情不可达", {"gate": {"score": 87}})
+    record(JOB, "仅评分：通过，84 分", {"score_only": True, "gate": {"score": 84}})
+    before = rows_by_display_order()
+    assert list(before)[:2] == [competitor, target]
+    assert all("外部站点申请" not in visible_text(row) for row in before.values())
+
+    record(JOB, reason, {})  # Existing ledger row with the original stop reason.
+    record(JOB, "仅评分：通过，84 分", {"score_only": True, "gate": {"score": 84}})
+    after = rows_by_display_order()
+
+    assert [(alias, row.find("td").text) for alias, row in after.items()] == [
+        (alias, row.find("td").text) for alias, row in before.items()
+    ]
+    assert [alias for alias, row in after.items() if "外部站点申请" in visible_text(row)] == [target]
+
+
 def test_pool_rescores_with_csrf_and_same_origin_and_updates_order(client, sample_data, materials, monkeypatch):
     sample_data.row_factory = sqlite3.Row
     save_gate_job(sample_data)
@@ -1770,6 +1803,58 @@ def vacancy_delivery_browser(sample_data, materials, submitting_browser):
     sample_data.execute("UPDATE vacancy_alias SET platform_job_id=? WHERE id='jobsdb-cedar'", (FORM_JOB,))
     sample_data.execute("INSERT INTO jobsdb_description VALUES ('jobsdb-cedar', ?)", (FORM_JD,))
     return submitting_browser
+
+
+def test_external_ats_next_step_links_to_apply_href(client, sample_data, vacancy_delivery_browser, monkeypatch):
+    _, form = vacancy_delivery_browser
+    host = "apply.employer.example"
+    href = f"https://{host}/roles/42?source=jobsdb&lang=en"
+    selector = 'a[data-automation="job-detail-apply"]:visible'
+    locate = form.locator
+    link = locate(selector)
+    link.get_attribute.return_value = href
+    monkeypatch.setattr(form, "locator", lambda name: link if name == selector else locate(name))
+    sample_data.row_factory = sqlite3.Row
+    key = dict(platform="jobsdb", platform_job_id=FORM_JOB)
+    previous = ledger.open_attempt(sample_data, **key, material_sha256="a" * 64)
+    ledger.finish_attempt(sample_data, previous, state="failed", stage="materials", reason="仅评分：通过，84 分",
+                          detail={"score_only": True, "gate": {"score": 84, "threshold": 65}})
+    before = snapshot(sample_data)
+
+    response = client.post(VACANCY + "/deliver",
+                           data={"csrf_token": token(client, "/pool"), "manual_override": "1"})
+
+    assert response.status_code == 200
+    assert "人工放行（评分 84/阈值 65）" in response.get_data(as_text=True)
+    for document in (parse_page(response), page(client, VACANCY)):
+        advice = document.find(".//aside[@class='panel next-step']/p")
+        assert f"该岗位不在 JobsDB 站内申请，申请网站为 {host}。" in visible_text(advice)
+        assert "你需要在对方网站手动完成申请。本工作台不会代为提交。" in visible_text(advice)
+        assert advice.find("a").get("href") == href
+    attempt = ledger.attempt_history(sample_data, **key)[0]
+    assert (attempt["state"], attempt["stage"]) == ("failed", "materials")
+    assert attempt["detail"]["external_ats"] == {"host": host, "url": href}
+    assert snapshot(sample_data) == before and form.actions == [] and form.url == FORM_URL
+
+
+def test_external_ats_next_step_falls_back_to_job_detail(client, materials, sample_data, monkeypatch):
+    host = "apply.employer.example"
+    stop = jobsdb_apply.DeliveryStopped(f"外部 ATS：{host}")
+    monkeypatch.setattr(materials, "observe", Mock(side_effect=stop))
+    monkeypatch.setattr(jobsdb_delivery, "JobsDBSource", lambda *_: materials)
+
+    response = post_delivery(client)
+
+    assert response.status_code == 200
+    for document in (parse_page(response), page(client, VACANCY)):
+        advice = document.find(".//aside[@class='panel next-step']/p")
+        assert host in visible_text(advice)
+        assert "再点击岗位页的申请按钮" in visible_text(advice)
+        link = advice.find("a")
+        assert (visible_text(link), link.get("href")) == ("打开 JobsDB 岗位详情", f"https://hk.jobsdb.com/job/{JOB}")
+    sample_data.row_factory = sqlite3.Row
+    attempt = ledger.attempt_history(sample_data, **KEY)[0]
+    assert attempt["detail"]["external_ats"] == {"host": host}
 
 
 def test_delivery_and_reopen(client, sample_data, vacancy_delivery_browser):

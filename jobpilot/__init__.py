@@ -10,6 +10,8 @@ from urllib.parse import unquote, urlsplit
 from flask import Flask, abort, flash, g, redirect, render_template, request, session, url_for
 
 from . import facts, jobsdb_apply, jobsdb_delivery, jobsdb_documents, jobsdb_resume, ledger, storage
+from .delivery_errors import external_ats_host
+from .jobsdb_url import application_href
 from .profile import (
     RESUME_EXTENSIONS, delete_local_resume, delivery_summary, local_resumes, prepare_delivery_lock, read_local_resume,
     set_local_delivery, upload_local_resume, validate_delivery_config, validate_delivery_resume,
@@ -32,6 +34,12 @@ JOB_ROWS = """
 
 def is_live_job(row):
     return row["channel"] == "jobsdb" and re.fullmatch("[0-9]+", row["platform_job_id"]) is not None
+
+
+def job_platform_url(row):
+    if is_live_job(row):
+        return f"https://hk.jobsdb.com/job/{row['platform_job_id']}"
+    return url_for("platform", channel=row["channel"])
 
 
 STAGES = {"materials": "材料", "submit": "提交", "reconcile": "核对"}
@@ -78,10 +86,25 @@ def failure_summary(attempt):
     return failure_step(attempt)
 
 
+def external_ats_diagnosis(attempt):
+    if not attempt or attempt["state"] != "failed":
+        return None
+    detail = attempt.get("detail") or {}
+    diagnosis = detail.get("external_ats")
+    if isinstance(diagnosis, dict) and diagnosis.get("host"):
+        return diagnosis
+    if host := external_ats_host(attempt["reason"]):
+        return {"host": host}
+
+
 def delivery_advice(attempt, status):
     if status == "SKIPPED":
         return dict(next_step="该岗位此前已投递，无需重复操作")
-    if status == "UNKNOWN" or (attempt and attempt["stage"] == "reconcile"):
+    needs_verification = status == "UNKNOWN" or bool(attempt and attempt["stage"] == "reconcile")
+    if external_ats := external_ats_diagnosis(attempt):
+        return dict(external_ats_host=external_ats["host"], external_ats_href=application_href(external_ats.get("url")),
+                    external_ats_needs_verification=needs_verification)
+    if needs_verification:
         return dict(next_step="平台状态待核对，稍后可用只读核对确认")
     if not attempt or attempt["state"] != "failed":
         return {}
@@ -604,7 +627,7 @@ def create_app(data_dir: Path) -> Flask:
                 gate_review = gate
                 break
         return render_template("vacancy.html", job=job, steps=steps, labels=labels, result=result,
-                               is_live=is_live_job(row), gate_review=gate_review)
+                               is_live=is_live_job(row), gate_review=gate_review, platform_url=job_platform_url(row))
 
     @app.get("/inbox")
     def inbox():
@@ -627,9 +650,10 @@ def create_app(data_dir: Path) -> Flask:
             number = row["platform_job_id"]
             attempts = ledger.attempt_history(conn, platform=row["channel"], platform_job_id=number)
             review = jobsdb_apply.latest_scored_review(database.parent, attempts)
-            platform_url = (f"https://hk.jobsdb.com/job/{number}" if is_live_job(row)
-                            else url_for("platform", channel="jobsdb"))
-            jobs.append(dict(row, gate=review[1] if review else {}, platform_url=platform_url))
+            latest_delivery = next((attempt for attempt in attempts if not (attempt["detail"] or {}).get("score_only")),
+                                   None)
+            jobs.append(dict(row, gate=review[1] if review else {}, platform_url=job_platform_url(row),
+                             external_ats=bool(external_ats_diagnosis(latest_delivery))))
         jobs.sort(key=lambda job: ("score" not in job["gate"], -job["gate"].get("score", 0)))
         return render_template("pool.html", jobs=jobs)
 
