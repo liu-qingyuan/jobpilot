@@ -95,7 +95,7 @@ def test_one_delivered_per_job_even_with_two_open_attempts(db):
 
 @pytest.mark.parametrize("case,status,state,stage,reason", [
     ("applied", "SUBMITTED", "delivered", None, None),
-    ("document", "STOPPED", "failed", "submit", "材料已交接、申请未提交"),
+    ("document", "STOPPED", "failed", "materials", "材料复核未完成：更新资料页后未进入复核页"),
     ("absent", "STOPPED", "failed", "materials", "材料未在平台留下记录"),
     ("offline", "UNKNOWN", "failed", "reconcile", "对账未完成：验证码"),
 ])
@@ -126,7 +126,8 @@ def test_reconcile_pending_claim_has_no_action_rights(db, tmp_path, monkeypatch,
     assert {"judge", "url", "evidence_path", "expected", "observed", "stage"} <= detail.keys()
     assert json.loads((Path(detail["evidence_path"]) / "result.json").read_text()) == detail
     if case == "document":
-        assert "再次执行会开新 attempt" in detail["retry"]
+        assert detail["recovery_hint"] == "该岗位有未取证的材料占位，可用补证路径继续"
+        assert "retry" not in detail
     if case == "offline":
         argv = shlex.split(detail["retry_reconcile"])[3:]
         class Recovered(ReadOnly):
@@ -415,9 +416,11 @@ def test_reconcile_detail_without_marker_checks_library_for_unconfirmed_material
     found = match != "absent"
     attempt = result["attempt"]
     assert (result["status"], attempt["state"], attempt["stage"]) == (
-        "STOPPED", "failed", "submit" if found else "materials",
+        "STOPPED", "failed", "materials",
     )
-    assert attempt["reason"] == ("材料已交接、申请未提交" if found else "材料未在平台留下记录")
+    assert attempt["reason"] == (
+        "材料复核未完成：更新资料页后未进入复核页" if found else "材料未在平台留下记录"
+    )
     assert attempt["detail"]["observed"]["platform"] == dict(applied=False, material=found, url=RESUME_URL)
     assert page.visited == [URL, RESUME_URL] and snapshot(db, before) == before
 

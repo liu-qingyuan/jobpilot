@@ -87,6 +87,9 @@ class Form:
             loc.count.return_value = 0
         elif selector == live.STEPS + ' [aria-current="step"]':
             loc.inner_text.return_value = self.step
+            loc.all_inner_texts.return_value = [self.step]
+        elif selector == ':is(input,select,textarea):invalid':
+            loc.evaluate_all.return_value = [0, []]
         elif selector == live.STEPS + ' button':
             loc.all_inner_texts.return_value = self.steps
         elif selector == live.STEPS:
@@ -138,7 +141,10 @@ class Form:
         loc.count.return_value = 1
         loc.is_disabled.return_value = False
         loc.is_enabled.return_value = True
-        if name is None:
+        if role in ('region', 'heading'):
+            loc.count.return_value = 0
+            loc.or_.return_value = loc
+        elif name is None:
             assert role == 'button'
             loc.evaluate_all.return_value = ['Continue']
         elif name == live.FINAL:
@@ -386,6 +392,7 @@ class ProfileForm(Form):
         self.screen_text = 'Complete your profile'
         self.profile_enabled = lambda **_: True
         self.profile_scroll = Mock()
+        self.profile_scroll_bottom = Mock()
         self.profile_click = Mock(side_effect=lambda **_: self.move(live.REVIEW))
 
     def wait_for_timeout(self, milliseconds):
@@ -393,7 +400,12 @@ class ProfileForm(Form):
 
     def locator(self, selector):
         if selector == 'html':
-            return Mock(evaluate=Mock(return_value=(self.screen_title, self.screen_text)))
+            def evaluate(script, **_):
+                if 'scrollTo' in script:
+                    return self.profile_scroll_bottom()
+                return self.screen_title, self.screen_text
+
+            return Mock(evaluate=evaluate)
         return super().locator(selector)
 
     def get_by_role(self, role, *, name=None, **kwargs):
@@ -403,6 +415,8 @@ class ProfileForm(Form):
             button.filter.return_value = button
             button.count.return_value = len(labels)
             button.evaluate_all.return_value = labels
+            if name == live.CONTINUE:
+                button.evaluate_all.side_effect = lambda script: '' if 'aria-describedby' in script else labels
             button.is_enabled.side_effect = self.profile_enabled
             button.scroll_into_view_if_needed.side_effect = self.profile_scroll
             button.click.side_effect = self.profile_click if len(labels) == 1 else PatchrightTimeout(
@@ -458,14 +472,22 @@ def test_profile_continue_scrolls_and_waits_at_most_15_seconds_for_enabled(tmp_p
     form.profile_scroll.assert_called_once()
 
 
-@pytest.mark.parametrize('transition', ['review-before-url', 'delayed-review-url', 'url-with-stale-nav',
+@pytest.mark.parametrize('transition', ['review-before-url', 'review-with-stale-next-step',
+                                         'delayed-review-url', 'url-with-stale-nav',
                                          'unknown-route', 'no-transition'])
 def test_profile_transition_can_use_review_controls_before_url_updates(tmp_path, monkeypatch, transition):
     class SubmittableProfile(ProfileForm, SubmittableForm):
         def locator(self, selector):
+            if (transition == 'review-with-stale-next-step' and self.url == URL + '/apply/profile'
+                    and selector == live.STEPS + ' button'):
+                return Mock(all_inner_texts=Mock(return_value=[live.DOCUMENTS, live.PROFILE,
+                                                               'Employer questions', live.REVIEW]))
+            if selector == live.QUESTIONS + ':visible':
+                return Mock(first=Mock(count=Mock(return_value=0)))
             if (transition == 'url-with-stale-nav' and self.url == URL + '/apply/review'
                     and selector == live.STEPS + ' [aria-current="step"]'):
-                return Mock(count=Mock(return_value=1), inner_text=Mock(return_value=live.PROFILE))
+                return Mock(count=Mock(return_value=1), inner_text=Mock(return_value=live.PROFILE),
+                            all_inner_texts=Mock(return_value=[live.PROFILE]))
             return super().locator(selector)
 
         def wait_for_timeout(self, milliseconds):
@@ -475,11 +497,11 @@ def test_profile_transition_can_use_review_controls_before_url_updates(tmp_path,
 
     form = SubmittableProfile('Continue', 'Complete profile')
     form.screen_text = 'Profile page. ' + '资料' * 160
-    monkeypatch.setattr(live, 'WAIT_FORM_SECONDS', 1)
+    monkeypatch.setattr(live, 'WAIT_PROFILE_SECONDS', 1)
     monkeypatch.setattr(live, 'monotonic', lambda: form.now)
 
     def advance(**_):
-        if transition in ('review-before-url', 'delayed-review-url'):
+        if transition in ('review-before-url', 'review-with-stale-next-step', 'delayed-review-url'):
             form.step = live.REVIEW  # The review controls load while the address still shows /profile.
         elif transition == 'url-with-stale-nav':
             form.move(live.REVIEW)
@@ -493,11 +515,11 @@ def test_profile_transition_can_use_review_controls_before_url_updates(tmp_path,
     if transition in ('no-transition', 'unknown-route'):
         step = live.PROFILE if transition == 'no-transition' else '未识别'
         buttons = '["Continue", "Complete profile"]' if transition == 'no-transition' else '["Continue"]'
-        reason = (f'申请步骤未加载，已等待 1.0 秒，最后 URL 为 {form.url}，步骤为 {step}，'
+        reason = (f'资料页点击 Continue 后未进入复核页，已等待 1.0 秒，最后 URL 为 {form.url}，步骤为 {step}，'
                   f'页面标题={form.screen_title}，可见按钮={buttons}，'
                   f'首屏可见文本前 300 字={form.screen_text[:300]}')
         assert result['reason'] == result['attempt']['detail']['observed']['trigger'] == reason
-        assert result['attempt']['stage'] == 'submit' and result['evidence'] == {}
+        assert result['attempt']['stage'] == 'materials' and result['evidence'] == {}
         with closing(ledger.connect_writer(storage.initialize(tmp_path))) as db:
             assert dict(db.execute('SELECT action, used_outbound FROM authorization')) == {'upload': 1, 'apply': 0}
     elif transition == 'delayed-review-url':
@@ -510,6 +532,124 @@ def test_profile_transition_can_use_review_controls_before_url_updates(tmp_path,
         assert result['evidence']['upload']['platform_ref'] == 'new'
         assert form.now == 0
     assert result['claims'] == (['apply', 'upload'] if transition == 'delayed-review-url' else ['upload'])
+    form.profile_click.assert_called_once()
+
+
+def test_profile_continue_retries_after_scrolling_to_bottom_and_waiting_enabled(tmp_path, monkeypatch):
+    form = ProfileForm('Continue', 'Back', 'Add role')
+    monkeypatch.setattr(live, 'monotonic', lambda: form.now)
+    form.profile_enabled = lambda **_: (not form.profile_click.called or
+                                        (form.profile_scroll_bottom.called and form.now >= 15.4))
+
+    def advance(**_):
+        if form.profile_click.call_count == 2 and form.profile_enabled():
+            form.move(live.REVIEW)
+
+    form.profile_click.side_effect = advance
+    result = deliver(tmp_path, form)
+
+    assert form.profile_click.call_count == 2
+    form.profile_scroll_bottom.assert_called_once()
+    assert form.now == 15.4
+    assert result['evidence']['upload']['platform_ref'] == 'new'
+
+
+def test_profile_invalid_fields_stop_immediately_without_recording_values(tmp_path, monkeypatch, offline_dom):
+    class InvalidProfile(ProfileForm):
+        def locator(self, selector):
+            if selector == ':is(input,select,textarea):invalid':
+                return offline_dom.locator(selector)
+            return super().locator(selector)
+
+    offline_dom.set_content('')
+    form = InvalidProfile('Continue')
+    monkeypatch.setattr(live, 'monotonic', lambda: form.now)
+    form.profile_click.side_effect = lambda **_: offline_dom.set_content(
+        '<label>Email owner@example.test<input type=email value=private-invalid-value></label>'
+        '<label>Phone +852 1234 5678<input required></label>'
+        '<label hidden>Hidden label<input id=country required></label><label for=country>Country</label>'
+        + ''.join(f'<label>Field {i}<input required></label>' for i in range(4))
+    )
+
+    result = deliver(tmp_path, form)
+
+    assert result['reason'] == (
+        '资料页有 7 个必填项未完成：Email [redacted]、Phone [redacted]、Country、Field 0、Field 1、Field 2'
+    )
+    form.profile_click.assert_called_once()
+    assert form.now == 0 and result['claims'] == ['upload'] and result['evidence'] == {}
+    diagnostic, = result['attempt']['detail']['profile_transition']
+    assert diagnostic['invalid_count'] == 7
+    assert diagnostic['invalid_labels'] == ['Email [redacted]', 'Phone [redacted]', 'Country',
+                                             'Field 0', 'Field 1', 'Field 2']
+    assert 'private-invalid-value' not in dumps(result)
+
+
+def test_profile_timeout_records_complete_diagnostics_after_two_clicks(tmp_path, monkeypatch, offline_dom):
+    hint = 'Please complete your profile. ' + 'Required ' * 30
+    offline_dom.set_content(
+        '<main><div>Unrelated page text</div><section hidden aria-label="Review and submit">'
+        '<button>Submit application</button></section>'
+        f'<footer><p>{hint}</p><button>Continue</button><button>Back</button></footer></main>'
+    )
+
+    class StationaryProfile(ProfileForm):
+        def get_by_role(self, role, *, name=None, **kwargs):
+            if self.step == live.PROFILE:
+                if role in ('region', 'heading') or name == live.FINAL:
+                    return offline_dom.get_by_role(role, name=name, **kwargs)
+                if name == live.CONTINUE:
+                    loc = super().get_by_role(role, name=name, **kwargs)
+                    loc.evaluate_all = offline_dom.get_by_role(role, name=name).evaluate_all
+                    return loc
+            return super().get_by_role(role, name=name, **kwargs)
+
+    form = StationaryProfile('Continue', 'Back', 'Add role', 'Add education')
+    monkeypatch.setattr(live, 'monotonic', lambda: form.now)
+    form.profile_click.side_effect = None
+
+    result = deliver(tmp_path, form)
+
+    assert form.now == 90 and form.profile_click.call_count == 2
+    assert result['reason'].startswith('资料页点击 Continue 后未进入复核页，已等待 90.0 秒')
+    detail = result['attempt']['detail']
+    assert detail['profile_transition'] == [
+        dict(click=click, url=URL + '/apply/profile', progress_step=live.PROFILE,
+             review_panel_present=True, review_panel_visible=False,
+             submit_button_present=True, submit_button_visible=False,
+             invalid_count=0, invalid_labels=[], continue_hint=hint.strip()[:200])
+        for click in (1, 2)
+    ]
+    assert detail['profile_transition'] == loads((Path(detail['evidence_path']) / 'result.json').read_text())[
+        'profile_transition'
+    ]
+
+
+def test_visible_review_panel_on_profile_verifies_material_but_cannot_submit(tmp_path, monkeypatch, offline_dom):
+    class PanelProfile(ProfileForm, SubmittableForm):
+        def get_by_role(self, role, *, name=None, **kwargs):
+            if self.url == URL + '/apply/profile' and (role in ('region', 'heading') or name == live.FINAL):
+                return offline_dom.get_by_role(role, name=name, **kwargs)
+            return super().get_by_role(role, name=name, **kwargs)
+
+    offline_dom.set_content('')
+    form = PanelProfile('Continue')
+    monkeypatch.setattr(live, 'monotonic', lambda: form.now)
+    monkeypatch.setattr(live, 'WAIT_FORM_SECONDS', 1)
+
+    def show_review(**_):
+        form.step = live.REVIEW
+        offline_dom.set_content('<main><section aria-label="Review and submit">Documents included</section></main>')
+
+    form.profile_click.side_effect = show_review
+    result = deliver(tmp_path, form, stop_at=None)
+
+    assert result['evidence']['upload']['platform_ref'] == 'new'
+    assert result['reason'].startswith('复核区已出现，但 URL 未进入同岗 /apply/review，已停止提交')
+    assert form.url == URL + '/apply/profile' and 'submit' not in form.actions
+    diagnostic, = result['attempt']['detail']['profile_transition']
+    assert diagnostic['reason'] == '复核区已出现' and diagnostic['review_panel_visible']
+    assert not diagnostic['submit_button_visible']
     form.profile_click.assert_called_once()
 
 

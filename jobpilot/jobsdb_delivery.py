@@ -21,13 +21,14 @@ from .jobsdb_apply import (
     SUBMIT_SUCCESS_LINE, DeliveryStopped, Facts, Review, first_screen, job_id, judge_submit, read_page_content, read_resume,
     wait_for_job_details,
 )
-from .jobsdb_live import CHALLENGE, LOGIN, Job, Page
+from .jobsdb_live import CHALLENGE, LOGIN, Job, Page, _redact
 from .jobsdb_stealth import MAX_SOLVES, Browser
 from .jobsdb_url import application_href
 
 logger = logging.getLogger(__name__)
 
 WAIT_FORM_SECONDS = 60
+WAIT_PROFILE_SECONDS = 90
 WAIT_CONTINUE_SECONDS = 15
 CONTROL_WAIT_MS = 10000
 DOC = 'input[type="radio"]:is([name="document-select"],[name^="document-select-"])'
@@ -56,6 +57,8 @@ CONTINUE = re.compile(
 BACK = re.compile(r'^Back[\s\u2060]*$', re.I)
 DOCUMENTS = 'Choose documents'
 PROFILE = 'Update Jobsdb Profile'
+PROFILE_INVALID = ':is(input,select,textarea):invalid'
+PROFILE_CONTACT = re.compile(r'[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+|(?<!\w)\+?\d(?:[ ().-]*\d){6,14}(?!\w)')
 REVIEW = 'Review and submit'
 EMPLOYER = re.compile(r'^(?:Employer questions|Answer employer questions|Role requirements)$', re.I)
 FORM_STEPS = {'': DOCUMENTS, '/profile': PROFILE, '/role-requirements': 'Role requirements', '/review': REVIEW}
@@ -68,6 +71,10 @@ class QuestionnaireChanged(DeliveryStopped):
 
 class ControlWaitTimedOut(DeliveryStopped):
     pass
+
+
+def _profile_text(text):
+    return ' '.join(PROFILE_CONTACT.sub('[redacted]', _redact(text)).split())
 
 
 def _label(control):
@@ -253,6 +260,7 @@ class JobsDBSource:
         self._jd = ''
         self._solves = 0
         self._profile_transition = None
+        self.profile_transition_diagnostics = []
         self._apply_href = None
 
     def __enter__(self):
@@ -401,7 +409,7 @@ class JobsDBSource:
         return (f'{reason}，已等待 {elapsed:.1f} 秒，最后 URL 为 {self.page.url}，'
                 f'步骤为 {step or "未识别"}，{self._form_diagnostics()}')
 
-    def _wait_form(self, previous=None, *, profile_marker=None, confirmed_review=False, click_error=None):
+    def _wait_form(self, previous=None, *, confirmed_review=False, click_error=None):
         timeout = WAIT_FORM_SECONDS if self._wait_form_seconds is None else self._wait_form_seconds
         started = monotonic()
         final_read = False
@@ -422,13 +430,12 @@ class JobsDBSource:
                     return step
                 if previous_url and url != previous_url and route and route != previous_route:
                     return route
-                if profile_marker and route == PROFILE and profile_marker[1].count() == 1:
-                    self._profile_transition = profile_marker
-                    return profile_marker[0]
             if not step and 'document-limit' in url.casefold():
                 raise ResumeLibraryFull()
             elapsed = monotonic() - started
             if final_read:
+                if confirmed_review:
+                    raise DeliveryStopped('复核区已出现，但 URL 未进入同岗 /apply/review，已停止提交')
                 reason = self._form_timeout('申请步骤未加载', started, step)
                 if click_error is not None:
                     raise DeliveryStopped(f'{reason}\n{click_error}') from click_error
@@ -452,15 +459,121 @@ class JobsDBSource:
         step = current.inner_text().strip() if current.count() == 1 else ''
         return step if step in FORM_STEPS.values() or EMPLOYER.fullmatch(step) else ''
 
-    def _profile_next_marker(self):
+    def _profile_question_marker(self):
         steps = self.page.locator(STEPS + ' button').all_inner_texts()
         if steps.count(PROFILE) == 1:
             following = steps[steps.index(PROFILE) + 1:]
-            if following and following[0] == REVIEW:
-                return REVIEW, self._final().filter(visible=True)
             if following and EMPLOYER.fullmatch(following[0]):
-                return following[0], self.page.locator(QUESTIONS + ':visible').first
-        return None
+                questions = self.page.locator(QUESTIONS + ':visible').first
+                if not questions.count():
+                    return following[0], questions
+
+    def _profile_next_marker(self, panel, submit, questions):
+        if panel.count():
+            return REVIEW, panel.first
+        if submit.count() == 1:
+            return REVIEW, submit
+        if questions and questions[1].count():
+            return questions
+
+    def _profile_invalid_fields(self):
+        count, labels = self.page.locator(PROFILE_INVALID).evaluate_all(r"""fields => [
+            fields.length,
+            fields.slice(0, 6).map(field => {
+                const references = (field.getAttribute('aria-labelledby') || '').trim().split(/\s+/)
+                    .map(id => document.getElementById(id)).filter(Boolean);
+                return [...(field.labels || []), ...references]
+                    .filter(label => label.checkVisibility({visibilityProperty: true}))
+                    .map(label => label.innerText.trim()).filter(Boolean).join(' ');
+            })
+        ]""")
+        return count, [_profile_text(label)[:100] or '（未标注字段）' for label in labels]
+
+    def _profile_continue_hint(self, button):
+        text = button.evaluate_all(r"""buttons => {
+            if (buttons.length !== 1) return '';
+            const control = buttons[0];
+            const hints = new Set();
+            const visibleText = el => el?.checkVisibility({visibilityProperty: true}) ? el.innerText.trim() : '';
+            for (const id of (control.getAttribute('aria-describedby') || '').trim().split(/\s+/)) {
+                const text = visibleText(document.getElementById(id));
+                if (text) hints.add(text);
+            }
+            const live = '[role="alert"],[role="status"],[aria-live]';
+            const validation = /\b(?:please|required|missing|must|invalid)\b|必填|請填|请填/i;
+            let parent = control.parentElement;
+            for (let depth = 0; depth < 3 && parent && parent !== document.body; depth++, parent = parent.parentElement) {
+                for (const el of parent.querySelectorAll(`${live},p,small,span,div`)) {
+                    if (el.contains(control) || el.querySelector('button,input,select,textarea')) continue;
+                    const text = visibleText(el);
+                    if (text && (el.matches(live) || validation.test(text))) hints.add(text);
+                }
+                if (hints.size) break;
+            }
+            return [...hints].join(' ');
+        }""")
+        return _profile_text(text)[:200]
+
+    def _wait_profile(self, button, questions, started, click_error):
+        deadline = started + min(self._wait_form_seconds or WAIT_PROFILE_SECONDS, WAIT_PROFILE_SECONDS)
+        retry_at = started + WAIT_CONTINUE_SECONDS
+        panel = self.page.get_by_role('heading', name=REVIEW, exact=True, include_hidden=True).or_(
+            self.page.get_by_role('region', name=REVIEW, exact=True, include_hidden=True))
+        submit = self.page.get_by_role('button', name=FINAL, include_hidden=True)
+        visible_panel, visible_submit = panel.filter(visible=True), submit.filter(visible=True)
+        scrolled = False
+        observation = dict(click=1)
+        self.profile_transition_diagnostics.append(observation)
+        while True:
+            self._guard()
+            url = self.page.url
+            route = self._form_step_from_url(url)
+            progress = self.page.locator(STEPS + ' [aria-current="step"]').all_inner_texts()
+            invalid_count, invalid_labels = self._profile_invalid_fields()
+            observation.update(url=_redact(url), progress_step=_profile_text(progress[0]) if len(progress) == 1 else None,
+                               review_panel_present=bool(panel.count()), review_panel_visible=bool(visible_panel.count()),
+                               submit_button_present=bool(submit.count()), submit_button_visible=bool(visible_submit.count()),
+                               invalid_count=invalid_count, invalid_labels=invalid_labels,
+                               continue_hint=self._profile_continue_hint(button) if route == PROFILE else '')
+            self._check_blocking_prompt()
+            if route and route != PROFILE:
+                if route == REVIEW and (observation['review_panel_visible'] or observation['submit_button_visible']):
+                    observation['reason'] = '复核区已出现'
+                return
+            if route == PROFILE:
+                marker = self._profile_next_marker(visible_panel, visible_submit, questions)
+                if marker:
+                    self._profile_transition = marker
+                    if marker[0] == REVIEW:
+                        observation['reason'] = '复核区已出现'
+                    return
+                if invalid_count:
+                    names = '、'.join(invalid_labels)
+                    raise DeliveryStopped(f'资料页有 {invalid_count} 个必填项未完成：{names}')
+            now = monotonic()
+            if now >= deadline:
+                reason = self._form_timeout('资料页点击 Continue 后未进入复核页', started, route)
+                if click_error is not None:
+                    raise DeliveryStopped(f'{reason}\n{click_error}') from click_error
+                raise DeliveryStopped(reason)
+            if route == PROFILE and observation['click'] == 1 and now >= retry_at:
+                remaining_ms = max(1, int((deadline - now) * 1000))
+                if not scrolled:
+                    self.page.locator('html').evaluate(
+                        'el => window.scrollTo(0, el.scrollHeight)', timeout=min(CONTROL_WAIT_MS, remaining_ms))
+                    scrolled = True
+                    continue
+                if button.count() == 1 and button.is_enabled(timeout=min(1000, remaining_ms)):
+                    remaining_ms = int((deadline - monotonic()) * 1000)
+                    if remaining_ms > 0 and self.page.url == url and not visible_panel.count() and not visible_submit.count():
+                        observation = dict(click=2)
+                        self.profile_transition_diagnostics.append(observation)
+                        click_error = self._click_continue(button, PROFILE, url, started, dom_fallback=False,
+                                                           timeout=min(3000, remaining_ms)) or click_error
+                        continue
+            remaining_ms = (deadline - monotonic()) * 1000
+            if remaining_ms > 0:
+                self.page.wait_for_timeout(min(200, remaining_ms))
 
     def _require_unique_continue(self, button):
         count = button.count()
@@ -505,7 +618,6 @@ class JobsDBSource:
         self._editable()
         url = self.page.url
         step = self._step()
-        profile_marker = None
         click_error = None
         if button is not None:  # Back in the questionnaire.
             button.click()
@@ -516,28 +628,30 @@ class JobsDBSource:
                 raise DeliveryStopped('点击前申请步骤已变化')
             self._check_blocking_prompt()
             self._require_unique_continue(button)
-            if step == PROFILE:
-                profile_marker = self._profile_next_marker()
-                if profile_marker and profile_marker[1].count():
-                    profile_marker = None
+            questions = self._profile_question_marker() if step == PROFILE else None
             started = monotonic()
-            try:
-                button.click(timeout=3000, no_wait_after=True)
-            except (PatchrightTimeout, BrowserTimeout) as exc:
-                click_error = exc
-                self._guard()
+            click_error = self._click_continue(button, step, url, started, dom_fallback=dom_fallback)
+            if step == PROFILE:
+                return self._wait_profile(button, questions, started, click_error)
+        self._wait_form(previous=(url, step), click_error=click_error)
+
+    def _click_continue(self, button, step, url, started, *, dom_fallback, timeout=3000):
+        try:
+            button.click(timeout=timeout, no_wait_after=True)
+        except (PatchrightTimeout, BrowserTimeout) as exc:
+            self._guard()
+            self._check_blocking_prompt()
+            if self.page.url == url and self._step() == step and 'intercepts pointer events' in str(exc):
+                if not dom_fallback or step == PROFILE:
+                    reason = self._form_timeout('继续按钮点击超时', started, step)
+                    raise DeliveryStopped(f'{reason}\n{exc}') from exc
+                self._editable()
                 self._check_blocking_prompt()
-                if self.page.url == url and self._step() == step and 'intercepts pointer events' in str(exc):
-                    if not dom_fallback or step == PROFILE:
-                        reason = self._form_timeout('继续按钮点击超时', started, step)
-                        raise DeliveryStopped(f'{reason}\n{exc}') from exc
-                    self._editable()
-                    self._check_blocking_prompt()
-                    self._require_unique_continue(button)
-                    if button.is_enabled(timeout=1000):
-                        logger.warning('JobsDB 岗位 %s 从 %s 切换步骤时使用 DOM 级兜底点击', self.number, step)
-                        button.evaluate('el => el.click()')
-        self._wait_form(previous=(url, step), profile_marker=profile_marker, click_error=click_error)
+                self._require_unique_continue(button)
+                if button.is_enabled(timeout=1000):
+                    logger.warning('JobsDB 岗位 %s 从 %s 切换步骤时使用 DOM 级兜底点击', self.number, step)
+                    button.evaluate('el => el.click()')
+            return exc
 
     def _wait_for_control(self, locator, selector, step, *, state='attached'):
         try:
@@ -821,12 +935,17 @@ class JobsDBSource:
         for _ in range(5):
             step = self._wait_form()
             if step == REVIEW:
-                self._wait_for_control(self._final(), f'button[可访问名称匹配 /{FINAL.pattern}/i]', REVIEW, state='visible')
+                provisional = self._form_step_from_url(self.page.url) == PROFILE
+                if not provisional:
+                    self._wait_for_control(self._final(), f'button[可访问名称匹配 /{FINAL.pattern}/i]', REVIEW,
+                                           state='visible')
                 self._guard()
-            if self._final().count():
-                if step != REVIEW or self._step() != REVIEW:
+                if self._step() != REVIEW:
                     raise DeliveryStopped('提交按钮出现在未识别的步骤')
-                return self._review_documents(filename)
+                if provisional or self._final().count():
+                    return self._review_documents(filename)
+            elif self._final().count():
+                raise DeliveryStopped('提交按钮出现在未识别的步骤')
             if step == DOCUMENTS:
                 self._check_document_questions()
                 cover = self.page.get_by_role('radio', name="Don't include a cover letter", exact=True)

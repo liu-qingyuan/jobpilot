@@ -652,7 +652,7 @@ def _read_records(source, number, filename, reference, *, upload_confirmed):
 
 
 def _reconcile(source, platform_job_id, filename, existing_document, evidence, judge, last_url,
-               trigger, details, db_path, attempt_id, claims):
+               trigger, details, db_path, attempt_id, claims, *, has_apply_claim):
     reference = evidence.get("upload", {}).get("platform_ref", existing_document)
     detail = dict(platform_job_id=platform_job_id, judge=judge, source="reconcile",
                   filename=filename, platform_ref=reference, reconcile_claims=sorted(claims),
@@ -672,6 +672,10 @@ def _reconcile(source, platform_job_id, filename, existing_document, evidence, j
         detail["observed"]["platform"] = records
         if records["applied"]:
             outcome, stage, reason = "delivered", None, None
+        elif (judge == "judge_upload" and "upload" in claims and "upload" not in evidence
+              and records["material"] and not has_apply_claim):
+            outcome, stage, reason = "failed", "materials", "材料复核未完成：更新资料页后未进入复核页"
+            detail["recovery_hint"] = "该岗位有未取证的材料占位，可用补证路径继续"
         elif records["material"] or "upload" in evidence:
             outcome, stage, reason = "failed", "submit", "材料已交接、申请未提交"
             detail["retry"] = "可安全重试：再次执行会开新 attempt"
@@ -777,9 +781,15 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
         _check_page(facts, platform_job_id)
         return facts
 
-    def questionnaire_diagnostics():
+    def form_diagnostics():
         warnings = getattr(source, 'questionnaire_warnings', None)
-        return {'questionnaire_warnings': list(warnings)} if isinstance(warnings, list) and warnings else {}
+        profile = getattr(source, 'profile_transition_diagnostics', None)
+        detail = {}
+        if isinstance(warnings, list) and warnings:
+            detail["questionnaire_warnings"] = list(warnings)
+        if isinstance(profile, list) and profile:
+            detail["profile_transition"] = list(profile)
+        return detail
 
     def check_reviewed_jd(current, reviewed):
         if current.jd.strip() != reviewed.strip():
@@ -1019,7 +1029,7 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
             details["questions"] = exc.questions
             detail = dict(source="job_answer", gate=gate_summary, url=last_url, **details)
             detail.update(_external_ats_detail(exc.__cause__))
-        detail.update(questionnaire_diagnostics())
+        detail.update(form_diagnostics())
         detail.update(override_detail)
         if repair is not None:
             detail["upload_repair"] = repair
@@ -1040,6 +1050,7 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
         outcome, stage, reason, detail = _reconcile(
             source, platform_job_id, filename, existing_document, current["evidence"],
             judge, last_url, trigger, details, db_path, attempt_id, claims,
+            has_apply_claim="apply" in current["claims"],
         )
         detail["acquired_claims"] = sorted(set(current["claims"]).difference(initial_detail["claims_at_start"]))
         detail.update(_external_ats_detail(exc))
@@ -1061,7 +1072,7 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
                                       reconcile_attempt_evidence_path=(previous["detail"] or {}).get("evidence_path"))
         if gate_summary is not None:
             detail["gate"] = gate_summary
-        detail.update(questionnaire_diagnostics())
+        detail.update(form_diagnostics())
         detail.update(override_detail)
         _save_diagnostics(db_path, attempt_id, detail)
         ledger.finish_attempt(conn, attempt_id, state=outcome, stage=stage, reason=reason, detail=detail, now=now)
@@ -1078,7 +1089,7 @@ def run_delivery(conn, *, platform, platform_job_id, resume_bytes, answers, sour
         detail = dict(source="judge_submit", filename=filename, gate=gate_summary, **details)
         if repair is not None:
             detail["upload_repair"] = repair
-        detail.update(questionnaire_diagnostics())
+        detail.update(form_diagnostics())
         detail.update(override_detail)
         _save_diagnostics(db_path, attempt_id, detail)
         ledger.finish_attempt(conn, attempt_id, state="delivered", detail=detail, now=now)

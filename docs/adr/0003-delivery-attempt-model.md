@@ -23,7 +23,8 @@ SQLite 事务不能撤回平台已经收到的简历或提交点击。每个动�
 | 观察到的事实 | 本次终态 |
 | --- | --- |
 | 同岗详情显示 `You applied on <date>` | 已送达，详情保存 `source=reconcile` |
-| 已读到登录后的同岗详情且无申请标记，本机有 upload 证据或完整简历库中匹配平台编号或文件名 | 未申请，记为 `failed/submit`。再次执行开新 attempt，仍受原有占位约束 |
+| 同岗详情无申请标记，`judge_upload` 阶段有未取证的 upload 占位，简历库匹配材料，且没有 apply 占位 | 记为 `failed/materials`，提示可走补证路径 |
+| 同岗详情无申请标记且未命中上一行，本机有 upload 证据或简历库匹配平台编号或文件名 | 记为 `failed/submit`。再次执行开新 attempt，仍受原有占位约束 |
 | 已读到登录后的同岗详情且无申请标记，也无材料记录 | 未申请，记为 `failed/materials` |
 | 详情页安全验证未通过、详情页不可达、登录阻断读取，或所需材料记录无法核对 | `UNKNOWN`，尝试记为 `failed/reconcile`，保存具体停因和只读重试命令 |
 
