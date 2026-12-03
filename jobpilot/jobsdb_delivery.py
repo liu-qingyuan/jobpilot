@@ -30,6 +30,9 @@ logger = logging.getLogger(__name__)
 WAIT_FORM_SECONDS = 60
 WAIT_PROFILE_SECONDS = 90
 WAIT_CONTINUE_SECONDS = 15
+# 资料页刚渲染完成时页面尚未就绪，第一次 Continue 常被吞掉；每 5 秒重按，最多再按 3 次。
+PROFILE_RETRY_SECONDS = 5
+PROFILE_RETRIES = 3
 CONTROL_WAIT_MS = 10000
 DOC = 'input[type="radio"]:is([name="document-select"],[name^="document-select-"])'
 FILE = 'input[type="file"]#resume-fileFile'
@@ -516,7 +519,7 @@ class JobsDBSource:
 
     def _wait_profile(self, button, questions, started, click_error):
         deadline = started + min(self._wait_form_seconds or WAIT_PROFILE_SECONDS, WAIT_PROFILE_SECONDS)
-        retry_at = started + WAIT_CONTINUE_SECONDS
+        retry_at = started + PROFILE_RETRY_SECONDS
         panel = self.page.get_by_role('heading', name=REVIEW, exact=True, include_hidden=True).or_(
             self.page.get_by_role('region', name=REVIEW, exact=True, include_hidden=True))
         submit = self.page.get_by_role('button', name=FINAL, include_hidden=True)
@@ -556,7 +559,7 @@ class JobsDBSource:
                 if click_error is not None:
                     raise DeliveryStopped(f'{reason}\n{click_error}') from click_error
                 raise DeliveryStopped(reason)
-            if route == PROFILE and observation['click'] == 1 and now >= retry_at:
+            if route == PROFILE and observation['click'] <= PROFILE_RETRIES and now >= retry_at:
                 remaining_ms = max(1, int((deadline - now) * 1000))
                 if not scrolled:
                     self.page.locator('html').evaluate(
@@ -566,10 +569,11 @@ class JobsDBSource:
                 if button.count() == 1 and button.is_enabled(timeout=min(1000, remaining_ms)):
                     remaining_ms = int((deadline - monotonic()) * 1000)
                     if remaining_ms > 0 and self.page.url == url and not visible_panel.count() and not visible_submit.count():
-                        observation = dict(click=2)
+                        observation = dict(click=observation['click'] + 1)
                         self.profile_transition_diagnostics.append(observation)
                         click_error = self._click_continue(button, PROFILE, url, started, dom_fallback=False,
                                                            timeout=min(3000, remaining_ms)) or click_error
+                        retry_at = monotonic() + PROFILE_RETRY_SECONDS
                         continue
             remaining_ms = (deadline - monotonic()) * 1000
             if remaining_ms > 0:

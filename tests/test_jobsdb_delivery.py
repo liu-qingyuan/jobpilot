@@ -554,6 +554,26 @@ def test_profile_continue_retries_after_scrolling_to_bottom_and_waiting_enabled(
     assert result['evidence']['upload']['platform_ref'] == 'new'
 
 
+@pytest.mark.parametrize('advance_on', [2, 3], ids=['second-click', 'third-click'])
+def test_profile_lost_click_is_retried_every_five_seconds(tmp_path, monkeypatch, advance_on):
+    form = ProfileForm('Continue', 'Back', 'Add role')
+    monkeypatch.setattr(live, 'monotonic', lambda: form.now)
+
+    def click(**_):
+        if form.profile_click.call_count >= advance_on:
+            form.move(live.REVIEW)
+
+    form.profile_click.side_effect = click
+    result = deliver(tmp_path, form)
+
+    assert form.profile_click.call_count == advance_on
+    assert form.now == 5 * (advance_on - 1)
+    assert [item['click'] for item in result['attempt']['detail']['profile_transition']] == list(
+        range(1, advance_on + 1))
+    assert result['evidence']['upload']['platform_ref'] == 'new'
+    assert result['claims'] == ['upload']
+
+
 def test_profile_invalid_fields_stop_immediately_without_recording_values(tmp_path, monkeypatch, offline_dom):
     class InvalidProfile(ProfileForm):
         def locator(self, selector):
@@ -585,7 +605,7 @@ def test_profile_invalid_fields_stop_immediately_without_recording_values(tmp_pa
     assert 'private-invalid-value' not in dumps(result)
 
 
-def test_profile_timeout_records_complete_diagnostics_after_two_clicks(tmp_path, monkeypatch, offline_dom):
+def test_profile_timeout_records_every_retry_at_five_second_intervals(tmp_path, monkeypatch, offline_dom):
     hint = 'Please complete your profile. ' + 'Required ' * 30
     offline_dom.set_content(
         '<main><div>Unrelated page text</div><section hidden aria-label="Review and submit">'
@@ -610,15 +630,16 @@ def test_profile_timeout_records_complete_diagnostics_after_two_clicks(tmp_path,
 
     result = deliver(tmp_path, form)
 
-    assert form.now == 90 and form.profile_click.call_count == 2
+    assert form.now == 90 and form.profile_click.call_count == 4
     assert result['reason'].startswith('资料页点击 Continue 后未进入复核页，已等待 90.0 秒')
     detail = result['attempt']['detail']
+    assert [item['click'] for item in detail['profile_transition']] == [1, 2, 3, 4]
     assert detail['profile_transition'] == [
         dict(click=click, url=URL + '/apply/profile', progress_step=live.PROFILE,
              review_panel_present=True, review_panel_visible=False,
              submit_button_present=True, submit_button_visible=False,
              invalid_count=0, invalid_labels=[], continue_hint=hint.strip()[:200])
-        for click in (1, 2)
+        for click in (1, 2, 3, 4)
     ]
     assert detail['profile_transition'] == loads((Path(detail['evidence_path']) / 'result.json').read_text())[
         'profile_transition'
